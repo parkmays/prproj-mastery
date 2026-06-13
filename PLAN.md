@@ -5683,6 +5683,2960 @@ The following elements change when moving from standalone app to NLE plugin arch
 
 ---
 
+---
+
+## Error Recovery, Crash Handling, and Disaster Recovery
+
+The system is designed so that no single crash — whether in the plugin, the NLE, or the backend — causes data loss. Every component assumes the others can fail at any time and structures its persistence model accordingly. Conversation history is auto-saved after every message. Workspace state is filesystem-persistent. Analysis and transcription results are cached on disk. The user's source media is never modified. Recovery is automatic wherever possible and guided wherever it is not.
+
+### Plugin Crash Recovery
+
+Each NLE plugin (UXP panel in Premiere, Python bridge in Resolve, Workflow Extension in FCP) runs inside the NLE's process space. If the plugin crashes, the NLE itself typically survives — the panel simply disappears or shows an error state.
+
+**State preservation during plugin crash:**
+- Conversation history is stored on the backend, not in the plugin. The plugin is a thin rendering layer — it holds no authoritative state. When the plugin restarts, it reconnects to the backend and retrieves the full conversation history for the active session via `GET /chat/history`. The user sees their entire conversation intact.
+- Workspace state is filesystem-persistent. Workspaces are directories on disk with a well-defined structure (`source/`, `bins/`, `sequences/`, `analysis/`, `renders/`). A plugin crash cannot corrupt this state because the plugin never writes to workspace directories directly — all writes go through the backend.
+- Sequence JSON files are written atomically (write to temp file, then rename). A crash during a write leaves the previous version intact. There is no intermediate state where the file is half-written.
+
+**Auto-restart behavior:**
+- **Premiere Pro (UXP)**: If the UXP panel crashes, the user reopens it from Window > Extensions > Agent. The panel initializes, detects the backend is already running on the expected port, reconnects via WebSocket, and loads the current session. No data is lost. If the panel repeatedly crashes (3 times in 60 seconds), it shows a diagnostic message suggesting the user restart Premiere.
+- **DaVinci Resolve (Python bridge)**: If the Python bridge process crashes, the companion app detects the lost connection (WebSocket close event) and automatically relaunches the bridge within 2 seconds. The bridge re-registers with Resolve's scripting console and reconnects to the backend. The connection indicator in the companion app flashes yellow during reconnection and returns to green when the bridge is re-established.
+- **Final Cut Pro (Workflow Extension)**: If the Workflow Extension crashes, macOS may automatically relaunch it (App Extensions have system-level lifecycle management). If not, the user reopens it from Window > Extensions. The extension reconnects to the backend on relaunch. Security-scoped bookmarks persist across crashes — the user does not need to re-select directories.
+
+**In-flight operation handling:**
+
+If the agent was mid-operation when the plugin crashed (e.g., adding clips to a timeline via ExtendScript, importing media into Resolve, or generating an FCPXML for FCP), the backend detects the lost WebSocket connection and marks the operation as "interrupted." On plugin reconnect:
+
+1. The backend reports the interrupted operation to the plugin: "I was adding 15 clips to your timeline when the connection dropped. 9 of 15 clips were added."
+2. The agent inspects the current NLE state (reads the timeline via the NLE adapter) and compares it to the intended final state.
+3. If the operation was partially completed, the agent offers two options:
+   - **Complete**: Add the remaining 6 clips to reach the intended state.
+   - **Rollback**: Remove the 9 clips that were added, restoring the timeline to its pre-operation state.
+4. If the operation had not started yet (the backend was still preparing the request), the agent simply offers to retry.
+5. For file-generation operations (`.prproj` export, FCPXML generation, render), the backend checks whether the output file was fully written. If the file exists and passes validation (`prproj validate` or FCPXML DTD check), the operation is marked as completed. If the file is truncated or missing, the agent regenerates it.
+
+### NLE Crash Recovery
+
+If the NLE itself crashes (Premiere, Resolve, or FCP terminates unexpectedly), the plugin goes down with it. The backend, however, runs as a separate process and survives the NLE crash entirely.
+
+**Backend survival:**
+- The backend is launched as an independent process (or LaunchAgent). It does not run inside the NLE's process space. When the NLE crashes, the backend continues running, processing any active jobs, and maintaining all state.
+- The backend detects the lost plugin connection via WebSocket close event and logs it: `"Plugin disconnected unexpectedly (NLE crash suspected). Session preserved."` The backend does not shut down — the idle timeout only triggers when all plugins have been disconnected for the configured duration (default: 5 minutes).
+
+**On NLE restart:**
+1. User relaunches Premiere/Resolve/FCP.
+2. User opens the plugin panel (Premiere/FCP) or the companion app reconnects (Resolve).
+3. Plugin detects the backend is already running and connects via WebSocket.
+4. Full conversation history is loaded from the backend — the user sees everything from their previous session.
+5. Any jobs that were in progress (analysis, transcription, generation) during the NLE crash are either completed or still running. The backend reports their current status: "Your analysis of 12 clips completed while Premiere was restarting. Results are ready."
+6. The plugin reads the NLE's current timeline state and compares it to the last known state stored in the backend. If there is a discrepancy (e.g., Premiere's crash recovery restored an auto-save from 2 minutes before the crash), the agent reports it: "I notice your timeline has 18 clips, but the last state I recorded had 22. Premiere may have reverted to an earlier auto-save. Want me to re-apply the changes?"
+
+**NLE-specific crash recovery details:**
+
+- **Premiere Pro**: Premiere has its own crash recovery mechanism that restores the last auto-saved project. The plugin does not interfere with this. After Premiere recovers, the plugin reads the recovered project state and reconciles it with the backend's records.
+- **DaVinci Resolve**: Resolve uses a database-backed project system. Projects are generally not lost in a crash because database writes are committed continuously. The companion app shows a "Reconnecting..." state and automatically re-establishes the Python bridge when Resolve is available.
+- **Final Cut Pro**: FCP uses Core Data with automatic saving and crash recovery. The library is rarely corrupted by a crash. The Workflow Extension reconnects and reads the current library state.
+
+### Backend Crash Recovery
+
+The backend server is the most critical component — it holds session state, manages jobs, and coordinates all plugin communication. Its crash recovery is the most thorough.
+
+**Stale PID detection:**
+- On startup, the backend writes its PID to `~/.wideframe/backend.pid`.
+- When a plugin starts and needs to connect to the backend, it first reads `backend.pid`. If the PID exists but the process is not running (checked via `kill(pid, 0)` or `ps`), the PID file is stale. The plugin deletes the stale PID file and launches a new backend instance.
+- If the PID exists and the process is running, the plugin connects to it normally.
+- If no PID file exists, the plugin launches a new backend instance.
+
+**Automatic relaunch:**
+- Each NLE plugin includes backend-launch logic. If the plugin detects the backend is not running (connection refused on the expected port), it automatically launches the backend binary.
+- The LaunchAgent configuration (macOS `.plist` in `~/Library/LaunchAgents/`) can optionally be installed during setup to keep the backend alive with `KeepAlive: true`. This means macOS will automatically relaunch the backend if it crashes, without requiring a plugin to trigger the relaunch.
+
+**State recovery after backend crash:**
+
+| State Component | Storage | Recovery |
+|----------------|---------|----------|
+| Workspace structure | Filesystem (`~/Documents/Wideframe/`) | Survives crash entirely — it is just directories and files |
+| Sequence JSON files | Filesystem (`sequences/*.wfseq.json`) | Survives crash — atomic writes mean no partial files |
+| Analysis results | Filesystem (`analysis/`) | Survives crash — each result is a complete file |
+| Transcription results | Filesystem (cached per-file) | Survives crash — each result is a complete file |
+| Conversation history | JSON files in `~/.wideframe/sessions/` | Recovered on backend restart — each message is appended individually |
+| Active jobs | Job queue in memory + checkpoint files on disk | Jobs that were running are marked as "interrupted" — checkpoint files record which files were processed |
+| API keys | macOS Keychain | Unaffected by backend crash — Keychain is a system service |
+| Cloud OAuth tokens | macOS Keychain | Unaffected by backend crash |
+
+**Analysis cache integrity:**
+- Analysis results are written using write-through semantics: the result is written to a temporary file first (`analysis/.tmp.{uuid}.json`), then renamed to the final filename (`analysis/media_analyze_content/clip-{hash}.md`). If the backend crashes mid-write, the temp file is orphaned. On next startup, the backend scans for `analysis/.tmp.*` files, deletes them, and re-queues the corresponding media files for analysis.
+- Transcription cache follows the same pattern. Partially written transcript JSON files are detected by attempting to parse them. If parsing fails (truncated JSON), the cached result is deleted and the file is re-queued for transcription.
+
+**Session history recovery:**
+- Session data is stored in `~/.wideframe/sessions/{session-id}.jsonl` — one JSON object per line (message).
+- Each message is appended to the file individually using `O_APPEND` mode, which is atomic on macOS for writes under the filesystem block size (typically 4KB — well above the size of a single message metadata record).
+- On backend restart, the session manager reads all `.jsonl` files in the sessions directory and reconstructs the session index. The most recent session is loaded by default when the plugin connects.
+
+**Job recovery:**
+- Jobs that were actively running when the backend crashed cannot be resumed (the subprocess or API call is lost). These jobs are marked as "interrupted" in the job log (`~/.wideframe/jobs/{job-id}.json`).
+- When the plugin reconnects after a backend crash, the agent reviews the interrupted jobs and prompts the user: "A transcription job for 8 files was interrupted by a restart. 5 of 8 files were already processed and cached. Want me to retry the remaining 3?"
+- The retry automatically skips already-cached results (analysis and transcription tools check for cached results before processing).
+
+### Corrupted Workspace Recovery
+
+Workspace corruption can occur from disk errors, interrupted file copies, manual filesystem manipulation by the user, or (theoretically) bugs in the backend. The workspace validation system detects and, where possible, repairs corruption automatically.
+
+**Workspace structure validation:**
+- When a workspace is opened (via `ui-open-workspace` or navigated to in the sidebar), the backend validates the directory structure against the expected schema.
+- Missing directories are recreated silently: if `source/`, `bins/`, `sequences/`, `analysis/`, or `renders/` are missing, they are created. This is logged as a WARN event: `"Recreated missing directory: analysis/"`.
+- Extra directories are ignored — users may add their own directories to workspaces, and the system does not interfere with them.
+
+**Corrupted sequence JSON repair:**
+- Sequence files (`*.wfseq.json`) are validated on load by attempting a full JSON parse followed by schema validation.
+- **Recoverable corruption**: Trailing commas, UTF-8 BOM, trailing whitespace, and truncated files (where the truncation point is after a complete clip entry) are repaired automatically. The repair is performed on a copy; the original corrupted file is renamed to `{filename}.corrupt.bak` for forensic analysis.
+- **Unrecoverable corruption**: If the JSON is fundamentally unparseable (binary data injected, encoding mismatch, file replaced with something else entirely), the system checks for backup copies. Sequence files are backed up before every modification (previous version saved as `{filename}.bak`). If a `.bak` file exists and is valid, the agent reports: "Your sequence file appears corrupted, but I found a backup from [timestamp]. Want me to restore it?" If no backup exists, the agent reports the error with the file path and suggests checking for Time Machine or cloud backup copies.
+
+**Missing BRIEF.md recovery:**
+- If `BRIEF.md` is missing from a workspace that previously had one, the agent detects this on workspace open.
+- If conversation history for the workspace exists in the session records, the agent can regenerate a BRIEF.md by extracting the workspace purpose, editing instructions, and user-stated goals from the conversation. The regenerated BRIEF.md includes a header: "Note: This BRIEF.md was regenerated from conversation history. Some details may be incomplete."
+- If no conversation history is available, the agent creates a minimal BRIEF.md with the workspace name and a placeholder description, and asks the user to fill in the details.
+
+**Missing analysis files:**
+- If analysis files referenced by sequences or workspace state are missing, the agent detects this when the workspace is opened or when an operation requires the analysis data.
+- The agent reports: "Analysis results for 3 clips are missing from this workspace. Want me to re-analyze them?" Re-analysis is automatic if the source media files are still accessible (symlinks resolve). If source media has been moved or deleted, the agent reports which files are affected.
+
+**Symlink validation:**
+- On workspace open, the backend validates all symlinks in `source/` and `bins/` directories.
+- For each broken symlink (target no longer exists), the backend records the original target path and reports: "Found 2 broken links in your workspace — the original files appear to have been moved or deleted."
+- The report includes: symlink path, original target path, and suggestions (re-link to new location if the file was moved, or remove the broken link if the file was deleted).
+- Symlink validation is non-blocking — the workspace opens normally even with broken links. Operations that reference broken-link media will fail individually with a clear error message.
+
+### Graceful Shutdown
+
+The backend performs an orderly shutdown sequence when it receives a termination signal or when all plugins have been disconnected for the idle timeout duration.
+
+**Shutdown sequence (SIGTERM or idle timeout):**
+
+1. **Stop accepting new requests**: The HTTP server stops accepting new connections. Existing connections are allowed to complete their current request/response cycle.
+2. **Notify connected plugins**: Send a WebSocket message `{"type": "shutdown", "reason": "idle_timeout" | "signal"}` to all connected plugins. Plugins display a brief notification: "Agent backend is shutting down."
+3. **Close WebSocket connections**: After notification, close all WebSocket connections with close code 1001 (Going Away).
+4. **Wait for in-flight operations**: Wait up to 10 seconds for any in-flight HTTP requests to complete. Requests that do not complete within 10 seconds are cancelled and logged.
+5. **Persist session state**: Write any unsaved session data to disk. This is typically a no-op because session data is saved after every message, but this step catches any edge cases.
+6. **Stop job queue**: Cancel any running jobs gracefully (send SIGTERM to subprocesses, cancel pending API requests). Jobs are marked as "interrupted" in their checkpoint files so they can be resumed on next startup.
+7. **Clean up temp files**: Delete any orphaned temporary files in workspace `analysis/.tmp.*` directories and the system temp directory.
+8. **Remove PID file**: Delete `~/.wideframe/backend.pid`.
+9. **Exit**: Process exits with code 0.
+
+**Signal handling:**
+- `SIGTERM`: Triggers the full graceful shutdown sequence described above. This is the signal sent by macOS `launchctl stop` and by the plugin's shutdown request.
+- `SIGINT`: Same as SIGTERM (allows Ctrl+C during development to trigger a clean shutdown).
+- `SIGKILL`: No cleanup is possible (the OS terminates the process immediately). However, all persistent state is filesystem-based, so nothing is lost. The next startup will detect the stale PID file and clean up any orphaned temp files.
+- `SIGHUP`: Reload configuration (re-read API keys from Keychain, re-scan workspace directories). Does not restart the server.
+
+### Watchdog Process
+
+The backend includes a watchdog thread that runs alongside the main server and monitors system health. The watchdog is not a separate process — it is a lightweight daemon thread within the backend process that wakes up every 30 seconds to check system metrics.
+
+**Memory monitoring:**
+- The watchdog reads the backend's resident memory size (RSS) from `mach_task_self()` on macOS.
+- At 2GB RSS: log a WARN event and trigger a garbage collection cycle. Analysis results and transcription caches held in memory are flushed to disk. Only references to disk files are kept in memory.
+- At 3GB RSS: log an ERROR event. The agent informs the user: "I'm using more memory than expected. Consider restarting the agent if you notice slowdowns." New analysis and transcription jobs are throttled (max 1 concurrent instead of 2).
+- At 4GB RSS: log a FATAL event. The backend initiates a graceful shutdown and restart cycle — save state, exit, and relaunch. The user sees: "Agent restarted due to high memory usage. Your work is preserved."
+
+**CPU monitoring:**
+- The watchdog tracks CPU usage as a rolling 60-second average.
+- Sustained >80% CPU for 5 minutes: log a WARN event. Check if any subprocesses (ffmpeg, analysis API waits) are stuck in a loop. If a subprocess has been running longer than its expected maximum duration (e.g., ffmpeg render exceeding 10x the sequence duration), send SIGTERM to the subprocess and mark the job as failed.
+- This typically indicates a stuck ffmpeg process (e.g., encoding a corrupted source file that causes an infinite loop in a decoder).
+
+**Disk space monitoring:**
+- The watchdog checks available disk space on the volume containing `~/Documents/Wideframe/`.
+- At 5GB free: log a WARN event. The agent informs the user: "Your disk is getting full (5GB remaining). Consider cleaning up old renders or moving files to external storage."
+- At 2GB free: log a WARN event. New render operations are blocked with a clear message: "Not enough disk space to render (2GB remaining). Free up space and try again." Analysis and transcription jobs (which produce small output files) are still allowed.
+- At 1GB free: log an ERROR event. All disk-intensive operations are blocked (renders, exports, downloads, AI generation). The agent suggests: "Critically low disk space. I can help identify large files in your workspaces that could be cleaned up."
+
+**Stale job detection:**
+- Jobs are expected to make progress within a reasonable timeframe. Each job type has a progress timeout:
+  - Media analysis: 10 minutes per file (analysis of a single file should not exceed this)
+  - Transcription: 15 minutes per file
+  - AI generation (video/image/audio): 30 minutes per job
+  - Render: 10x the sequence duration (a 5-minute sequence should render in under 50 minutes)
+- If a job exceeds its progress timeout with no status updates, the watchdog marks it as stale, sends SIGTERM to any associated subprocesses, and marks the job as failed with reason "timeout."
+- The agent reports stale job cleanup to the user: "A transcription job for clip_045.mp4 appears to have stalled. I've cancelled it. Want me to retry?"
+
+**Watchdog logging:**
+- All watchdog interventions are logged to `~/.wideframe/logs/watchdog.log` in the same structured JSON format as other logs.
+- Each entry includes: timestamp, metric that triggered the intervention, measured value, threshold, action taken.
+- The watchdog log is included in the "Export Debug Bundle" (see Logging section) and is useful for diagnosing chronic resource issues.
+
+---
+
+## Logging, Debugging, and Observability
+
+The logging system is designed for a product that runs entirely on the user's machine with no telemetry. All diagnostics are local. The logging architecture prioritizes structured data (machine-parseable JSON), reasonable disk usage (capped rotation), and privacy (no media content or API keys in logs).
+
+### Log Architecture
+
+All components log to `~/.wideframe/logs/`. This directory is created on first backend startup and is never written to by the NLE plugins directly — all log writes go through the backend.
+
+**Log format:** Structured JSON logging, one JSON object per line (JSONL format). Every log entry is a self-contained JSON object that can be parsed independently. This enables `jq`-based filtering and analysis without loading entire log files into memory.
+
+**Log levels:** Five standard levels, ordered by severity:
+
+| Level | Usage | Example |
+|-------|-------|---------|
+| `DEBUG` | Detailed diagnostic information for development | `"Calculated transform: scale=0.5625, position_x=0, position_y=0"` |
+| `INFO` | Normal operational events | `"Added 5 clips to V1 via ExtendScript"` |
+| `WARN` | Unexpected but recoverable situations | `"Symlink target not found: /Volumes/External/clip_01.mp4"` |
+| `ERROR` | Failures that prevent an operation from completing | `"Failed to parse sequence JSON: unexpected token at position 4521"` |
+| `FATAL` | Failures that require the backend to restart | `"Out of memory: RSS exceeded 4GB threshold"` |
+
+**Default log level:** `INFO` in production builds. `DEBUG` in development builds (controlled by `--debug` flag or `WIDEFRAME_LOG_LEVEL` environment variable).
+
+**Log rotation:** Each log file is rotated at 10MB. The system keeps 5 rotated copies per log file (e.g., `backend.jsonl`, `backend.1.jsonl`, `backend.2.jsonl`, ... `backend.4.jsonl`). When a new rotation occurs, the oldest file is deleted. Total maximum disk usage for logs: approximately 300MB (6 log files x 5 rotations x 10MB).
+
+**Separate log files:**
+
+| File | Contents |
+|------|----------|
+| `backend.jsonl` | Core backend server operations: startup, shutdown, HTTP request handling, configuration changes, workspace operations |
+| `fallback_chain.jsonl` | Tier selection decisions — which integration path was chosen for each operation, why, and how long it took. Critical for diagnosing "why did the agent use .prproj instead of ExtendScript?" questions |
+| `nle_bridge.jsonl` | All NLE API calls and their responses. For Premiere: ExtendScript executions and results. For Resolve: Python scripting API calls. For FCP: FCPXML operations. Includes timing data for each call |
+| `jobs.jsonl` | Async job lifecycle: creation, progress updates, completion, failure, cancellation, retry. Includes job type, input files, output files, duration |
+| `websocket.jsonl` | WebSocket connection events: connect, disconnect, reconnect, message counts. Does NOT log message content (that would include conversation text) — only metadata |
+| `errors.jsonl` | Aggregated log of all ERROR and FATAL level messages from all other log files. A single file to check when something went wrong |
+| `watchdog.jsonl` | Watchdog thread observations and interventions (see Watchdog section above) |
+
+### Structured Log Format
+
+Every log entry follows this schema:
+
+```json
+{
+  "ts": "2026-01-15T14:30:00.123Z",
+  "level": "INFO",
+  "component": "premiere_adapter",
+  "operation": "add_clips",
+  "request_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+  "session_id": "s_abc123",
+  "message": "Added 5 clips to V1 via ExtendScript",
+  "duration_ms": 342,
+  "metadata": {
+    "clip_count": 5,
+    "track": "V1",
+    "tier": "fallback",
+    "sequence_name": "Rough Cut v2"
+  }
+}
+```
+
+**Field semantics:**
+- `ts`: ISO 8601 timestamp with millisecond precision, always UTC.
+- `level`: Log level (DEBUG, INFO, WARN, ERROR, FATAL).
+- `component`: The module that produced the log entry (e.g., `premiere_adapter`, `job_manager`, `analysis_pipeline`, `fcpxml_generator`, `workspace_manager`).
+- `operation`: The specific operation being performed (e.g., `add_clips`, `parse_sequence`, `analyze_content`, `export_prproj`).
+- `request_id`: UUID correlating all log entries for a single user-initiated request across components. A single "add 10 clips to timeline" request generates entries in `backend.jsonl`, `fallback_chain.jsonl`, and `nle_bridge.jsonl` — all sharing the same `request_id`.
+- `session_id`: The chat session ID, allowing log entries to be correlated with specific conversations.
+- `message`: Human-readable description of what happened.
+- `duration_ms`: How long the operation took (present on completion entries, absent on start entries).
+- `metadata`: Arbitrary key-value pairs with operation-specific context. Never contains API keys, media file contents, or user conversation text.
+
+**Privacy constraints for logging:**
+- API keys are NEVER logged, even at DEBUG level. If a key needs to be referenced in a log, only the last 4 characters are shown: `"api_key": "...7x9z"`.
+- User conversation text is NEVER logged. Chat messages are stored in session files, not logs.
+- Media file paths ARE logged (they are necessary for debugging). File contents are never logged.
+- Source file names may appear in logs — this is acceptable because logs are local-only and never transmitted.
+
+### Debugging User Issues
+
+Since the system runs entirely on the user's machine with no telemetry, debugging relies on the user sharing local diagnostic information when they encounter issues.
+
+**"Export Debug Bundle" button:**
+
+Located in Settings > Support > Export Debug Bundle. Creates a ZIP file containing:
+
+1. **Logs (last 24 hours)**: All log files, filtered to entries from the past 24 hours. API keys are redacted (replaced with `[REDACTED]`). File paths are preserved (necessary for debugging).
+2. **System information**: A `system_info.json` file containing:
+   - macOS version (e.g., "15.2")
+   - NLE name and version (e.g., "Adobe Premiere Pro 26.1")
+   - Plugin version (e.g., "1.2.0")
+   - Backend version
+   - Python version (if Resolve bridge is installed)
+   - Available disk space
+   - Total and available RAM
+   - CPU model and core count
+   - Display resolution(s)
+3. **Workspace structure**: A directory tree listing (`find` output) for each workspace, showing directory names and file names but NOT file contents. Media files are listed by name, size, and type — not by content.
+4. **Recent session metadata**: Conversation metadata (timestamps, message counts, session duration) WITHOUT conversation text. Conversation text is opt-in — the user must check "Include conversation history" before exporting, and even then only the last session is included.
+5. **Crash reports**: Any crash reports from the backend (stack traces) generated in the last 7 days.
+
+The ZIP file is saved to the user's Desktop with a timestamped name: `wideframe-debug-2026-01-15-1430.zip`. The user sends this to `support@wideframe.com`.
+
+**In-app error reporting:**
+
+When the agent encounters an error it cannot recover from, it displays an error message in the chat with a "Report This Issue" button. Clicking this button:
+1. Captures the current error context (stack trace, recent log entries, operation that failed).
+2. Opens the user's default email client with a pre-filled email to `founders@wideframe.com` containing the error context and system info.
+3. The user can review the email contents before sending.
+
+### Developer Debugging
+
+For development and testing, the backend supports enhanced debugging modes.
+
+**Debug mode (`--debug` flag):**
+- Enables DEBUG level logging across all components.
+- Enables auto-reload: the backend watches its source files for changes and restarts automatically when code is modified (using `watchdog` or `inotify`).
+- Starts a web-based log viewer at `http://localhost:9428/debug` that provides:
+  - Live-streaming log viewer with per-component and per-level filtering
+  - Request trace viewer: enter a `request_id` and see all log entries across all components for that request, in chronological order
+  - Job inspector: view all active, completed, and failed jobs with their full lifecycle
+  - WebSocket inspector: see active connections, message counts, and latency
+  - Memory and CPU graphs (rolling 1-hour window)
+
+**Plugin developer mode:**
+- Enabled via a hidden setting in the plugin preferences (or by holding Option while opening the panel).
+- Adds an overlay to the plugin UI showing:
+  - API response timing for every backend request (e.g., "POST /chat: 1,234ms")
+  - WebSocket message inspector (shows sent/received messages with timestamps)
+  - NLE API call timing (ExtendScript execution time, Python bridge call time)
+  - Fallback chain decisions: which tier was selected and why, displayed as a badge on each operation result
+- Extended error messages: instead of user-friendly error text, shows the full error object including stack trace, request/response payloads, and metadata.
+
+### Observability Metrics (Local Only)
+
+The backend exposes a Prometheus-compatible metrics endpoint at `GET /metrics` on the backend's localhost port. These metrics are for local consumption only — they are not sent to any external service.
+
+**Available metrics:**
+
+| Metric | Type | Description |
+|--------|------|-------------|
+| `wideframe_http_request_duration_seconds` | Histogram | Request latency by endpoint and method (p50, p95, p99) |
+| `wideframe_http_requests_total` | Counter | Total request count by endpoint, method, and status code |
+| `wideframe_websocket_connections_active` | Gauge | Current number of active WebSocket connections |
+| `wideframe_websocket_messages_total` | Counter | Total WebSocket messages sent/received |
+| `wideframe_job_queue_depth` | Gauge | Number of jobs in queue by type (analysis, transcription, generation, render) |
+| `wideframe_job_duration_seconds` | Histogram | Job duration by type |
+| `wideframe_jobs_total` | Counter | Total jobs by type and outcome (success, failure, cancelled, timeout) |
+| `wideframe_analysis_cache_hits_total` | Counter | Cache hit count for analysis results |
+| `wideframe_analysis_cache_misses_total` | Counter | Cache miss count |
+| `wideframe_transcription_cache_hits_total` | Counter | Cache hit count for transcription results |
+| `wideframe_transcription_cache_misses_total` | Counter | Cache miss count |
+| `wideframe_process_memory_bytes` | Gauge | Backend process RSS in bytes |
+| `wideframe_process_cpu_percent` | Gauge | Backend process CPU usage (0-100) |
+| `wideframe_disk_free_bytes` | Gauge | Available disk space on the workspace volume |
+| `wideframe_nle_api_call_duration_seconds` | Histogram | NLE API call latency by NLE and operation |
+| `wideframe_fallback_tier_used_total` | Counter | Count of operations by tier (primary, fallback, last_resort) and NLE |
+
+These metrics can be scraped by a local Prometheus instance or any Prometheus-compatible tool (e.g., Grafana Agent running locally for personal dashboards). No documentation or UI encourages this — it is a developer affordance for performance profiling and debugging.
+
+---
+
+## Internationalization and Localization
+
+### Language Support Strategy
+
+The product launches in English and expands language support in phases based on user demand and market data.
+
+- **Phase 1 (Launch)**: English only. All UI strings, error messages, agent responses, onboarding flows, and documentation are in English. This is the baseline that must be fully polished before introducing additional languages.
+- **Phase 2 (Post-launch, ~3-6 months)**: Add the highest-demand languages based on NLE market data and early user geography. Target list: Japanese (large Premiere Pro user base, strong content creator market), Spanish (Latin America and Spain), German (strong European market), French, Portuguese (Brazil), Korean (large YouTube creator community), and Chinese Simplified (mainland China).
+- **Phase 3 (~12 months)**: Community-contributed translations via a managed platform (Crowdin, Lokalise, or Transifex). Community contributors translate strings, a native-speaking team member reviews before merge. This scales to dozens of languages without requiring in-house translators for each.
+
+### What Gets Localized
+
+| Component | Localized | Notes |
+|-----------|-----------|-------|
+| Plugin UI strings (buttons, labels, menus, tooltips) | Yes | All three plugins (UXP, Python companion app, Swift extension) |
+| Error messages and user-facing notifications | Yes | Both in-plugin and system notifications |
+| Onboarding flow text | Yes | First-run wizard, API key setup, feature tour |
+| Help documentation (knowledge base, guides) | Yes (Phase 2+) | Prioritize Getting Started and troubleshooting guides |
+| Settings panel labels | Yes | All settings, preferences, and configuration UI |
+| Agent response language | Yes | Claude natively supports all Phase 2 languages — responses match user's language |
+| Video tutorial subtitles | Yes (Phase 2+) | Can use the product's own transcription + captioning pipeline |
+| Email templates (welcome, error reports) | Yes (Phase 2+) | Transactional emails match user's language preference |
+| App Store / Adobe Exchange listing | Yes | Required for international distribution |
+
+### What Does Not Get Localized
+
+| Component | Reason |
+|-----------|--------|
+| Log messages | Always English for consistent debugging. Support team should not need to translate logs. |
+| API request/response payloads | Internal protocol, never user-facing |
+| BRIEF.md content | User writes in their own language naturally; the system does not translate or constrain it |
+| FCPXML / .prproj content | Generated file content uses the NLE's own language handling. Clip names, sequence names, marker text are in whatever language the user's media uses |
+| Workspace directory names | Always English (`source/`, `bins/`, `sequences/`, `analysis/`, `renders/`) for filesystem consistency and to avoid encoding issues in paths. Display names in the UI can be localized |
+| caltools CLI output | Internal tool, never shown to users in the plugin context |
+| Code comments and variable names | English, standard software practice |
+
+### Technical Implementation
+
+**String extraction and management:**
+
+All user-facing strings are wrapped in translation functions, never hardcoded:
+
+- **JavaScript (UXP plugin, companion app)**: `t("settings.language.label")` using a lightweight i18n library (e.g., `i18next` or a custom 200-line implementation). The translation function returns the localized string for the current locale, falling back to English if the key is missing.
+- **Python (Resolve bridge, companion app backend)**: `t("settings.language.label")` or `gettext("Settings")` using Python's `gettext` module or a similar thin wrapper.
+- **Swift (FCP Workflow Extension)**: `NSLocalizedString("settings.language.label", comment: "Label for language setting in preferences")` using Apple's standard localization system with `.strings` / `.stringsdict` files.
+
+**String storage:**
+
+Translation files are stored in a `locales/` directory within each plugin's bundle:
+
+```
+locales/
+├── en.json          # English (source of truth)
+├── ja.json          # Japanese
+├── es.json          # Spanish
+├── de.json          # German
+├── fr.json          # French
+├── pt-BR.json       # Portuguese (Brazil)
+├── ko.json          # Korean
+└── zh-CN.json       # Chinese (Simplified)
+```
+
+Each file is a flat or nested JSON object:
+
+```json
+{
+  "settings": {
+    "language": {
+      "label": "Language",
+      "description": "Choose the language for the Agent interface"
+    },
+    "api_keys": {
+      "title": "API Keys",
+      "add": "Add Key",
+      "remove": "Remove",
+      "validate": "Validate"
+    }
+  },
+  "chat": {
+    "placeholder": "Type a message...",
+    "send": "Send",
+    "attach": "Attach files"
+  },
+  "errors": {
+    "connection_lost": "Connection to Agent backend lost. Reconnecting...",
+    "disk_full": "Not enough disk space. Free up {amount} to continue."
+  }
+}
+```
+
+**Pluralization:**
+
+Pluralization rules vary significantly across languages (English has 2 forms, Russian has 3, Arabic has 6). The system uses ICU MessageFormat for all pluralized strings:
+
+```
+"clips_added": "{count, plural, one {Added {count} clip to the timeline} other {Added {count} clips to the timeline}}"
+```
+
+For the Swift plugin, `.stringsdict` files handle pluralization natively using Apple's CLDR-based plural rules.
+
+**Number and date formatting:**
+
+- **JavaScript**: `Intl.NumberFormat` and `Intl.DateTimeFormat` with the user's locale. Numbers use locale-appropriate decimal separators (`,` vs `.`) and thousands separators. Dates use locale-appropriate ordering (MM/DD/YYYY vs DD/MM/YYYY vs YYYY-MM-DD).
+- **Python**: `locale` module for number formatting, `babel` library for date formatting.
+- **Swift**: `NumberFormatter` and `DateFormatter` from Foundation, configured with the user's locale.
+
+**Right-to-left (RTL) support:**
+
+Arabic and Hebrew require right-to-left layout. If Phase 3 includes these languages:
+
+- **CSS (UXP plugin)**: Use logical properties (`margin-inline-start` instead of `margin-left`, `padding-inline-end` instead of `padding-right`). Set `direction: rtl` on the root element when the locale is RTL. Test all layout components — chat bubbles, sidebars, progress bars, timeline previews — in RTL mode.
+- **SwiftUI (FCP extension)**: Use `.environment(\.layoutDirection, .rightToLeft)` modifier. SwiftUI handles most RTL layout automatically, but custom drawing code and manual positioning must be audited.
+- **Python GUI (Resolve companion)**: If using a web-based UI (Electron or similar), same CSS approach as UXP. If using native widgets (tkinter, Qt), use the framework's RTL support.
+- **Testing**: Every UI component must be visually tested in both LTR and RTL modes. Screenshots for both directions are included in the test suite.
+
+**Character encoding:**
+
+UTF-8 everywhere, no exceptions:
+- All source files are UTF-8.
+- All JSON files (locales, sequences, analysis, sessions) are UTF-8.
+- All API requests and responses use UTF-8.
+- FCPXML uses UTF-8 natively (XML declaration: `<?xml version="1.0" encoding="UTF-8"?>`).
+- `.prproj` files use UTF-8 (gzipped XML, UTF-8 encoded).
+- File paths on macOS are UTF-8 (HFS+ and APFS both use Unicode).
+- The backend server sets `Content-Type: application/json; charset=utf-8` on all responses.
+
+### Agent Language
+
+The agent (Claude) responds in the user's language by default. Claude natively supports all Phase 2 languages at high quality — no translation layer is needed for agent responses.
+
+**Language detection and selection:**
+1. On first launch, the system reads the user's macOS system language (`NSLocale.current.languageCode`).
+2. If the system language is in the supported list, the agent is configured to respond in that language via a system prompt prefix: "Respond in Japanese." (or equivalent).
+3. The user can override this in Settings > Language > Agent Language, choosing from: "System Default", "English", or any supported language.
+4. The override is stored in user preferences and takes effect immediately (no restart required).
+
+**Technical terminology handling:**
+- NLE-specific terms (clip, timeline, sequence, bin, track, marker, transition, keyframe, render, export) stay in English regardless of the agent's response language. These terms are universal across all three NLEs and are used in their English form by video editors worldwide, even in non-English-speaking countries.
+- The agent naturally mixes these terms into localized responses: "タイムラインに5つのclipを追加しました。" (Added 5 clips to the timeline.)
+- If a user explicitly asks for localized terminology, the agent accommodates but defaults to English terms for precision.
+
+---
+
+## User Onboarding Flows Per NLE
+
+### First-Time Experience (After Authentication)
+
+The onboarding flow begins after the user has installed the plugin and entered at least a Claude API key (see Authentication and Onboarding section). The goal is to get the user to a meaningful result — analyzed footage, a built sequence, or an organized workspace — within their first 5 minutes.
+
+#### Step 1: "What brings you here?"
+
+A simple, visually clean selection screen with three cards. Each card has an icon, a heading, and a one-line description:
+
+| Card | Heading | Description | Flow |
+|------|---------|-------------|------|
+| Footage icon | "I have footage to organize" | "Import clips and let Agent analyze, sort, and prep them" | Workspace creation + media import |
+| Project icon | "I have a project to work on" | "Open an existing timeline and get help editing" | Read NLE project + suggest operations |
+| Explore icon | "I'm just exploring" | "Try Agent with sample footage — no setup needed" | Interactive demo |
+
+The selection screen is shown only on first launch. After the first completed workflow, subsequent launches go directly to the chat interface with a "Welcome back" greeting.
+
+#### Step 2: Guided First Task
+
+Based on the user's selection, the agent walks them through a complete workflow with minimal friction. The agent uses the same chat interface that will be their ongoing workspace — no special "tutorial mode" with different UI.
+
+**"I have footage to organize" path:**
+
+1. **Media import**: The agent prompts: "Drag your footage onto this panel, or click Attach to browse." The plugin accepts dropped files/folders and creates a workspace.
+   - The agent creates a workspace with a descriptive name inferred from the folder name or file metadata (e.g., "Beach Shoot July 2026").
+   - Source media is symlinked into the workspace `source/video/` directory.
+   - The agent reports: "Created workspace 'Beach Shoot July 2026' with 12 video clips."
+
+2. **Auto-analysis**: The agent immediately submits all clips for content analysis and transcription. "Let me analyze your footage. This takes about a minute per clip — I'll let you know when it's done."
+   - Progress indicators show which clips are being processed.
+   - Analysis and transcription run in parallel (both are async jobs).
+
+3. **Results overview**: When analysis completes, the agent presents a structured summary:
+   - "Found 8 usable interview takes (3 with strong sound bites), 3 B-roll shots (beach, sunset, crowd), and 1 clip that's out of focus."
+   - Each category links to the relevant analysis files and source clips.
+   - The agent organizes clips into bins: `bins/interviews/`, `bins/b-roll/`, `bins/unusable/`.
+
+4. **First sequence suggestion**: "Want me to build a stringout with the best interview takes, ordered by topic?" or "I can put together a 60-second highlight with the best moments." The agent proposes a concrete next step based on the analyzed content.
+
+5. **Result**: If the user accepts, the agent builds the sequence and presents it. The user sees their first AI-built sequence in the NLE's timeline. The agent ends with: "That's your first stringout. You can scrub through it in your editor, and tell me if you want to rearrange, trim, or add anything."
+
+**"I have a project to work on" path:**
+
+1. **Project read**: The agent reads the NLE's currently active project or timeline.
+   - Premiere: Reads via `app.project` (UXP) — enumerates sequences, bins, media.
+   - Resolve: Reads via `GetCurrentProject()` → `GetCurrentTimeline()` — enumerates tracks, clips.
+   - FCP: Reads the active library/event via ProVideo Framework (read-only).
+
+2. **Project summary**: The agent presents what it found: "I see your project 'Client Edit v3' has 3 sequences. The active timeline 'Main Edit' has 24 clips across 3 video tracks and 2 audio tracks. Total duration: 4:32."
+
+3. **Suggested actions**: Based on the project state, the agent suggests 3-4 relevant actions:
+   - "Add captions to the active timeline" (if no captions detected)
+   - "Find B-roll for gaps in the timeline" (if gaps detected between clips)
+   - "Export this sequence for another editor" (always relevant)
+   - "Analyze the footage quality" (if media hasn't been analyzed)
+   - "Reorganize your bins" (if bins appear disorganized or flat)
+
+4. The user picks an action or types their own request, and the agent executes it.
+
+**"I'm just exploring" path:**
+
+1. **Sample footage**: The agent loads bundled sample footage (included in the installer, approximately 50MB — 6 short clips: 2 interview takes, 2 B-roll shots, 1 title card, 1 music track).
+   - A sample workspace "Agent Demo" is created automatically.
+   - Source media is already analyzed (pre-computed analysis results are bundled to avoid API costs during the demo).
+
+2. **Interactive tour** (agent-guided, conversational):
+   - Agent: "I've loaded some sample footage to show you around. Here's what we're working with: [summary of sample clips]. Try asking me to 'build a 30-second highlight' or 'organize these clips by type.'"
+   - The user types a command. The agent executes it and explains what it did.
+   - If the user is hesitant, the agent offers suggestions after 30 seconds of inactivity: "You can try: 'add captions to the highlight', 'make a portrait version for Instagram', or 'export to Premiere.'"
+
+3. **Tour milestones** (the agent tracks progress and suggests the next demo if the user hasn't tried it):
+   - Analysis demo: "Try 'analyze this footage'" → shows content analysis results
+   - Sequence demo: "Try 'build a 30-second highlight'" → creates a sequence
+   - Editing demo: "Try 'add captions'" or "'swap the first two clips'" → modifies the sequence
+   - Export demo: "Try 'export to Premiere'" or "'render this'" → generates output
+
+4. **Transition to real footage**: After 2-3 demo interactions, the agent suggests: "Ready to try with your own footage? Just drag it in or click Attach." This naturally transitions the user from demo mode to productive use.
+
+### Per-NLE Onboarding Differences
+
+While the agent's conversational flow is identical across NLEs, the plugin setup and spatial orientation differ.
+
+**Premiere Pro:**
+- **Plugin location**: Window > Extensions > Agent. The onboarding flow includes a screenshot or animation showing where to find this menu.
+- **Panel docking**: After the panel opens, the agent suggests: "Tip: You can dock this panel in your workspace layout by dragging the panel tab to any edge or panel group." A brief animation shows docking in action.
+- **Project integration demo**: "I can read your current Premiere project. I see [project name] is open with [N] sequences. Want me to take a look?" This demonstrates that the agent is aware of the NLE's state.
+- **ExtendScript notice**: On first timeline operation, if the agent uses ExtendScript (fallback tier), it briefly explains: "I used Premiere's scripting bridge to add those clips. Some operations are faster through Premiere's file format — I'll always pick the best path automatically."
+
+**DaVinci Resolve:**
+- **Companion app**: The agent runs as a separate companion app, not a panel inside Resolve. Onboarding explains this: "Agent runs alongside Resolve in its own window. Position it wherever is convenient — many editors keep it on a second monitor or as a sidebar."
+- **Connection indicator**: The companion app shows a persistent connection indicator. Onboarding explains: "The green dot means Agent is connected to Resolve and can read your timeline. If it turns red, check that Resolve's scripting is enabled in Preferences > System > General > External Scripting Using > Local."
+- **Studio requirement**: If the free version of Resolve is detected (scripting API is not available), the onboarding explains: "Some features require DaVinci Resolve Studio for direct timeline control. I can still help with media analysis, organization, and generating FCPXML files that you can import into Resolve."
+- **Resolve-specific features**: The agent highlights Resolve-specific capabilities: "I can work with your Fusion compositions, Color pages (via FCPXML markers), and Fairlight audio tracks."
+
+**Final Cut Pro:**
+- **Workflow Extension location**: Window > Extensions > Agent. Similar guidance as Premiere but with FCP-specific screenshots.
+- **FCPXML workflow explanation**: Since FCP modifications happen via FCPXML import, the onboarding explains the pattern upfront: "When I make changes to your timeline, I'll generate an XML file and walk you through importing it. It takes two clicks: File > Import > XML, then select the file. I'll always have it ready on your Desktop."
+- **Library awareness**: The agent demonstrates reading the current FCP library: "I can see your library '[Library Name]' with [N] events. I'll work within your existing library structure."
+- **Roles system**: FCP uses audio/video roles instead of numbered tracks. The onboarding explains: "Final Cut uses roles to organize clips. I'll respect your existing role assignments and suggest new roles when organizing footage."
+
+### Re-Engagement
+
+When the user returns after a period of inactivity, the agent should feel like a colleague who remembers context.
+
+**Session resumption (same day):**
+- If the user closed and reopened the plugin within the same day, the agent loads the previous session and greets: "Welcome back. We were working on [workspace name] — [brief description of last activity]. Ready to continue?"
+
+**Session resumption (1-7 days):**
+- The agent checks for unfinished work across all workspaces.
+- "Welcome back! Last time you were working on 'Client Edit v3' — you had a stringout with 12 clips. Want to pick up where you left off?"
+- If analysis or transcription jobs completed while the user was away: "While you were away, the analysis of 8 clips in 'Beach Shoot' finished. Here's a summary of what I found."
+
+**Session resumption (7+ days):**
+- "Welcome back! It's been a while. Here's a quick recap of your workspaces:" followed by a list of recent workspaces with their last activity date and status.
+- If there have been product updates since the last session: "A few things are new since your last visit: [1-2 sentence summary of notable updates]."
+
+**Unfinished work detection:**
+- The agent scans workspaces for sequences that were created but never rendered, analysis jobs that were started but not reviewed, and BRIEF.md files with TODO markers.
+- This is surfaced as a gentle suggestion, not a nagging reminder: "By the way, the 'Product Demo' workspace has an unrendered sequence. Want to revisit it?"
+
+---
+
+## Documentation Strategy
+
+### User Documentation
+
+User documentation is the primary support channel. It must be comprehensive enough to answer most questions without requiring human support, while being concise enough that users actually read it.
+
+**Platform and hosting:**
+- Self-hosted documentation site using a modern docs framework (Mintlify, GitBook, or Nextra). The site is searchable, versioned, and mobile-responsive.
+- Accessible from `docs.wideframe.com` and from in-app links.
+- Documentation source lives in the main repository alongside code (`docs/` directory) to ensure docs are updated when features change.
+
+**Information architecture:**
+
+```
+docs/
+├── getting-started/
+│   ├── installation.md               # Download, install, system requirements
+│   ├── setup-premiere.md             # Premiere-specific setup
+│   ├── setup-resolve.md              # Resolve-specific setup
+│   ├── setup-fcp.md                  # FCP-specific setup
+│   ├── api-keys.md                   # How to get and enter API keys
+│   └── first-workflow.md             # Your first 5 minutes with Agent
+├── guides/
+│   ├── organizing-footage.md         # Workspace creation, media import, bins
+│   ├── building-selects.md           # Selects workflow, stringouts
+│   ├── creating-ads.md              # Ad creation (hook/body/CTA)
+│   ├── multicam-editing.md          # Multi-camera sync and editing
+│   ├── adding-captions.md           # Captioning workflow
+│   ├── image-organization.md        # Photo culling and sorting
+│   ├── cloud-storage.md             # Dropbox, Google Drive, Frame.io, Backblaze
+│   ├── ai-generation.md             # Video, image, audio, music generation
+│   ├── exporting-to-nle.md          # .prproj export, FCPXML export, OTIO
+│   └── proxy-workflows.md          # Working with proxy media
+├── nle-guides/
+│   ├── premiere-tips.md             # Premiere-specific features and limitations
+│   ├── resolve-tips.md              # Resolve-specific features, Studio vs Free
+│   └── fcp-tips.md                  # FCP-specific features, FCPXML workflow
+├── reference/
+│   ├── settings.md                  # All settings and their effects
+│   ├── keyboard-shortcuts.md        # Keyboard shortcuts (if any)
+│   ├── supported-formats.md         # Supported video, audio, and image formats
+│   ├── system-requirements.md       # OS versions, NLE versions, hardware
+│   └── glossary.md                  # Terms used in the product
+├── troubleshooting/
+│   ├── common-issues.md             # FAQ / common problems and solutions
+│   ├── connection-issues.md         # Backend not connecting, NLE not detected
+│   ├── analysis-failures.md         # API errors, timeouts, quality issues
+│   ├── export-issues.md             # .prproj / FCPXML import problems
+│   └── debug-bundle.md             # How to export and send debug info
+└── changelog/
+    ├── 1.0.md                       # Version 1.0 release notes
+    ├── 1.1.md                       # Version 1.1 release notes
+    └── ...
+```
+
+**In-app contextual help:**
+- Every plugin panel includes a "?" button in the header that opens the relevant documentation page based on the current context.
+- If the user is on the settings panel, "?" opens `settings.md`.
+- If the user is mid-workflow (e.g., the agent just created a sequence), "?" opens the relevant guide.
+- If the user has just encountered an error, "?" opens the troubleshooting page for that error category.
+- The contextual mapping is maintained in a JSON config file within the plugin: `help_context.json` maps UI states to doc URLs.
+
+**Video tutorials:**
+- 3-5 minute screencasts for each major workflow, recorded with actual product footage.
+- Hosted on YouTube (unlisted playlist) and embedded in the corresponding doc pages.
+- Each video follows a consistent format: problem statement (10s) → solution walkthrough (2-3 min) → result showcase (30s) → "What next?" prompt linking to the next tutorial.
+- Videos are re-recorded when the UI changes significantly. Minor UI changes are addressed with text annotations rather than full re-records.
+- Subtitles provided in all Phase 2 languages (generated using the product's own transcription pipeline — a nice dogfooding opportunity).
+
+**Tooltips:**
+- Every interactive element in the plugin UI (buttons, toggles, input fields, menu items) has a tooltip.
+- Tooltips appear after 500ms hover delay and contain 1-2 sentences explaining the element's function.
+- Tooltips are localized along with all other UI strings.
+- Complex elements (e.g., the fallback tier indicator in developer mode) have extended tooltips that appear after a longer hover (1500ms) with more detailed explanation.
+
+### API Documentation
+
+The backend's REST and WebSocket APIs are documented for internal development and for potential future third-party integrations.
+
+**REST API (OpenAPI 3.0):**
+- Auto-generated from FastAPI route definitions using FastAPI's built-in OpenAPI schema generation.
+- Available at `http://localhost:PORT/docs` (Swagger UI) and `http://localhost:PORT/redoc` (ReDoc) in development mode.
+- Not exposed in production builds (the documentation endpoint is disabled, but the schema can be exported for reference).
+- Includes request/response examples for every endpoint, validation rules, and error response schemas.
+
+**WebSocket protocol specification:**
+- Documented in a standalone `docs/dev/websocket-protocol.md` file.
+- Covers: connection handshake, message framing, event types, reconnection behavior, error codes.
+- Each event type is documented with its JSON schema, example payloads, and expected client behavior.
+
+**Abstract timeline model:**
+- Documented with JSON Schema (`docs/dev/abstract-timeline-schema.json`) and a narrative guide (`docs/dev/abstract-timeline-guide.md`).
+- The narrative guide explains design decisions, translation rules to each NLE format, and migration patterns for schema changes.
+- Updated whenever new fields are added to the abstract model.
+
+### Developer Documentation
+
+Internal documentation for the engineering team, covering architecture, setup, and contribution guidelines.
+
+**Architecture overview:**
+- High-level system diagram (same as the Architecture Overview section of this plan, kept up to date).
+- Narrative walkthrough of the request lifecycle: user message → plugin → backend → LLM → NLE adapter → plugin.
+- Data flow diagrams for complex workflows: analysis pipeline, transcription pipeline, export pipeline.
+- Decision tree documentation: how the agent selects integration tiers, how it decides whether to act or ask.
+
+**Development environment setup:**
+- Step-by-step guide for setting up each plugin's development environment:
+  - Premiere: UXP Developer Tool installation, manifest configuration, hot reload setup.
+  - Resolve: Python environment setup, scripting API enablement, bridge startup.
+  - FCP: Xcode project setup, entitlements configuration, Workflow Extension debugging.
+- Backend setup: Python environment, virtual environment, dependency installation, environment variables, debug mode.
+- End-to-end test setup: how to run the full integration test suite with actual NLE installations.
+
+**Contributing guide:**
+- Code style: Python (Black formatter, 88-char line width, type hints required), JavaScript (Prettier, ESLint with Airbnb config), Swift (Swift standard style, SwiftLint).
+- PR process: branch naming (`feat/`, `fix/`, `refactor/`, `docs/`), PR template, review requirements (at least one reviewer, all tests pass, no new warnings).
+- Testing requirements: unit tests required for all new core logic, integration tests required for new NLE operations, end-to-end tests for new workflows.
+- Commit message format: conventional commits (`feat: add multicam angle selection`, `fix: handle missing symlink targets gracefully`).
+
+**Plugin development guides:**
+- Per-NLE guides explaining the plugin architecture, how to add new NLE operations, how to handle the fallback chain, and how to test against the NLE.
+- Debugging tips specific to each NLE's extension environment (UXP DevTools, Python debugger attachment, Xcode debugger for Workflow Extensions).
+
+**FCPXML generator guide:**
+- Detailed documentation of the spine construction algorithm — how the abstract model's flat clip list is converted to FCPXML's hierarchical spine structure with connected clips and anchored items.
+- How to add support for new FCPXML element types (e.g., new effect types, new metadata fields).
+- Conformance testing against Apple's FCPXML DTD and the FCPXML validation tool.
+
+**Abstract model extension guide:**
+- How to add new fields to the abstract model without breaking existing sequences.
+- Migration strategy: all new fields must have default values, older sequence files must load without errors.
+- How to update all three NLE adapters (Premiere, Resolve, FCP) when the abstract model changes.
+- How to update the `.prproj` generator when adding fields that map to Premiere-specific properties.
+
+### Documentation Maintenance
+
+**Co-location with code:**
+- Documentation lives in the `docs/` directory in the main repository. It is versioned alongside code.
+- PRs that change user-facing behavior must include corresponding documentation updates. The PR template includes a "Documentation" checkbox: "Does this PR require doc updates? If yes, are they included?"
+- CI runs a doc linter that checks for broken internal links, orphaned pages (not linked from any navigation), and stale screenshots.
+
+**Regular review cadence:**
+- Monthly: A team member reads through the 10 most-visited documentation pages and verifies accuracy against the current codebase. Outdated content is flagged and updated.
+- Quarterly: Full documentation audit. Every page is checked for accuracy, completeness, and relevance. Pages for removed features are archived.
+- On major release: All "Getting Started" and NLE-specific guides are re-verified end-to-end by following them on a clean machine.
+
+**User feedback:**
+- Every documentation page includes a "Was this helpful?" widget (thumbs up / thumbs down) at the bottom.
+- Thumbs down responses prompt a text field: "What was missing or unclear?" Responses are collected in a simple feedback database.
+- Feedback is reviewed weekly and high-frequency pain points are prioritized for doc improvements.
+- A "Suggest an edit" link on each page opens the source file in the repository for users who want to contribute directly.
+
+---
+
+## Legal, Compliance, and Data Privacy
+
+### Data Privacy Principles
+
+The system is designed around a core principle: **user data stays on the user's machine.** There is no Wideframe-operated cloud service that stores user media, conversations, or project files. All processing happens locally (on the user's machine) or via direct API calls to third-party services that the user has explicitly configured with their own API keys.
+
+**What data exists and where:**
+
+| Data Type | Location | Who Controls It | Transmitted Externally? |
+|-----------|----------|-----------------|------------------------|
+| Source media files | User's filesystem | User | Only when user explicitly requests analysis/transcription (sent to Gemini/AssemblyAI) |
+| Workspace files (sequences, analysis, renders) | `~/Documents/Wideframe/` | User | Never |
+| Conversation history | `~/.wideframe/sessions/` | User | Sent to Claude API for LLM inference (user's own API key) |
+| API keys | macOS Keychain | User | Each key sent only to its respective service |
+| Cloud OAuth tokens | macOS Keychain | User | Sent only to the respective cloud service |
+| Log files | `~/.wideframe/logs/` | User | Never (unless user manually sends debug bundle) |
+| Application preferences | `~/Library/Preferences/com.wideframe.agent.plist` | User | Never |
+| Cached analysis results | `~/.wideframe/cache/` | User | Never |
+
+### GDPR Compliance
+
+The General Data Protection Regulation applies to users in the European Economic Area. The product's architecture is inherently GDPR-friendly because data does not leave the user's machine.
+
+**Lawful basis for processing:**
+- The agent processes user data (media files, conversations) based on the user's explicit request — legitimate interest and consent. The user types "analyze this footage" and the agent processes it. There is no background processing, no profiling, no automated decision-making beyond what the user explicitly requests.
+
+**Data minimization:**
+- The agent processes only the data the user provides in the current context. It does not scan the user's filesystem, index their media library, or access files the user has not explicitly shared.
+- API calls to third-party services send only the minimum data required: media files for analysis (downscaled before upload to reduce data transfer), audio for transcription, text prompts for LLM inference.
+
+**Right to access:**
+- All user data is on the user's machine in accessible formats (JSON files, filesystem directories). The user can browse, read, and export their data at any time without needing to request it from Wideframe.
+
+**Right to erasure ("Delete All My Data"):**
+- A "Delete All My Data" button in Settings > Privacy performs a complete data purge:
+  1. All workspaces and their contents (`~/Documents/Wideframe/`) — with a clear warning that this includes sequences, renders, analysis results, and bin organization. Source media (the symlink targets) are NOT deleted — only the symlinks and workspace artifacts.
+  2. All analysis and transcription cache (`~/.wideframe/cache/`)
+  3. All session history (`~/.wideframe/sessions/`)
+  4. All API keys from macOS Keychain (Claude, Gemini, AssemblyAI, ElevenLabs, OpenAI)
+  5. All cloud OAuth tokens from macOS Keychain (Dropbox, Google Drive, Frame.io, Backblaze)
+  6. All log files (`~/.wideframe/logs/`)
+  7. Application preferences (`~/Library/Preferences/com.wideframe.agent.plist`)
+  8. Backend PID file and any temporary files
+- The operation requires explicit confirmation through a two-step dialog:
+  - Step 1: "This will permanently delete all Agent data, including workspaces, analysis results, and settings. Your source media files will NOT be affected. Type 'DELETE' to confirm."
+  - Step 2: "Are you absolutely sure? This cannot be undone." [Delete Everything] [Cancel]
+- After deletion, the plugin returns to the first-run onboarding state.
+
+**Right to data portability:**
+- Sequence files are JSON — portable and human-readable.
+- Sequences can be exported to `.prproj` (Premiere) or FCPXML (FCP/Resolve) — industry-standard interchange formats.
+- Analysis results are Markdown files — universally readable.
+- Transcripts are JSON with standard schema — parseable by any tool.
+- Conversation history is JSONL — standard structured format.
+
+**Data Protection Officer:**
+- Not required for the current company size and processing activities, but a privacy contact is designated: `privacy@wideframe.com`.
+
+### CCPA Compliance
+
+The California Consumer Privacy Act applies to California residents. The product's local-only architecture makes CCPA compliance straightforward.
+
+- **Right to know**: All data is on the user's machine. No data is collected by Wideframe.
+- **Right to delete**: "Delete All My Data" (same as GDPR erasure).
+- **Right to opt-out of sale**: Wideframe does not sell user data. There is no data to sell — we don't have it.
+- **Non-discrimination**: No features are withheld from users who exercise privacy rights.
+
+### Third-Party API Data Handling
+
+While the product itself stores no data externally, it makes API calls to third-party services. Users must understand what data flows where.
+
+**Disclosure at API key setup:**
+When the user enters each API key, a brief disclosure explains what data will be sent to that service:
+
+| Service | Data Sent | When | Disclosure Text |
+|---------|-----------|------|-----------------|
+| Claude (Anthropic) | Conversation text, system prompts | Every chat message | "Your messages and the agent's responses are sent to Anthropic's Claude API for processing. Anthropic's data retention policy applies." |
+| Gemini (Google) | Video frames (downscaled), images | When you request content analysis | "Video frames and images are sent to Google's Gemini API for visual analysis. Media is downscaled before upload. Google's API data usage policy applies." |
+| AssemblyAI | Audio (extracted from video) | When you request transcription | "Audio is extracted and sent to AssemblyAI for speech-to-text transcription. AssemblyAI's privacy policy applies." |
+| ElevenLabs | Text prompts | When you request voiceover/music | "Text prompts are sent to ElevenLabs for audio generation." |
+| OpenAI | Text/image prompts | When you request Sora/DALL-E generation | "Prompts are sent to OpenAI for content generation." |
+
+Each disclosure includes a link to the respective provider's privacy policy and terms of service. The user must acknowledge the disclosure (checkbox: "I understand") before the key is saved.
+
+**No Wideframe intermediary:**
+API calls go directly from the user's machine to the service endpoint. Wideframe does not operate a proxy, relay, or any intermediary server. The user's API key is used for authentication — Wideframe never sees the request or the response.
+
+### NLE Vendor Agreement Compliance
+
+Each NLE distribution channel has its own compliance requirements.
+
+**Adobe Exchange (Premiere Pro plugin):**
+- The plugin must comply with the Adobe Exchange Developer Agreement.
+- Key requirements: no access to user's Adobe account credentials, no collection of Adobe-specific telemetry, no bypassing of Premiere's license checks or DRM, no modification of Premiere's installation files.
+- The plugin's privacy practices must be disclosed in the Adobe Exchange listing.
+- The plugin must work without an internet connection for offline-supported features (see Offline Capabilities section).
+- Review process: Adobe reviews the plugin for compliance before listing. Updates are also reviewed.
+
+**Apple App Store (Final Cut Pro Workflow Extension):**
+- The FCP plugin is distributed through the Mac App Store as part of the companion app.
+- Apple App Store Review Guidelines compliance:
+  - **Sandbox**: The app must run inside the macOS App Sandbox. All file access through security-scoped bookmarks.
+  - **Privacy**: App privacy labels on the App Store listing must accurately reflect data handling. For this product: "Data Not Collected" for most categories, "Data Linked to You" for any usage analytics (if any are added in the future — currently none).
+  - **In-app purchases**: If the product uses a subscription model, Apple's in-app purchase system must be used for App Store distribution (30% cut). Alternative: distribute outside the App Store (notarized DMG) to avoid the App Store fee.
+  - **No private APIs**: The plugin must not use any private Apple APIs. All Apple framework usage must be through documented public APIs.
+  - **Backend disclosure**: The review notes must explain that the app communicates with a local backend server on localhost. This is allowed but must be disclosed.
+- Review process: initial review typically takes 1-3 days. Updates are reviewed as well.
+
+**Blackmagic (DaVinci Resolve companion app):**
+- Resolve does not have a formal plugin marketplace or vendor agreement.
+- The Python scripting API is documented and officially supported for Studio users.
+- The companion app is distributed independently (notarized DMG or Homebrew cask).
+- No vendor review process, but the app should follow Blackmagic's scripting API documentation and not use undocumented endpoints.
+
+### Liability and Disclaimers
+
+**Software warranty:**
+- The product is provided "as is" without warranty of any kind, express or implied. This is standard for software products and is stated in the EULA.
+- No guarantee of AI output quality: the agent's editing decisions, analysis results, and generated content are AI-produced and may contain errors. The user is responsible for reviewing all output before use.
+
+**Source media safety guarantee:**
+- The product is architecturally designed to never modify or delete the user's source media. This is enforced at multiple layers (see Security Model section).
+- The EULA states this design intent while noting that no software can guarantee zero risk of data loss. Users should maintain backups of their media (standard practice in video production).
+
+**AI-generated content:**
+- Content generated by AI tools (Sora, Veo, DALL-E, ElevenLabs) is subject to each provider's terms of service regarding usage rights, attribution, and restrictions.
+- The user is responsible for ensuring their use of AI-generated content complies with applicable laws and the content provider's terms.
+- The product does not add watermarks or metadata to AI-generated content beyond what the provider adds natively.
+
+**Indemnification:**
+- The EULA includes a standard indemnification clause: the user agrees not to hold Wideframe liable for damages resulting from use of the product, except where prohibited by law.
+- This is particularly relevant for AI-generated content used in commercial productions — the user bears responsibility for clearance and rights.
+
+### Intellectual Property
+
+**Proprietary components (closed source):**
+- All agent operational logic (the "brain"): workflow engine, decision trees, selects engine, ad engine, multicam engine, transform calculator, analysis pipeline.
+- All NLE plugin code: UXP panel, Python bridge, Swift Workflow Extension.
+- FCPXML generator: the spine construction algorithm and all FCPXML element generation code.
+- `.prproj` generator: the binary-level project file construction and mutation code.
+- SKILL.md / CLAUDE.md content: the operational cookbook that encodes agent behavior.
+
+**Open-source considerations:**
+- **Abstract timeline model**: Consider publishing the JSON Schema and specification as an open standard. The video editing community lacks a good interchange format — OTIO exists but has limited adoption. An open, well-documented abstract timeline model could become a community standard and increase the product's ecosystem value.
+- **Translation rules**: The mapping between abstract model and NLE-specific formats (see Translation Rules table) could be published alongside the abstract model to help interoperability.
+
+**Open-source dependencies and compliance:**
+- **FFmpeg**: Licensed under LGPL 2.1 or GPL 2.0 (depending on build configuration). If distributed as a bundled binary:
+  - LGPL build: must provide a way for users to substitute their own FFmpeg build (dynamic linking or replaceable binary). The bundled binary is in `bin/ffmpeg` and can be replaced.
+  - GPL build: the entire application that links to FFmpeg must be GPL-compatible — this is incompatible with closed-source distribution. Use LGPL build only.
+  - Attribution: FFmpeg license and copyright notice must be included in the application's "About" or "Licenses" section.
+- **jq**: Licensed under MIT. Include license notice in "About" section.
+- **yt-dlp**: Licensed under Unlicense (public domain). No restrictions, but attribution is courteous.
+- **Python dependencies** (backend): Each dependency's license must be compatible with closed-source distribution. A license audit tool (e.g., `pip-licenses`) should be run during CI and block any GPL-only dependencies from entering the dependency tree.
+- **JavaScript dependencies** (UXP plugin): Similarly audited. No GPL-only packages in the dependency tree.
+- **Swift dependencies** (FCP plugin): Typically MIT or Apache 2.0. Audit with Swift Package Manager's license inspection.
+
+**A `LICENSES.txt` file or "Open Source Licenses" section in the application must list all bundled and linked open-source dependencies with their license texts.** This is a legal requirement for LGPL compliance and best practice for all other licenses.
+
+### Terms of Service and Privacy Policy
+
+Before public launch, the following legal documents must be drafted, reviewed by legal counsel, and published:
+
+1. **Terms of Service (ToS)**: Covers acceptable use, limitation of liability, dispute resolution, termination. Hosted at `wideframe.com/terms`.
+2. **Privacy Policy**: Covers what data is (not) collected, third-party API data flows, user rights (GDPR/CCPA), contact information for privacy inquiries. Hosted at `wideframe.com/privacy`.
+3. **End User License Agreement (EULA)**: Covers software license grant, restrictions (no reverse engineering, no redistribution), warranty disclaimer, limitation of liability. Presented during installation and on first launch.
+4. **Cookie Policy**: For the documentation website (if it uses analytics or cookies). The product itself uses no cookies.
+5. **Acceptable Use Policy**: Covers prohibited uses of the AI agent (no generation of harmful content, no circumvention of NLE license restrictions).
+
+All documents must be versioned and dated. Users must be notified of material changes and given the opportunity to review them before continued use.
+## Competitive Analysis and Market Positioning
+
+### Competitor Landscape
+
+The AI-assisted video editing space is fragmenting into four distinct categories: standalone AI editors (replacing the NLE), AI feature layers (built into existing NLEs), workflow-specific automation tools (targeting one editing task), and AI media generation platforms (creating assets, not editing them). Each category competes for a different slice of the editor's attention, time, and budget.
+
+| Competitor | Category | NLE Integration | AI Capabilities | Pricing | Key Differentiator |
+|-----------|----------|-----------------|-----------------|---------|-------------------|
+| Descript | Standalone editor + AI | None (replaces NLE) | Transcription, text-based editing, AI voice, filler word removal, studio sound, eye contact correction | $24-33/mo | Text-based editing paradigm — edit video by editing a transcript |
+| Runway | AI media generation | None (standalone web) | Video generation (Gen-3 Alpha), image generation, training custom models, inpainting, motion brush | $12-76/mo | Generative AI focus, custom model training |
+| CapCut Pro | Mobile/web editor | None (standalone) | Auto-captions, templates, effects, background removal, style transfer, AI copywriting | Free-$10/mo | Consumer-friendly, TikTok/ByteDance integration |
+| Adobe Sensei/Firefly | Built into Premiere | Deep (native) | Auto-color match, scene edit detection, speech-to-text, AI-powered audio cleanup, Firefly image/video generation | Included with CC ($23-55/mo) | Native Adobe integration, zero-friction for existing CC subscribers |
+| DaVinci Neural Engine | Built into Resolve | Deep (native) | Speed warp (optical flow), face detection, magic mask, AI-based object removal, IntelliTrack, voice isolation | Included with Studio ($295 one-time) | Color science leadership, one-time purchase, full post-production suite |
+| Autopod | Premiere plugin | UXP Panel | Multi-camera editing automation, social clip creation, jump cut editor | $29/mo | Podcast/interview specific, proven in that niche |
+| Simon Says | Standalone + plugins | Premiere, FCPX plugins | Transcription (100+ languages), rough cut assembly, subtitle generation | $15-50/mo | Transcription-first, strong multilingual support |
+| Vizard | Web-based | None | AI clip extraction, content repurposing, auto-highlight detection, multi-platform reformatting | $16-67/mo | Content repurposing for social media teams |
+| Gling | Standalone | None | Silence removal, bad take detection, filler word removal, auto-cut | $8-16/mo | YouTube creator focus, simple single-purpose tool |
+| Opus Clip | Web-based | None | AI virality scoring, auto-clip extraction from long-form, multi-platform export | $19-75/mo | Virality prediction, social-first repurposing |
+| Kapwing | Web-based editor | None | Auto-subtitles, AI video generation, smart cut, background removal, resize for platforms | Free-$24/mo | Browser-based, team collaboration, no install |
+| Topaz Video AI | Standalone | None | AI upscaling, deinterlacing, stabilization, frame interpolation, noise reduction | $199-299 one-time | Quality enhancement focus, no editing capability |
+| Timebolt | Standalone | None | Silence detection, auto-cut, multi-track support, Premiere/Resolve/FCP export | $247 one-time | Platform export via XML/EDL, offline processing |
+
+### Our Differentiation
+
+What sets this product apart from every competitor in the landscape:
+
+1. **Lives inside the NLE** — not a separate app the user must switch to. The editor never leaves Premiere, Resolve, or FCP. No alt-tab, no export-import loop, no context switch. The AI is a panel in their existing workspace, not a second application demanding attention.
+
+2. **NLE-agnostic intelligence** — the same agent quality, the same workflow coverage, the same behavioral patterns across all three major NLEs. An editor who switches from Premiere to Resolve does not lose their AI assistant or need to learn a new tool. No competitor offers cross-NLE AI with equivalent depth.
+
+3. **Full workflow coverage** — not just transcription OR generation OR editing, but the entire pipeline from ingest to delivery. Competitors solve one slice: Descript does text-based editing, Runway does generation, Simon Says does transcription, Autopod does multicam. This product handles media analysis, transcription, selects, stringouts, multicam sync, bin organization, ad creation, caption generation, color analysis, audio analysis, AI generation (video, image, voiceover, music), cloud storage integration, and NLE project export — in one unified agent.
+
+4. **Production-grade operations** — multicam sync via audio correlation, stringout assembly with correct trim points, bin organization by editorial purpose, selects pulled from multi-hour footage, frame-accurate clip transforms with subject-aware reframing. These are workflows that no AI competitor handles at production quality. Descript cannot sync two camera angles by audio peaks. Runway cannot build a 30-clip stringout with crossfades. CapCut cannot organize footage into editorial bins.
+
+5. **Source media safety** — never modifies or deletes the user's original files. This is a non-negotiable architectural constraint, not a marketing claim. Every file operation is path-confined. Source directories contain symlinks, not copies. Destructive operations require explicit confirmation. Professional editors entrust this tool with their raw footage because it provably cannot damage it.
+
+6. **Workspace persistence** — analysis results, transcripts, editing instructions, BRIEF.md context, and bin organization accumulate across sessions. The agent remembers what it learned about the footage, what the user asked for, and what editing rules apply. Competitors start from zero every session.
+
+7. **Professional editor focus** — designed for working editors, not content creators. The workflows (selects, stringouts, multicam, color analysis, LUFS measurement, NLE project generation) are post-production workflows that require domain expertise to implement correctly. Consumer tools (CapCut, Kapwing) optimize for speed-to-publish. This product optimizes for editorial quality.
+
+8. **Abstract timeline model** — a canonical data model that is NLE-independent. Sequences built by the agent translate losslessly to Premiere (.prproj), FCP (FCPXML), and Resolve (FCPXML + scripting). The user's editorial intent is captured once and rendered faithfully in their NLE of choice. No competitor has built this translation layer.
+
+### Competitive Risks
+
+**NLE vendors building their own AI.** Adobe's Sensei and Firefly are expanding rapidly. Blackmagic's Neural Engine adds new features every Resolve release. Apple is investing in ML across its ecosystem and could add AI editing features to FCP at any WWDC. If a vendor ships an AI assistant that covers the same workflows, the native integration advantage would be difficult to overcome.
+- *Mitigation*: Move faster, cover more workflows, provide cross-NLE value they can never offer (no vendor will build an AI assistant for a competing NLE). Position as the power tool that extends the vendor's basic AI, not a replacement for it. Maintain deeper workflow coverage (multicam, stringouts, ad creation) that vendors are unlikely to prioritize.
+- *Indicators to watch*: Adobe MAX announcements, Apple WWDC, Blackmagic NAB presentations. If any vendor announces a "conversational AI editing assistant," accelerate launch timeline.
+
+**Descript adding NLE integration.** Descript has raised significant funding and could build Premiere/FCP plugins. Their text-based editing paradigm is compelling for certain workflows (interview editing, podcast production). If Descript ships an NLE plugin with transcript-based editing, they become a direct competitor for the interview/podcast segment.
+- *Mitigation*: Deeper integration (read/write the NLE's native format, not just import/export). Broader workflow coverage (Descript focuses on dialogue-heavy content; this product handles B-roll, montage, multicam, color, audio mixing). Production-grade quality (Descript targets creator-grade output, not broadcast).
+- *Indicators to watch*: Descript job postings for NLE integration engineers, Descript API announcements, Descript plugin marketplace.
+
+**Open-source AI editing tools.** Community-built tools (auto-editor, Whisper-based subtitle generators, FFmpeg automation scripts) could replicate individual features at zero cost. If a well-maintained open-source project covers 80% of the workflows at 0% of the cost, price-sensitive users leave.
+- *Mitigation*: The value is in the integrated experience and production-quality decision-making, not individual tools. Open-source tools require technical setup, command-line usage, and manual orchestration. This product bundles everything into a single panel with an agent that handles orchestration. The 10x in usability justifies the price for professional editors whose time is expensive.
+
+**Price pressure from free AI tools.** CapCut, Kapwing, and other consumer tools are adding AI features at zero or near-zero cost. Editors who only need auto-captions or simple cuts may not see the value in a paid tool. Downward price pressure could compress willingness to pay.
+- *Mitigation*: Target professional editors and post-production facilities where time savings translate directly to revenue. A freelance editor billing $75/hour who saves 5 hours/week on selects and stringouts saves $1,500/month — the $29/month Pro tier is trivially justified. Offer clear ROI calculators in marketing. Avoid competing on price with consumer tools; compete on workflow depth and time savings.
+
+**AI model quality regression or provider instability.** If Claude, Gemini, or other model providers degrade quality, raise prices, or change terms of service, the product's core intelligence is affected. A model provider outage means the agent cannot reason.
+- *Mitigation*: Abstract the LLM interface so models can be swapped. Maintain fallback models for critical operations (e.g., if Claude is down, route simple classification tasks to a local model). Cache common reasoning patterns. Ensure all non-AI operations (workspace management, sequence building, NLE export) work without any model access.
+
+### Go-To-Market Strategy
+
+**Launch market**: Professional video editors working in Premiere Pro. Premiere has the largest market share among professional editors (estimated 60-70% of the post-production market), has the most mature plugin ecosystem, and the existing `.prproj` generator is battle-tested. Launch with Premiere first, add FCP second, Resolve third.
+
+**Wedge workflow**: Selects and stringout automation. This is the single most tedious and time-consuming editing task. Editors spend hours watching raw footage, marking selects, and assembling stringouts. The agent can analyze, transcribe, identify best moments, and assemble a rough stringout in minutes. The time savings are dramatic and immediately measurable. Every editor who has pulled selects from 6 hours of interview footage understands the value proposition without explanation.
+
+**Expansion path**:
+1. **Selects/stringouts** (launch) — the wedge that proves value
+2. **Ad creation** (month 2-3) — hook-body-CTA structure, platform-specific formatting, A/B variant generation
+3. **Multicam automation** (month 3-4) — sync by audio, auto-switch by speaker, stringout from multicam source
+4. **Full editing assistance** (month 4-6) — caption generation, color analysis, audio normalization, AI generation, cloud integration
+5. **Team workflows** (month 6-12) — shared workspaces, collaborative editing, enterprise features
+
+**Distribution channels**:
+- Adobe Exchange Marketplace — primary discovery for Premiere users (40,000+ monthly active plugin searches)
+- Mac App Store — primary discovery for FCP users
+- Direct download from website — for users who want to avoid marketplace review delays, enterprise deployments
+- Blackmagic Design partner program — explore co-marketing for Resolve
+
+**Content marketing**:
+- YouTube tutorials demonstrating real workflows (selects from interview footage, ad creation from raw clips, multicam assembly)
+- Comparison videos showing manual workflow vs. agent-assisted workflow (side-by-side, timed)
+- Case studies with beta testers showing actual time savings
+- Blog posts on post-production workflow optimization (SEO for "premiere pro workflow automation," "automate video editing," etc.)
+- Guest appearances on post-production podcasts (Editors Lounge, Art of the Cut, The Rough Cut)
+
+**Community**:
+- Discord community for users: channels for #general, #help, #feature-requests, #bugs, #premiere, #resolve, #fcp, #showcase
+- Beta testing channel with early access to new features
+- Feature request voting (Canny or similar) to prioritize development
+- Monthly office hours (live stream) demonstrating new features and taking questions
+
+**Pricing psychology**:
+- Free tier must be useful enough to demonstrate value but limited enough to motivate upgrade
+- Pro tier at $29/month is positioned below Adobe CC cost ($55/month) and above single-purpose tools ($8-16/month)
+- Annual pricing ($249/year = $20.75/month) rewards commitment with meaningful savings
+- Team tier at $49/user/month targets post-production houses where per-editor cost is a line item on project budgets
+- 14-day free trial of Pro tier, no credit card required — remove all friction from first experience
+
+---
+
+## Support, Customer Service, and Community
+
+### Support Tiers
+
+Professional editors working under deadline pressure need reliable, fast support. The support structure is tiered to match the severity of the user's situation and their subscription level.
+
+| Tier | Response Time | Channels | Included With | Escalation Path |
+|------|---------------|----------|---------------|-----------------|
+| Community | Best effort (typically < 24h from community members, < 48h from staff) | Discord community, public forums, knowledge base | Free tier | Community moderators can flag issues for staff review |
+| Standard | 48 hours (business hours, M-F) | Email (ticketing system), Discord priority channel | Pro tier | Support agent can escalate to engineering for P1/P2 issues |
+| Priority | 4 hours (business hours, M-F 9am-6pm PT) | Email + private Slack Connect channel | Team tier | Direct access to senior support engineer, can escalate to on-call |
+| Enterprise | 1 hour (24/7, including weekends and holidays) | Dedicated Slack workspace, phone hotline, screen-share sessions | Enterprise agreement | Named account engineer, direct engineering escalation, incident post-mortems |
+
+### Support Channels
+
+**Email support**: support@wideframe.com routed to a ticketing system (Linear for engineering integration, or Zendesk for dedicated support tooling). Every email generates a ticket with auto-assigned priority based on tier and keyword analysis. Users receive an auto-reply with ticket number and expected response time. All ticket history is searchable and linked to user accounts.
+
+**Discord community server**: The primary gathering place for users. Channel structure:
+
+| Channel | Purpose | Moderation |
+|---------|---------|------------|
+| #announcements | Product updates, new releases, maintenance windows | Staff-only posting |
+| #general | General discussion, tips, workflow sharing | Light moderation |
+| #help | User questions, troubleshooting | Staff monitors daily, community helps |
+| #feature-requests | Feature suggestions with discussion | Staff reads all, responds weekly |
+| #bugs | Bug reports with reproduction steps | Staff triages within 24h |
+| #premiere | Premiere Pro-specific discussion | Staff + power users |
+| #resolve | DaVinci Resolve-specific discussion | Staff + power users |
+| #fcp | Final Cut Pro-specific discussion | Staff + power users |
+| #showcase | User work made with Agent assistance | Light moderation, positive tone |
+| #beta | Early access builds, beta feedback | Verified beta testers only |
+| #off-topic | Non-product discussion | Standard moderation |
+
+**In-app feedback**: A "Report Issue" button in the plugin's Settings panel. When clicked:
+1. The plugin collects a debug bundle: plugin version, backend version, NLE name and version, OS version, last 50 log lines (sanitized — no API keys, no file paths, no conversation content), and current workspace state summary (number of files, sequence count, active jobs).
+2. The user sees a form with fields for: issue description (free text), severity (dropdown: "Blocking my work," "Annoying but I can work around it," "Minor/cosmetic," "Feature request"), and an optional screenshot attachment.
+3. On submit, the debug bundle and user description are packaged into an email and opened in the user's default mail client, pre-addressed to support@wideframe.com. The user reviews the email before sending — nothing is sent without their explicit action.
+4. Alternatively, the user can copy the debug bundle to clipboard and paste it into a Discord #bugs message.
+
+**Documentation / knowledge base**: A self-service documentation site (likely hosted on a static site generator like Mintlify or Docusaurus) covering:
+- Getting started guides per NLE (Premiere, Resolve, FCP)
+- Workflow tutorials (selects, stringouts, multicam, ad creation, captions)
+- API key setup guides for each service (Claude, Gemini, AssemblyAI, ElevenLabs, OpenAI)
+- Cloud storage connection guides (Dropbox, Google Drive, Frame.io, Backblaze)
+- Troubleshooting guides for common issues (backend won't start, NLE plugin doesn't appear, analysis fails)
+- FAQ covering pricing, licensing, data privacy, and supported NLE versions
+- Changelog with per-version release notes
+
+### Issue Triage Process
+
+Every reported issue follows a structured triage process:
+
+1. **Submission**: User reports issue via email, in-app feedback, or Discord #bugs channel.
+
+2. **Auto-categorization**: The ticketing system applies initial labels based on content:
+   - NLE: Premiere / Resolve / FCP / Not NLE-specific
+   - Component: Plugin UI / Backend / Analysis / Transcription / Generation / Cloud / Workspace / Sequence / Export
+   - Platform: macOS / Windows / Both
+
+3. **Severity classification**: A support engineer assigns severity within the SLA response window:
+
+   | Severity | Criteria | Response SLA | Resolution Target | Examples |
+   |----------|----------|--------------|-------------------|----------|
+   | **P0 (Critical)** | Plugin causes NLE crash, data loss, or security vulnerability. Multiple users affected. | 1 hour | 4 hours (hotfix) | Plugin crashes Premiere on launch; user's .prproj is corrupted after export; API keys exposed in log files |
+   | **P1 (High)** | Core feature completely broken, no workaround available. User cannot complete their editing task. | 4 hours | 24 hours | Analysis always fails; sequences won't export; backend won't start on macOS Sonoma |
+   | **P2 (Medium)** | Feature degraded or broken, but workaround exists. User can complete their task with extra steps. | 24 hours | 1 week | Multicam sync produces wrong offset for some clips; captions misaligned by 0.5s; workspace browser doesn't show nested folders |
+   | **P3 (Low)** | Cosmetic issue, minor inconvenience, or enhancement request. Does not block work. | 72 hours | Next minor release | Chat message formatting is off; progress bar doesn't update smoothly; "would be nice if..." requests |
+
+4. **P0/P1 escalation**: Critical and high-severity issues trigger immediate escalation:
+   - Automated alert to on-call engineer via PagerDuty or Opsgenie
+   - Slack notification to #incidents channel
+   - Engineering lead is looped in for P0 issues
+   - Status page updated if the issue affects multiple users
+   - User receives a personal response acknowledging the issue and providing an ETA
+
+5. **Resolution and closure**: After fix is deployed:
+   - User is notified with the resolution and the version containing the fix
+   - Ticket is marked resolved; auto-closed after 7 days if no further response
+   - Root cause analysis documented for P0/P1 issues
+   - Post-mortem published internally (and externally if the issue was public-facing)
+
+6. **Tracking and reporting**:
+   - All issues tracked in project management tool with public-facing status page (e.g., status.wideframe.com)
+   - Weekly support metrics: ticket volume, MTTR (mean time to resolution), satisfaction scores, top issue categories
+   - Monthly support review: identify recurring issues, prioritize systemic fixes, update documentation for common problems
+
+### Bug Bounty and Responsible Disclosure
+
+**Security vulnerability reporting**:
+- Report to security@wideframe.com with a description of the vulnerability, reproduction steps, and potential impact
+- Responsible disclosure policy published on the website and linked from the plugin's Settings panel
+- Acknowledgment of receipt within 24 hours
+- Assessment and initial response within 72 hours
+- Resolution target: 30 days for critical vulnerabilities, 90 days for non-critical
+
+**Scope of responsible disclosure**:
+- In scope: plugin code (UXP, Python, Swift), backend server, REST/WebSocket API, authentication flows, credential storage, file path handling, sandbox escape vectors
+- Out of scope: third-party APIs (Claude, Gemini, AssemblyAI), NLE host applications, operating system vulnerabilities
+
+**Recognition**:
+- No monetary bounty initially (typical for early-stage products)
+- Security researchers credited in changelog and acknowledgment page (with permission)
+- Swag and extended Pro tier access for significant findings
+- As the product matures and revenue allows, transition to a monetary bounty program ($100-$5,000 based on severity)
+
+### Community Building
+
+**Discord community**: The primary community touchpoint. Moderated by team members (founders respond personally during early months, then hired community managers as scale requires). Goals: create a space where professional editors share workflows, help each other, and feel invested in the product's direction.
+
+**Beta testing program**: Active community members who report bugs, suggest features, and participate in discussions are invited to the beta channel. Benefits:
+- Early access to new features (1-2 weeks before general release)
+- Direct feedback channel to the engineering team
+- Credited as beta testers in release notes
+- Extended Pro tier access during beta participation
+
+**Feature voting**: A public roadmap with upvote system (Canny, Productboard, or similar). Users can:
+- Submit feature requests with descriptions and use cases
+- Upvote existing requests to signal demand
+- Comment on requests to add context or alternative approaches
+- See status updates when features move from "Under Review" to "Planned" to "In Progress" to "Released"
+- The engineering team uses vote counts as one input (not the only input) for prioritization
+
+**User showcase**: A channel and website section highlighting creative work made with Agent assistance. Users submit their projects (with permission), and the team writes brief case studies: what was the project, how did Agent help, what was the time savings. Benefits:
+- Social proof for potential users
+- Recognition for existing users
+- Real-world workflow documentation that doubles as marketing content
+
+**Monthly updates**: Email newsletter (opt-in, not mandatory) with:
+- New features released in the past month
+- Tips and workflow tricks from the team
+- Community highlights (showcase, helpful Discord contributions)
+- Upcoming features and roadmap updates
+- Links to new documentation and tutorials
+- Unsubscribe link in every email (CAN-SPAM compliant)
+
+**Office hours**: Monthly live stream (YouTube, Twitch, or Discord Stage) where the team:
+- Demonstrates new features with real footage
+- Takes live questions from the audience
+- Shows behind-the-scenes of feature development
+- Invites power users to share their workflows
+- Recorded and posted to YouTube for async viewing
+
+---
+
+## Data Migration from Wideframe to Plugin Architecture
+
+### Migration Scope
+
+Existing Wideframe users have accumulated data across multiple storage layers. A complete migration must account for all of the following:
+
+| Data Category | Storage Location | Volume (Typical) | Migration Complexity |
+|---------------|-----------------|-------------------|---------------------|
+| Workspaces | `~/Documents/Wideframe/` | 5-50 workspaces, 100MB-10GB (mostly symlinks) | Low — directory structure is compatible |
+| Sequence files | `[workspace]/sequences/*.wfseq.json` | 10-200 files, 1-50MB | None — format is identical |
+| Analysis cache | `[workspace]/analysis/` | 50-500 files, 10-100MB | None — cache key format is identical |
+| Transcription cache | `[workspace]/analysis/transcripts/` | 10-100 files, 5-50MB | None — format is identical |
+| BRIEF.md files | `[workspace]/BRIEF.md` | 1 per workspace, < 1MB | None — plain markdown |
+| API keys | CalUI internal storage | 3-8 keys | Medium — storage mechanism changes |
+| Cloud OAuth tokens | CalUI internal storage | 0-4 tokens | Medium — token format may differ |
+| Conversation history | CalUI session storage | 10-500 sessions, 10-200MB | Medium — session format conversion |
+| User preferences | CalUI settings storage | < 1MB | Low — map to new settings schema |
+| Bin symlinks | `[workspace]/bins/` | 10-200 symlinks per workspace | None — symlinks are filesystem-native |
+| Rendered outputs | `[workspace]/renders/` | 0-50 files, potentially multi-GB | None — files stay in place |
+
+### Migration Strategy
+
+#### Workspaces
+
+**Full compatibility, zero migration**. The plugin backend uses the exact same workspace directory structure as Wideframe:
+
+```
+[workspace root]/
+├── source/          # Symlinked source media — identical structure
+├── bins/            # Editorial bins — identical structure
+├── sequences/       # .wfseq.json files — identical format
+├── analysis/        # Content analysis + transcripts — identical cache format
+├── renders/         # Exported deliverables — untouched
+└── BRIEF.md         # Workspace brief — plain markdown
+```
+
+The abstract timeline model (`.wfseq.json`) is the same data structure in both systems. No schema changes, no field renames, no version bumps. A sequence created in Wideframe opens identically in the plugin backend.
+
+The analysis cache is keyed by file content hash (SHA-256 of the first 64KB + file size + modification time). This key format is identical between Wideframe and the plugin backend. Analysis results generated in Wideframe are immediately available to the plugin without re-analysis.
+
+**Workspace directory**: The plugin defaults to `~/Documents/Wideframe/` as its workspace root — the same directory Wideframe uses. If the user has customized the workspace directory in Wideframe, the migration flow detects this and offers to use the same custom path.
+
+#### API Keys
+
+**Migration path**: Wideframe stores API keys in its own application support directory (likely as encrypted JSON or in the macOS Keychain under CalUI's access group). The plugin stores keys exclusively in macOS Keychain under the `com.wideframe.agent.*` access group.
+
+Migration steps:
+1. Plugin's first-run setup checks for existing Wideframe key storage
+2. If keys are found: "I found API keys from your Wideframe installation. Import them?" with a list of detected keys (service names only, not key values)
+3. If user approves: keys are read from Wideframe's storage, validated against each service's API, and written to Keychain
+4. If validation fails for any key (expired, revoked): user is prompted to enter a new key for that service
+5. After successful import: offer to delete keys from Wideframe's old storage location (optional — user may want to keep both apps running)
+
+On Windows (for Resolve): keys migrate from Wideframe's storage to Windows Credential Manager using the same validation flow.
+
+#### Conversation History
+
+**Session format conversion**: Wideframe's conversation history may use a different internal format (message schema, metadata fields, storage structure) than the plugin backend. Migration converts old sessions to the new format:
+
+1. Read all session files from Wideframe's session storage directory
+2. Parse each session: extract messages (user and agent), timestamps, referenced files, workspace associations
+3. Convert to the plugin's session schema: map message roles, normalize timestamps, resolve file paths
+4. Write converted sessions to the plugin's session database
+5. Validate: spot-check 5 random sessions by loading them in the session history panel
+
+Converted sessions are fully searchable via the plugin's session search (`sessions search <query>`). The search index is rebuilt after migration to include all imported sessions.
+
+**Data that may not survive migration**:
+- In-flight job state (jobs that were running when Wideframe last closed) — these are re-submittable, not resumable
+- UI state (panel positions, sidebar width, scroll position) — reset to defaults in the new UI
+- Notification preferences — reset to defaults, user reconfigures
+
+#### Cloud Service Tokens
+
+**OAuth tokens**: Migration depends on storage format:
+
+| Scenario | Migration Action |
+|----------|-----------------|
+| Tokens stored in macOS Keychain with compatible access group | Tokens carry over automatically — the plugin reads from the same Keychain |
+| Tokens stored in Keychain with CalUI-specific access group | Plugin reads tokens from CalUI's access group, re-stores under its own access group |
+| Tokens stored in application files (encrypted JSON) | Plugin reads, decrypts, validates, and re-stores in Keychain |
+| Tokens expired or revoked | User re-authenticates via OAuth flow (one-time per service) |
+
+For each cloud service (Dropbox, Google Drive, Frame.io, Backblaze B2):
+1. Attempt to read token from Wideframe's storage
+2. Validate token by making a lightweight API call (e.g., `/2/users/get_current_account` for Dropbox)
+3. If valid: store in plugin's Keychain entry, show "Connected" in Settings
+4. If invalid: show "Needs reconnection" with a one-click OAuth re-authentication button
+
+### Migration UX
+
+The migration flow is triggered on first launch of the plugin when an existing Wideframe installation is detected:
+
+**Step 1: Detection**
+- Plugin scans for Wideframe's workspace directory (`~/Documents/Wideframe/`)
+- Checks for Wideframe's application support directory (`~/Library/Application Support/CAL/`)
+- If neither found: skip migration entirely, proceed to normal first-run setup
+- If found: proceed to step 2
+
+**Step 2: Prompt**
+```
+┌─────────────────────────────────────────────────┐
+│  Welcome to Agent for [Premiere/Resolve/FCP]    │
+│                                                 │
+│  I found an existing Wideframe installation     │
+│  with:                                          │
+│    • 12 workspaces                              │
+│    • 847 analysis results                       │
+│    • 34 conversation sessions                   │
+│    • 5 API keys                                 │
+│    • 2 cloud service connections                │
+│                                                 │
+│  Would you like to import this data?            │
+│                                                 │
+│  [Import Everything]  [Choose What to Import]   │
+│                          [Start Fresh]          │
+└─────────────────────────────────────────────────┘
+```
+
+**Step 3: Import (if chosen)**
+- Progress bar with per-category status: "Importing workspaces... (3 of 12)"
+- Each category shows a checkmark when complete
+- Migration is fast — mostly filesystem reads and Keychain operations (< 30 seconds for typical installations)
+- If any category fails: show error for that category, continue with remaining categories, allow retry later from Settings
+
+**Step 4: Completion**
+```
+┌─────────────────────────────────────────────────┐
+│  Migration Complete                             │
+│                                                 │
+│  ✓ 12 workspaces imported                       │
+│  ✓ 847 analysis results available               │
+│  ✓ 34 conversation sessions searchable          │
+│  ✓ 5 API keys validated and stored              │
+│  ✓ 2 cloud services connected                   │
+│                                                 │
+│  Your data is exactly where you left it.        │
+│  Wideframe workspaces are shared — changes      │
+│  in either app are visible in both.             │
+│                                                 │
+│                        [Get Started →]          │
+└─────────────────────────────────────────────────┘
+```
+
+**Step 5: Post-migration**
+- User enters the main plugin interface with all workspaces visible in the workspace browser
+- A one-time tooltip: "Your Wideframe workspaces are here. Open one to pick up where you left off."
+- Settings panel shows all imported API keys and cloud connections with validation status
+
+### Backward Compatibility
+
+**Plugin reads Wideframe workspaces**: Always maintained. The plugin backend is a strict superset of Wideframe's workspace capabilities. Any workspace created in Wideframe opens in the plugin without conversion.
+
+**Wideframe reads plugin workspaces**: Best effort. The plugin may add new features that extend the workspace format:
+- New fields in `.wfseq.json` (e.g., NLE-specific metadata, linked NLE project path): Wideframe ignores unknown fields gracefully (JSON parsing skips unrecognized keys)
+- New directories in workspace structure (e.g., `nle-state/` for NLE project snapshots): Wideframe ignores unknown directories
+- New analysis types (e.g., NLE-specific clip analysis): Wideframe ignores unknown analysis files
+
+If a user edits a workspace in the plugin and then opens it in Wideframe, no data is lost. Plugin-specific data is invisible to Wideframe but preserved on disk.
+
+**Dual usage**: A user can run both Wideframe standalone and NLE plugins simultaneously. They share the same workspaces directory. Concurrency considerations:
+- Workspace files (BRIEF.md, analysis cache) are not locked — both apps can read simultaneously without conflict
+- Sequence files: if both apps edit the same sequence simultaneously, the last writer wins. This is an unlikely scenario (the user would be editing the same sequence in two interfaces at once), but if it occurs, the workspace's file modification time resolves the conflict
+- Analysis cache: both apps check the cache before submitting analysis jobs. If Wideframe is analyzing a file, the plugin skips it (cache hit on next check). No duplicate work.
+- Backend server: if both apps need a backend, they can share one instance (same API contract) or run separate instances on different ports. The plugin backend detects an existing backend on the expected port and connects to it rather than spawning a duplicate.
+
+### Rollback
+
+If migration causes issues, the user can rollback:
+1. Settings > Migration > "Revert to Fresh Installation"
+2. This removes imported API keys from Keychain (original Wideframe keys are untouched), clears the plugin's session database, and resets preferences to defaults
+3. Workspaces are not affected — they were never copied, only referenced
+4. The user can re-run migration at any time from Settings > Migration > "Import from Wideframe"
+
+---
+
+## Performance Benchmarking Methodology
+
+### Benchmark Suite
+
+A standardized test suite that runs against defined scenarios on defined hardware, producing comparable numbers across versions. Every benchmark measures a specific user-perceptible latency or resource cost.
+
+#### Startup and Connection Benchmarks
+
+| Benchmark | Description | Target | Measurement Method |
+|-----------|-------------|--------|--------------------|
+| Backend cold start | Backend process launch to first successful `/health` response | < 2s | Timer from `subprocess.Popen()` to first HTTP 200 on `/health` endpoint |
+| Backend warm start (reconnect) | Plugin reconnects to already-running backend | < 500ms | Timer from WebSocket `connect()` to `health.pong` message received |
+| Plugin panel open (Premiere) | UXP panel first meaningful paint after user clicks Window > Extensions > Agent | < 500ms | Timer from panel `show` event to `DOMContentLoaded` + first chat message rendered |
+| Plugin panel open (FCP) | Workflow Extension first meaningful paint after user clicks sidebar icon | < 500ms | Timer from extension activation to SwiftUI `onAppear` + first view rendered |
+| Plugin panel open (Resolve) | Companion app window visible and connected after launch | < 1s | Timer from process spawn to window visible + WebSocket connected |
+| Backend health check round-trip | Latency of a single `/health` request-response cycle | < 50ms | Average of 100 consecutive health checks, measured from request send to response received |
+
+#### Timeline Operations
+
+| Benchmark | Description | Target | Measurement Method |
+|-----------|-------------|--------|--------------------|
+| Timeline read (small) | Read 20-clip NLE timeline into abstract model | < 1s | Timer from API request to complete abstract model returned |
+| Timeline read (medium) | Read 100-clip NLE timeline into abstract model | < 3s | Same |
+| Timeline read (large) | Read 500-clip NLE timeline into abstract model | < 5s | Same |
+| Timeline read (stress) | Read 2000-clip NLE timeline into abstract model | < 15s | Same, with memory profiling |
+| Timeline write (small) | Write 10-clip abstract model to NLE timeline | < 2s | Timer from API request to all clips visible in NLE |
+| Timeline write (medium) | Write 50-clip abstract model to NLE timeline | < 8s | Same |
+| Timeline write (large) | Write 100-clip abstract model to NLE timeline | < 15s | Same |
+
+#### File Generation
+
+| Benchmark | Description | Target | Measurement Method |
+|-----------|-------------|--------|--------------------|
+| .prproj generation (small) | Generate .prproj from 10-clip sequence | < 1s | Timer from request to valid file on disk (validated by `prproj validate`) |
+| .prproj generation (medium) | Generate .prproj from 50-clip sequence | < 2s | Same |
+| .prproj generation (large) | Generate .prproj from 100-clip sequence | < 3s | Same |
+| .prproj generation (stress) | Generate .prproj from 500-clip sequence | < 10s | Same, with memory profiling |
+| FCPXML generation (small) | Generate FCPXML from 10-clip sequence | < 500ms | Timer from request to valid XML on disk (validated against DTD) |
+| FCPXML generation (medium) | Generate FCPXML from 50-clip sequence | < 1s | Same |
+| FCPXML generation (large) | Generate FCPXML from 100-clip sequence | < 2s | Same |
+| FCPXML generation (stress) | Generate FCPXML from 500-clip sequence | < 8s | Same, with memory profiling |
+| .prproj edit operation | Single `prproj edit` mutation on a 100-clip project | < 500ms | Timer from request to mutated file on disk + validation pass |
+
+#### LLM and AI Operations
+
+| Benchmark | Description | Target | Measurement Method |
+|-----------|-------------|--------|--------------------|
+| LLM first token | Time to first streamed token from Claude for a typical editing request | < 2s | Timer from user message send to first `content_block_delta` event |
+| LLM full response (simple) | Complete response for "add a cross dissolve between clip 1 and 2" | < 5s | Timer from send to `message_stop` event |
+| LLM full response (complex) | Complete response for "analyze this footage and build a 60-second highlight reel" | < 30s | Timer from send to `message_stop` (excludes analysis job time) |
+| Analysis batch submit | Submit 10 files for content analysis | < 500ms | Timer from request to all job IDs returned |
+| Transcription batch submit | Submit 10 files for transcription | < 500ms | Same |
+
+#### UI Responsiveness
+
+| Benchmark | Description | Target | Measurement Method |
+|-----------|-------------|--------|--------------------|
+| Chat message append | Render one new chat message in the conversation view | < 100ms | Timer from message received via WebSocket to DOM update complete (measured via `requestAnimationFrame` callback) |
+| Chat message stream | Render streamed tokens at 100 tokens/second without dropped frames | 60fps sustained | Frame timing via `performance.now()`, no frame exceeds 16.7ms |
+| Workspace browser load | Load workspace tree with 500 files across 20 directories | < 500ms | Timer from workspace selection to tree fully rendered |
+| Sequence preview render | Render thumbnail strip for a 50-clip sequence | < 2s | Timer from sequence load to all thumbnails visible |
+| Settings panel open | Open Settings panel from any state | < 200ms | Timer from click to panel fully rendered |
+
+#### Resource Usage
+
+| Benchmark | Description | Target | Measurement Method |
+|-----------|-------------|--------|--------------------|
+| Memory baseline | Backend RSS after startup with no active workspaces | < 200MB | `ps -o rss` sampled 10s after startup |
+| Memory loaded (small) | Backend RSS with 1 active workspace (20 files) | < 300MB | Same, after workspace load |
+| Memory loaded (medium) | Backend RSS with 5 active workspaces (200 files total) | < 500MB | Same |
+| Memory loaded (large) | Backend RSS with 20 active workspaces (1000 files total) | < 800MB | Same |
+| Memory during analysis | Peak backend RSS during 10-file analysis batch | < 1GB | Peak RSS tracked via `tracemalloc` during batch |
+| CPU idle | Backend CPU usage when no operations are running | < 1% | `top -l 5` average over 30 seconds of idle |
+| CPU during chat | Backend CPU usage during streamed LLM response | < 25% (single core) | Same, during active streaming |
+| Disk usage (backend) | Backend installation size on disk | < 500MB | `du -sh` of backend directory |
+| Disk usage (plugin) | Plugin package size | < 50MB per NLE | `du -sh` of installed plugin directory |
+
+### Baseline Hardware
+
+All benchmarks are recorded on two hardware tiers:
+
+**Minimum specification** (the floor — the product must be usable on this hardware):
+- Apple M1, 8GB RAM, 256GB SSD
+- macOS 14 Sonoma or later
+- Premiere Pro 2025 / DaVinci Resolve 19 / Final Cut Pro 11
+- 50% disk space used, 10+ Chrome tabs open, NLE project with 100+ clips (realistic user environment)
+
+**Recommended specification** (the target — the product should feel responsive on this hardware):
+- Apple M1 Pro or better, 16GB RAM, 512GB SSD
+- macOS 15 Sequoia or later
+- Latest NLE versions
+- Same "realistic user environment" conditions
+
+**Windows minimum** (for Resolve plugin):
+- Intel i7-10700 / AMD Ryzen 7 5800X, 16GB RAM, NVMe SSD
+- Windows 11
+- DaVinci Resolve Studio 19
+
+Benchmarks run on minimum spec produce the numbers reported in the "Target" column. Recommended-spec benchmarks are tracked separately and expected to be 30-50% faster.
+
+### Regression Detection
+
+Performance regressions are detected automatically in the CI pipeline:
+
+1. **Benchmark execution**: The full benchmark suite runs on every PR merge to the main branch. Results are stored in a time-series database (InfluxDB, or simple JSON files in the repo).
+
+2. **Regression thresholds**:
+   | Regression Level | Threshold | Action |
+   |-----------------|-----------|--------|
+   | No regression | < 5% slower than 10-run rolling average | Green — merge proceeds |
+   | Warning | 5-15% slower | Yellow — merge proceeds, notification to #performance Slack channel |
+   | Regression | 15-30% slower | Orange — merge blocked, requires justification comment from author |
+   | Critical regression | > 30% slower | Red — merge blocked, requires approval from engineering lead |
+
+3. **Noise filtering**: Benchmarks are inherently noisy (OS scheduler, thermal throttling, background processes). To reduce noise:
+   - Each benchmark runs 5 times; the median is used (not the mean, which is sensitive to outliers)
+   - Regression is measured against a 10-run rolling average (not a single previous run)
+   - System load is checked before benchmark execution; runs are skipped if load average > 2.0
+   - Benchmarks run on dedicated CI hardware (not shared runners) to minimize variance
+
+4. **Performance dashboard**: A Grafana dashboard (or equivalent) plots benchmark results over time:
+   - One panel per benchmark category (startup, timeline, generation, UI, resources)
+   - Trend lines with regression threshold markers
+   - Drill-down from dashboard to specific PR that introduced a change
+   - Weekly automated report emailed to engineering team summarizing trends
+
+5. **Performance budget**: Each component has a fixed performance budget that cannot be exceeded without explicit approval:
+   - Backend cold start: 2s budget. If a feature would push this to 2.5s, it must find 0.5s of optimization elsewhere or justify the regression.
+   - .prproj generation: 3s budget for 100 clips. Exceeding this blocks the feature.
+   - Plugin panel open: 500ms budget. UI framework changes that exceed this are rejected.
+
+### Profiling Tools
+
+When a regression is detected or a feature is being optimized, the following profiling tools are used:
+
+**Python backend**:
+- `cProfile` — deterministic profiling for identifying hot functions. Run with `python -m cProfile -o profile.prof server.py`, analyze with `snakeviz profile.prof`.
+- `py-spy` — sampling profiler that can attach to a running backend process without restarting it. Produces flame graphs showing where CPU time is spent. Useful for profiling under realistic load.
+- `tracemalloc` — memory profiling. Enabled via environment variable (`PYTHONTRACEMALLOC=1`). Snapshots taken at key points (startup, after workspace load, during analysis) and compared to identify memory leaks.
+- `line_profiler` — line-by-line timing for critical functions (sequence builder, .prproj generator, FCPXML serializer). Enabled per-function with `@profile` decorator during development.
+
+**JavaScript (UXP panel / web UI)**:
+- Chrome DevTools Performance tab — timeline recording of rendering, scripting, and painting. Identifies long tasks that block the main thread.
+- `performance.mark()` / `performance.measure()` — custom timing markers embedded in plugin code for specific operations (message render, workspace tree build, settings panel open).
+- Memory tab — heap snapshots to identify memory leaks in long-running panel sessions (user has panel open for 8 hours of editing).
+
+**Swift (FCP Workflow Extension)**:
+- Xcode Instruments — Time Profiler for CPU hotspots, Allocations for memory usage, Leaks for retain cycles, Network for HTTP/WebSocket profiling.
+- `os_signpost` — custom signposts for measuring specific operations in the SwiftUI lifecycle.
+- XCTest `measure` blocks — automated performance tests that run in CI and fail if exceeding thresholds.
+
+**Cross-component tracing**:
+- Every API request includes a `request_id` header (UUID) that propagates through logs across the plugin, backend, and NLE adapter layers.
+- Structured JSON logs include `request_id`, `component`, `operation`, `duration_ms`, and `status`.
+- A log aggregation tool (or simple `jq` queries on log files) can trace a single user action from "user clicked send" through "LLM response received" through "timeline updated in NLE" with timing at each hop.
+
+---
+
+## Analytics and Usage Insights (Privacy-Respecting)
+
+### Philosophy
+
+The product's analytics design starts from a position of zero data collection and builds up deliberately, with user consent at every step. This is not a compromise — it is a competitive advantage. Professional editors handle sensitive media (unreleased films, confidential corporate content, legal depositions, medical recordings). An editing tool that phones home with usage data is a non-starter for many professional environments. The analytics system is designed so that a user who never opts in loses zero functionality and receives zero nagging.
+
+**Core principles**:
+1. **No telemetry by default.** The plugin collects and sends zero usage data out of the box. No analytics SDK is loaded. No tracking pixels. No network requests to analytics endpoints. The only outbound network traffic is to the LLM and media analysis APIs that the user explicitly configured.
+2. **Opt-in only.** Users can choose to share anonymous usage data to help improve the product. The opt-in is a single toggle in Settings, not a dark pattern buried in onboarding.
+3. **Transparent.** If opted in, the user can view exactly what data is being sent at any time (Settings > Analytics > View Data). The data is human-readable JSON, not obfuscated binary blobs.
+4. **Local-first.** Even when opted in, raw events are processed locally. Only aggregated, anonymized summaries are transmitted. No individual events leave the machine.
+5. **Revocable.** The user can opt out at any time. Opting out immediately stops data transmission. Local event data can be deleted separately (Settings > Analytics > Delete Local Data).
+
+### What Can Be Collected (Opt-In Only)
+
+If the user explicitly opts in, the following anonymous data points are collected:
+
+**Feature usage frequency**:
+- Which workflows are used: selects, stringouts, multicam sync, ad creation, caption generation, analysis, transcription, AI generation, cloud storage, NLE export
+- Frequency per workflow: daily/weekly/monthly counts
+- Not collected: what the user said, what the agent responded, what files were involved, what the output looked like
+
+**NLE distribution**:
+- Which NLE the plugin is installed in (Premiere, Resolve, FCP)
+- NLE version number
+- Not collected: NLE project names, file paths, media pool contents
+
+**Error rates by component**:
+- Which operations fail most often (e.g., "analysis failed 3 times this week, transcription failed 0 times")
+- Error categories (network timeout, API error, file not found, out of memory)
+- Not collected: error messages (which could contain file paths or user content), stack traces (which could contain file paths)
+
+**Performance metrics**:
+- Latency percentiles for key operations (p50, p90, p99 for: backend startup, LLM first token, analysis submit, .prproj generation)
+- Not collected: raw timing data, individual operation traces
+
+**Session metadata**:
+- Average session duration (rounded to nearest 5 minutes)
+- Sessions per week (count only)
+- Not collected: session timestamps, session content, when the user is active
+
+**Workspace scale indicators**:
+- Number of workspaces (count only)
+- Average number of source files per workspace (rounded to nearest 10)
+- Not collected: workspace names, file names, file paths, file sizes, BRIEF.md content
+
+### What Is NEVER Collected
+
+Regardless of opt-in status, the following data is architecturally prevented from leaving the user's machine. There is no code path that transmits this data, and the local aggregation process explicitly strips it before summarization.
+
+- **Media content**: No frames, audio, thumbnails, or any derivative of the user's media files
+- **File names and file paths**: No source file names, workspace paths, project paths, or rendered output paths
+- **Conversation text**: No user messages, agent responses, or any text from chat sessions
+- **API keys and credentials**: No Claude key, Gemini key, cloud OAuth tokens, or any authentication material
+- **Cloud storage file listings**: No Dropbox file names, Google Drive folder structures, Frame.io project names
+- **User-identifiable information**: No name, email address, IP address, MAC address, or hardware serial number
+- **BRIEF.md content**: No workspace descriptions, editing instructions, or creative direction
+- **Sequence content**: No clip names, timecodes, track layouts, marker text, or caption text
+- **Analysis results**: No content analysis summaries, transcripts, or timestamps
+- **NLE project information**: No project names, sequence names, bin structures, or media pool contents
+
+### Implementation
+
+**Opt-in prompt**: After 7 days of active usage (not 7 calendar days — the user must have actually used the plugin on 3+ days), a non-intrusive prompt appears once in the chat panel:
+
+```
+┌─────────────────────────────────────────────────┐
+│  Help us improve Agent                          │
+│                                                 │
+│  Share anonymous usage data so we can focus on  │
+│  the features you use most. You can review      │
+│  exactly what's shared and disable this at any  │
+│  time in Settings.                              │
+│                                                 │
+│  [View What's Shared]  [Enable]  [No Thanks]    │
+└─────────────────────────────────────────────────┘
+```
+
+- "View What's Shared" opens Settings > Analytics > View Data, showing a sample JSON payload
+- "Enable" turns on analytics, shows a confirmation, and the prompt never appears again
+- "No Thanks" dismisses the prompt permanently. It never appears again. No reminder, no re-prompt, no guilt trip.
+
+**Local event collection (when opted in)**:
+- Usage events are logged locally as JSON lines to `~/.wideframe/analytics/events.jsonl`
+- Events are minimal: `{"event": "workflow_used", "workflow": "selects", "timestamp": "2025-03-15T14:00:00Z"}`
+- Events accumulate throughout the day. The file is rotated daily (yesterday's events are deleted after aggregation).
+- No events are written if the user has not opted in. The event logging code checks the opt-in flag before writing.
+
+**Daily aggregation**:
+- Once per day (at backend startup, or at midnight if the backend is running), a local aggregation process reads the day's events and produces a summary:
+  ```json
+  {
+    "period": "2025-03-15",
+    "installation_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+    "nle": "premiere",
+    "nle_version": "26.1",
+    "os": "macos",
+    "os_version": "15.3",
+    "plugin_version": "2.3.1",
+    "workflows_used": {"selects": 3, "multicam": 1, "analysis": 5, "transcription": 2},
+    "errors": {"analysis": 1, "transcription": 0},
+    "performance_p50_ms": {"backend_start": 1800, "llm_first_token": 1500, "prproj_gen": 2200},
+    "session_count": 2,
+    "avg_session_minutes": 45,
+    "workspace_count": 8,
+    "avg_source_files_per_workspace": 30
+  }
+  ```
+- The summary is the only data that leaves the machine. Individual events are discarded after aggregation.
+
+**Transmission**:
+- Summaries are sent via HTTPS POST to `https://analytics.wideframe.com/v1/report`
+- The request includes the `installation_id` (a random UUID generated at first opt-in, stored locally, not linked to any account or email)
+- No cookies, no browser fingerprinting, no tracking parameters
+- If the request fails (network error, server error), the summary is queued locally and retried at the next aggregation cycle. Queued summaries expire after 7 days.
+- The analytics endpoint is a simple data sink — it does not return any data to the client, does not set cookies, and does not track requests by IP.
+
+**User control** (Settings > Analytics):
+- Toggle: "Share anonymous usage data" — on/off switch
+- "View What's Shared" — opens a panel showing the exact JSON payload that would be sent today. The user can inspect every field.
+- "View Collection History" — shows a log of when summaries were sent and whether they succeeded
+- "Delete Local Analytics Data" — deletes all local event files and queued summaries. Immediate, irreversible, confirmed with a dialog.
+- "Reset Installation ID" — generates a new random UUID, making it impossible to link future summaries to past ones
+
+### Alternative: Local-Only Analytics Dashboard
+
+For users who opt out of sending data (or as a standalone feature regardless of opt-in status), the plugin offers a local-only analytics dashboard that helps users understand their own usage patterns.
+
+**Storage**: Usage metrics are tracked locally in `~/.wideframe/analytics.db` (SQLite database). This database exists regardless of opt-in status — it tracks metrics for the user's own benefit, not for transmission.
+
+**Dashboard** (Settings > Analytics > "My Usage"):
+- **Most-used workflows**: Bar chart showing workflow frequency over the past 30 days (selects, multicam, analysis, transcription, ad creation, etc.)
+- **Session patterns**: Daily usage heatmap (similar to GitHub contribution graph) showing which days the user actively edited with Agent
+- **Average session duration**: Line chart over time, showing whether sessions are getting longer or shorter
+- **Analysis and transcription volume**: Cumulative count of files analyzed and minutes transcribed, with daily breakdown
+- **Error rate trends**: Line chart showing error frequency by category over the past 30 days. Useful for identifying persistent issues.
+- **Workspace activity**: Which workspaces have been most active in the past 30 days (by operation count)
+- **Time savings estimate**: Based on average manual time for completed workflows vs. agent-assisted time. This is a rough estimate with clear disclaimers, not a precise measurement.
+
+**Data retention**: Local analytics data is retained for 90 days by default. Users can configure retention period in Settings (30, 60, 90, or 180 days). Older data is automatically pruned.
+
+**Export**: Users can export their local analytics data as CSV or JSON for their own records (e.g., freelancers tracking time spent per project for billing purposes).
+
+This local dashboard is never transmitted. It exists purely for the user's self-awareness and is completely independent of the opt-in analytics system.
+
+---
+
+## Expanded Risk Register: Additional Risks
+
+These risks supplement the 18 risks already documented in the existing Risk Register. They cover business risks, regulatory risks, operational risks, and edge cases identified during deeper architectural analysis.
+
+| # | Risk | Likelihood | Impact | Mitigation | Fallback |
+|---|------|-----------|--------|------------|----------|
+| 19 | **User adoption failure — professional editors reject AI assistance as unreliable or threatening** | Medium | Critical | Focus on time-saving workflows (selects, stringouts, bin organization) that have clear, measurable ROI. Position the agent as an assistant that handles tedious work, not a replacement for editorial judgment. Launch with a closed beta program of 20-30 working editors across genres (documentary, commercial, social, corporate) to validate value propositions before public launch. Collect and publish testimonials with specific time savings ("saved 6 hours on a 2-hour interview stringout"). | If professional editors reject the tool broadly: pivot to specific niches where adoption friction is lower — podcast editors (highly repetitive workflow), social media teams (high volume, low complexity), corporate video departments (non-editors who need to produce video). These segments are less attached to their manual workflows and more receptive to automation. |
+| 20 | **GDPR/CCPA regulatory action for media sent to third-party AI APIs for analysis and transcription** | Low | High | Clear, specific consent at API key setup: "Media files you analyze will be sent to Google (Gemini) and AssemblyAI for processing. These services process your media according to their privacy policies. No media is sent to Wideframe servers." Display data processing agreements (DPAs) from Gemini and AssemblyAI. Maintain a privacy policy that explicitly lists every third-party service that receives user data, what data is sent, and the legal basis for processing. Offer the option to disable cloud analysis entirely (future: local-only ML models). | If regulatory action occurs or enterprise customers require data residency: invest in local analysis models (Whisper for transcription, open-source vision models for content analysis) that run entirely on the user's machine. This eliminates third-party data transfer for sensitive workflows. The local models will be lower quality than cloud models initially but address the compliance requirement completely. |
+| 21 | **Claude API deprecation, major pricing change, or terms-of-service change that prohibits the use case** | Low | Critical | Abstract the LLM interface behind a provider-agnostic adapter. The backend communicates with a `LLMProvider` interface that can be implemented for Claude, GPT-4, Gemini, Llama, or any future model. Switching providers requires changing a configuration value, not a code change. Maintain working adapters for at least two providers (Claude primary, Gemini fallback) at all times. Monitor Anthropic's changelog, pricing page, and terms of service weekly. | If Claude becomes unavailable: switch to Gemini or GPT-4 as the primary reasoning model. If all commercial APIs become untenable: invest in local model inference (Llama 3, Mistral) running on the user's machine. Apple Silicon hardware is increasingly capable of running 7B-13B parameter models at acceptable speed. Local inference eliminates API dependency entirely at the cost of reasoning quality. |
+| 22 | **Anthropic/Google/OpenAI rate limiting during peak usage causes degraded user experience** | Medium | Medium | Client-side rate limiting: the backend tracks API call frequency and proactively throttles before hitting provider limits. Retry with exponential backoff for transient rate limit errors (429 status codes). Queue non-urgent operations (batch analysis, background transcription) at lower priority than user-facing operations (chat responses, immediate timeline edits). Display rate limit status to the user: "Analysis is queued — high demand on the analysis service. Expected wait: ~2 minutes." | If rate limiting is persistent: degrade gracefully. Queue non-urgent analysis and transcription jobs. Prioritize user-facing chat responses (which use Claude API and are rarely rate-limited at typical usage volumes). For Team/Enterprise tiers, explore dedicated API capacity agreements with Anthropic. For free tier users, implement daily limits that prevent any single user from consuming disproportionate API capacity. |
+| 23 | **Market saturation — competitors ship similar NLE plugin AI assistants before launch** | Low | High | Move fast. The Premiere plugin is the MVP — launch it before achieving perfection. Iterate based on real user feedback rather than speculating about features. First-mover advantage in the NLE plugin space is significant because users are reluctant to switch AI tools once they have analysis cache, workspaces, and workflow muscle memory. Focus on depth over breadth: a few workflows done exceptionally well beat many workflows done adequately. | If a competitor launches first: study their product, identify gaps (there will be many — no first version covers everything), and position as the "professional-grade" alternative. If the competitor is consumer-focused (likely), the professional positioning is available. If the competitor covers the same professional workflows: compete on NLE coverage (three NLEs vs. one), cross-NLE value, and workflow depth. Consider strategic partnerships or acquisition discussions. |
+| 24 | **Plugin performance degrades NLE responsiveness — users perceive Agent as "slowing down Premiere"** | Medium | High | Strict CPU and memory budgets enforced at the architecture level. The plugin UI runs on the NLE's UI thread but performs zero heavy computation — all processing happens in the backend on a separate process. The plugin's UI thread work is limited to DOM updates and WebSocket message parsing. Backend operations never block the NLE process. A watchdog monitors the plugin's CPU and memory usage; if either exceeds thresholds (5% CPU sustained for > 10s, 200MB RSS for the plugin process), the watchdog logs a warning and optionally restarts the plugin. All heavy work (LLM inference, media analysis, file generation) runs on background threads in the backend, never on the NLE's main thread. | If performance degradation is perceived despite architectural separation: implement a "Minimal Mode" toggle in Settings that disables proactive features (automatic timeline re-reads, background workspace scanning, preemptive analysis suggestions) and reduces WebSocket polling frequency from real-time to 5-second intervals. Minimal Mode makes the plugin nearly invisible to the NLE's performance — it only does work when the user explicitly requests it. Document Minimal Mode as a recommendation for low-spec hardware. |
+| 25 | **External drive / NAS / SAN media inaccessible from macOS App Sandbox (FCP App Store version)** | High (FCP) | Medium | Security-scoped bookmarks are the primary mechanism. During onboarding, the FCP plugin prompts the user to select their media directories (including external drives and NAS mount points) via `NSOpenPanel`. Each selected directory produces a security-scoped bookmark that is persisted in the plugin's container and reactivated on subsequent launches. The user only needs to grant access once per directory. Support all standard macOS mount points: `/Volumes/*` (external drives, SMB shares, AFP shares), `~/Library/CloudStorage/*` (iCloud, Dropbox, Google Drive). Test with common NAS vendors (Synology, QNAP) and SAN systems (LumaForge Jellyfish, EditShare). | If specific volume types fail (e.g., certain SMB configurations, APFS-encrypted drives, or NAS vendors with non-standard mount behavior): document the limitation with specific volume types affected. For enterprise users on network storage who cannot use the App Store version: offer the direct-download version (Developer ID distribution) which runs outside the App Sandbox and has unrestricted filesystem access. The direct-download version is functionally identical — it just skips App Sandbox restrictions. |
+| 26 | **Multi-monitor DPI scaling breaks plugin UI on mixed-DPI setups** | Medium | Low | Design the UI with relative units exclusively: `em`, `rem`, `%`, and `pt` — never `px` for layout or typography. Test on: single 1x display (legacy), single 2x Retina display (common MacBook), single 4K display at 1.5x scaling (common Windows), dual monitors with mixed DPI (e.g., Retina MacBook + 1080p external monitor). Use the NLE's native UI scaling APIs where available (UXP respects Premiere's UI scaling, SwiftUI handles DPI natively). For the Resolve companion app (web-based), use CSS `@media (resolution: 2dppx)` queries and test with `window.devicePixelRatio`. | If specific DPI configurations produce rendering issues: add a manual scale override in Settings ("UI Scale: Auto / 100% / 125% / 150% / 200%"). This lets users compensate for edge cases that automatic detection misses. Log a bug for each misconfigured DPI scenario and fix upstream. The manual override is a temporary workaround, not a permanent solution. |
+| 27 | **NLE API breaking changes in minor or point releases (e.g., Premiere 26.1 breaks a UXP API that worked in 26.0)** | Medium | Medium | Pin the plugin to specific minimum NLE versions and test against each supported version in CI. Maintain a test matrix: Premiere 2024 (25.x), Premiere 2025 (26.x); Resolve 18.x, Resolve 19.x; FCP 10.7, FCP 10.8, FCP 11.x. Subscribe to NLE beta programs (Adobe Prerelease, Apple Seed for Developers) and test against beta NLE releases before they ship publicly. Community reporting: Discord #bugs channel where users can quickly flag "Agent broke after updating Premiere to 26.1.2." Defensive API usage: wrap every NLE API call in try-catch, validate return values, never assume an API that worked yesterday still works today. | If a specific NLE point release breaks the plugin: disable the affected feature with a user-visible notification ("Timeline reading is temporarily unavailable after Premiere 26.1.2. We're working on a fix."). Fall back to file interchange (.prproj generation, FCPXML) for affected operations. Ship a hotfix as quickly as possible (target: 48 hours for P1 breakage). Maintain a "known issues" database keyed by NLE version that automatically routes around broken APIs when a specific NLE version is detected. |
+| 28 | **Competitor acquires key open-source technology or standard (e.g., Descript acquires OTIO, Adobe acquires a critical open-source transcription model)** | Low | Medium | Do not depend on any single external library, format, or model for critical functionality. The product maintains its own .prproj generator (not dependent on OTIO for Premiere), its own FCPXML generator (not dependent on third-party libraries), its own abstract timeline model (not dependent on OTIO's data model). Transcription uses multiple providers (AssemblyAI, Gemini) and can add more. Content analysis uses Gemini but can switch to other vision models. No single acquisition can remove a critical capability. | If a critical open-source project changes its license (from open to restrictive) or is acquired and taken proprietary: fork the last open-source version if the product depends on it (check license compatibility). If the dependency was optional (OTIO for cross-NLE migration), remove it and use the product's native generators. If the dependency was core (unlikely given the architectural principle above), reimplement the critical functionality in-house — the abstract timeline model provides a clean interface boundary for reimplementation. |
+| 29 | **Backend server flagged as malware by antivirus/security software (common for unsigned local servers on Windows)** | Medium (Windows) | Medium | Code-sign the backend executable with an EV (Extended Validation) code signing certificate on Windows. EV certificates provide immediate SmartScreen reputation — unsigned or OV-signed executables trigger Windows Defender warnings. On macOS, notarize the backend via Apple's notarization service (already required for direct-download distribution). Include the backend in the NLE plugin's installer package so it inherits the installer's code signature trust. On Windows, whitelist the backend's hash in the installer's post-install script. Document expected antivirus interactions and provide a FAQ entry: "My antivirus flagged Agent — is it safe?" | If antivirus false positives persist despite code signing: submit the backend to major antivirus vendors (Windows Defender, Norton, Kaspersky, Bitdefender) for whitelisting. Provide a manual bypass guide in documentation. For enterprise deployments, provide IT administrators with the backend's file hash and code signing certificate thumbprint for pre-approval in group policy. |
+| 30 | **User runs out of disk space during workspace operations (large renders, analysis cache accumulation)** | Medium | Medium | Check available disk space before operations that produce large files (renders, .prproj generation, proxy creation). If available space is below a threshold (2x the estimated output size, minimum 1GB), warn the user before proceeding: "This render will produce approximately 2.3GB. You have 1.8GB free. Free up space or choose a different output location." Monitor analysis cache size and offer periodic cleanup: "Your analysis cache is 4.2GB. Purge results older than 90 days?" Symlink-over-copy policy prevents the most common cause of unexpected disk usage (copying multi-GB source files). | If disk space runs out mid-operation: the operation fails gracefully with a clear error message ("Render failed — disk full. 0 bytes remaining on /Volumes/SSD. Free up space and try again."). Partial output files are cleaned up automatically. The user's source media and existing workspace data are never affected — they are read-only during all operations. Offer to identify large files in the workspace that could be deleted (old renders, cached analysis for deleted media). |
+| 31 | **Session context window overflow — user's conversation history exceeds Claude's context limit** | Medium | Medium | Implement conversation summarization: when the conversation approaches 80% of the context window, the backend summarizes older messages into a compressed context block. The summary preserves: key decisions made, editing instructions given, workspace and sequence state, file paths referenced, and the user's stated goals. Recent messages (last 20 turns) are kept verbatim. The summary is injected at the start of the context window, giving the LLM access to historical context without consuming the full token budget. Display a subtle indicator when summarization occurs: "Earlier context has been summarized to keep the conversation focused." | If summarization quality is insufficient (the agent "forgets" important context): implement retrieval-augmented generation (RAG) over conversation history. Embed all past messages in a vector database. When the user references something from earlier in the conversation, retrieve the relevant messages and inject them into the context window. This is more complex than summarization but preserves arbitrarily long context without quality degradation. As a simpler fallback: the BRIEF.md system captures the most important context (editing instructions, goals, constraints) and is always included in the context window regardless of conversation length. |
+| 32 | **Intellectual property concerns — user worried that their media is used to train AI models** | Low | High | No user media is ever sent to Wideframe servers. All analysis is sent directly from the user's machine to the API providers (Google Gemini, AssemblyAI). Both providers offer data processing agreements that explicitly exclude training on customer data: Google's Gemini API terms state that API data is not used for model training; AssemblyAI's enterprise terms include a no-training clause. Document these guarantees prominently in the privacy policy, FAQ, and onboarding flow. The agent's system prompt and BRIEF.md never leave the user's machine — they are injected into Claude API calls, which are covered by Anthropic's API data policy (API data is not used for training). | If a user requires absolute certainty that no media touches any cloud service: offer a "Local Only" mode (future feature) where content analysis runs on local ML models (no cloud API calls). Transcription can use Whisper locally. Chat reasoning can use local LLMs (Llama, Mistral). This eliminates all external data transfer. Quality will be lower than cloud models, but data sovereignty is absolute. For enterprise customers: provide a signed data processing agreement and offer audit logs showing exactly which files were sent to which APIs and when. |
+| 33 | **Accessibility compliance failure — plugin UI is inaccessible to users with disabilities** | Medium | Medium | Design the UI with accessibility from the start, not as an afterthought. Requirements: full keyboard navigation (every control reachable without a mouse), screen reader compatibility (VoiceOver on macOS, NVDA/JAWS on Windows), sufficient color contrast (WCAG 2.1 AA minimum, AAA preferred), resizable text (all text scales with system font size), no information conveyed by color alone (always include text labels or patterns). Test with VoiceOver during development. Include accessibility testing in the QA checklist for every release. | If accessibility issues are discovered post-launch: prioritize fixes as P1 (high severity) — accessibility is not a P3 cosmetic issue. Engage an accessibility consultant for a formal audit. Publish an accessibility statement on the website documenting current compliance level, known limitations, and timeline for remediation. Accept user-reported accessibility issues through the standard support channels with priority routing. |
+| 34 | **Localization demand — non-English-speaking editors request localized UI** | Low (initially) | Low | The initial release is English-only. All user-facing strings are externalized into a string table (not hardcoded) from day one, making future localization straightforward. The agent's conversational interface naturally handles multiple languages (Claude responds in the user's language), so the chat experience works in any language without UI localization. For the plugin UI (buttons, labels, settings), the string table can be translated incrementally. | If demand for localization materializes: prioritize the top 3 languages by user demand (likely Japanese, Spanish, and Portuguese based on NLE market demographics). Use professional translators, not machine translation, for UI strings. The agent's chat responses do not need separate localization — Claude handles this natively. Community-contributed translations can supplement professional translations for lower-demand languages. |
+---
+
+## Detailed Appendices: Section-Level Expansions
+
+The following subsections provide deeper implementation details for sections defined earlier in this document. Each is annotated with the parent section it supplements.
+
+---
+
+## Architecture Deep-Dive: Fallback Chain Decision Logic
+
+### Fallback Chain Decision Logic
+
+The three-tier fallback system requires deterministic decision logic so the `CapabilityRouter` (or its equivalent per NLE) can select the correct tier without human intervention. This section specifies the decision tree, timeout thresholds, retry policy, terminal-failure behavior, and logging requirements.
+
+#### Decision Tree
+
+The router evaluates tiers top-down. Each tier is either **available**, **unavailable**, or **degraded**. The evaluation runs once per operation request and is not re-evaluated mid-execution (no mid-operation tier switching — if a tier is selected and fails, control passes to the next tier as a fresh attempt, not a resume).
+
+```
+FUNCTION select_tier(operation, nle_context):
+
+    // ── Tier 1: Live API ──────────────────────────────────
+    IF tier1_supported(operation, nle_context):
+        IF nle_context.is_connected AND nle_context.api_healthy:
+            IF operation.batch_size <= TIER1_BATCH_THRESHOLD:
+                RETURN Tier.PRIMARY
+            ELSE:
+                LOG("Tier 1 skipped: batch size {operation.batch_size} exceeds threshold {TIER1_BATCH_THRESHOLD}")
+                // Fall through to Tier 2
+
+    // ── Tier 2: File Interchange ──────────────────────────
+    IF tier2_supported(operation, nle_context):
+        IF nle_context.interchange_format_available:
+            RETURN Tier.FALLBACK
+
+    // ── Tier 3: Export + Manual ────────────────────────────
+    RETURN Tier.LAST_RESORT
+```
+
+The function `tier1_supported` checks the capability matrix for the current NLE and version. For example, `add_clips` returns `false` for Premiere UXP (no `insertClip()` API), so Tier 1 is skipped entirely and the router jumps to Tier 2 (ExtendScript) without waiting for a timeout.
+
+`tier2_supported` checks whether the interchange format can express the operation. For example, OTIO cannot represent Resolve-specific color node graphs, so an operation targeting color grading in Resolve skips Tier 2.
+
+#### Batch Size Thresholds for Tier Selection
+
+Even when a live API supports an operation, batch size can make it impractical. The following thresholds trigger automatic escalation to Tier 2:
+
+| NLE | Operation Category | Tier 1 Max Batch Size | Rationale |
+|-----|--------------------|-----------------------|-----------|
+| Premiere | Clip insertion (ExtendScript) | 10 clips | UI thread blocking > 20s is unacceptable |
+| Premiere | Property changes (ExtendScript) | 15 properties | Each property set is ~200ms; 15 = ~3s |
+| Premiere | Transition application | 5 transitions | QE DOM calls are fragile in rapid succession |
+| Resolve | Clip append (Python API) | 50 clips | API is non-blocking; higher tolerance |
+| Resolve | Marker addition (Python API) | 200 markers | Fast, reliable API |
+| FCP | All write operations | 0 (always Tier 2) | No live write API exists |
+
+#### Timeout Thresholds
+
+Each tier has a timeout that governs how long the system waits before declaring the tier failed and escalating:
+
+| Tier | Timeout | Clock Starts | Clock Stops |
+|------|---------|-------------|-------------|
+| **Primary (Live API)** | 5 seconds | When the API call is dispatched | When a response (success or error) is received |
+| **Fallback (File Interchange)** | 30 seconds | When file generation begins | When the NLE acknowledges the import (or import call returns) |
+| **Last Resort (Export + Manual)** | No timeout | N/A | User-driven; the system presents instructions and waits indefinitely |
+
+Timeout details:
+
+- **Primary 5s timeout**: This is per-call, not per-batch. A batch of 10 ExtendScript calls has 5s per call (50s total worst case), but each call is independently timed. If any single call exceeds 5s, that call is considered hung. The batch is aborted at the failure point, and the remaining items are forwarded to Tier 2.
+- **Fallback 30s timeout**: Covers both file generation and import. File generation alone (`.prproj`, FCPXML, OTIO) typically completes in under 3s even for large sequences. The remaining budget covers the NLE's import processing time. If import hangs (e.g., Premiere shows a modal dialog that blocks `importSequences()`), the 30s timeout fires and the system escalates to Tier 3.
+- **Last Resort has no timeout**: The system generates export files and/or human-readable instructions and returns them to the user through the chat interface. The user proceeds at their own pace. The operation is considered "complete" from the agent's perspective once the instructions are delivered — there is no pending state to track.
+
+#### Total Failure Handling
+
+When all three tiers fail for a single operation, the system performs the following steps in order:
+
+1. **Aggregate error context**: Collect the error from each tier (Tier 1 error, Tier 2 error) along with timing data, operation parameters, and NLE version.
+
+2. **Classify the failure**: Determine the root cause category:
+   - `nle_not_running` — The NLE process is not detected. Suggest launching the NLE.
+   - `nle_version_unsupported` — The NLE version lacks required API surface. Suggest updating.
+   - `media_not_found` — Source media paths do not resolve. List the missing files.
+   - `project_locked` — The NLE project is in a read-only state (e.g., Premiere project opened by another user).
+   - `api_bug` — The API call should work per documentation but fails consistently. Log a diagnostic bundle.
+   - `interchange_parse_error` — The generated file (.prproj/FCPXML/OTIO) was rejected by the NLE on import. Include the file path for manual inspection.
+   - `unknown` — No classification matches. Include full error chain.
+
+3. **Present user-facing error**: Display a single, clear message in the chat interface. Format:
+
+   > I wasn't able to [operation description] through any of the available methods. Here's what happened:
+   >
+   > - Live API: [one-line reason, e.g., "API not available in this Premiere version"]
+   > - File import: [one-line reason, e.g., "Premiere rejected the imported project file"]
+   >
+   > **Suggested next steps:**
+   > 1. [First suggestion based on root cause]
+   > 2. [Second suggestion]
+   >
+   > I've saved a diagnostic log at [path] — if this keeps happening, share it with the Wideframe team at founders@wideframe.com.
+
+4. **Persist diagnostic bundle**: Write a JSON file to `~/.wideframe/diagnostics/` containing the full error chain, timing data, operation parameters, NLE version, plugin version, and backend version. This file is referenced in the user-facing error message.
+
+#### Retry Policy
+
+Not all failures are retryable. The router classifies each failure as retryable or terminal before deciding whether to attempt the same tier again or escalate.
+
+| Failure Type | Retryable? | Max Retries | Backoff | Notes |
+|-------------|------------|-------------|---------|-------|
+| Network timeout (backend <-> NLE) | Yes | 2 | 1s, 2s | Transient; NLE may be temporarily busy |
+| ExtendScript hang (>5s no response) | Yes | 1 | 0s (immediate) | Re-execute the same script once; if it hangs again, escalate |
+| ExtendScript runtime error | No | 0 | N/A | Terminal at this tier — error indicates a code or state problem, not transience |
+| API returns null/None unexpectedly | Yes | 1 | 500ms | Resolve API occasionally returns None on first call after connection |
+| File generation error (prproj/FCPXML) | No | 0 | N/A | Terminal — indicates a bug in the generator, not a transient condition |
+| Import rejected by NLE | No | 0 | N/A | Terminal — the generated file is structurally invalid for this NLE version |
+| Media not found | No | 0 | N/A | Terminal — cannot be resolved by retrying |
+| NLE crashed during operation | Yes | 1 | 5s | Wait for NLE to restart; re-detect connection; retry from Tier 1 |
+| Disk full (cannot write interchange file) | No | 0 | N/A | Terminal — user must free disk space |
+
+Retries happen within the same tier. The retry count does not reset when escalating — if Tier 1 exhausts its retries and escalates to Tier 2, Tier 2 gets its own independent retry budget.
+
+#### Logging
+
+Every tier attempt is logged with structured data for post-hoc debugging. Logs are written to `~/.wideframe/logs/fallback_chain.jsonl` as newline-delimited JSON.
+
+Each log entry contains:
+
+```json
+{
+  "timestamp": "2026-06-12T14:23:01.456Z",
+  "request_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+  "operation": "add_clips",
+  "nle": "premiere",
+  "nle_version": "26.2.1",
+  "tier": 1,
+  "tier_name": "primary_extendscript",
+  "outcome": "timeout",
+  "duration_ms": 5012,
+  "error_message": "ExtendScript execution exceeded 5000ms timeout",
+  "error_code": "EXTSCRIPT_TIMEOUT",
+  "retry_attempt": 0,
+  "batch_size": 12,
+  "escalated_to": 2,
+  "params_hash": "sha256:abc123..."
+}
+```
+
+The `params_hash` is a SHA-256 hash of the operation parameters (not the full parameters, to avoid logging source media paths or user content). Full parameters are included only in diagnostic bundles generated on total failure.
+
+Log rotation: files are rotated daily, retained for 14 days, max 50MB per file. Older logs are deleted automatically on backend startup.
+
+---
+
+## Backend Deep-Dive: Concurrency and Process Management
+
+#### Concurrency Model
+
+The backend uses FastAPI with `uvloop` as the event loop implementation, running in a **single-process, single-thread** configuration. This simplification is deliberate:
+
+- **No multi-process coordination.** A single process avoids shared-state problems (file locks, database connections, job queues). The backend serves at most 3 concurrent NLE plugin connections — far below the threshold where multi-process scaling matters.
+- **All I/O is async.** HTTP requests to external APIs (Claude, Gemini, AssemblyAI, ElevenLabs, Sora, Veo, cloud storage) use `httpx.AsyncClient`. File I/O uses `aiofiles`. No blocking calls reach the event loop.
+- **Heavy work is offloaded.** Media analysis, transcription, and generation are submitted as async jobs that run in external services (Gemini, AssemblyAI, etc.) or in background `asyncio.Task` instances that call `ffmpeg`/`ffprobe` via `asyncio.create_subprocess_exec`. These never block the main event loop.
+- **LLM calls use streaming.** Claude API calls use server-sent events (SSE). The backend reads tokens as they arrive and forwards them to the plugin over WebSocket. No request blocks while waiting for a complete LLM response.
+- **`run_in_executor` for rare blocking calls.** Keychain access (`security` CLI), file hashing, and ZIP extraction (for `.drp` files) use `loop.run_in_executor(None, blocking_fn)` to offload to the default `ThreadPoolExecutor`. The executor is sized to 4 threads — sufficient for occasional blocking work without contention.
+
+The single-process model also simplifies deployment: one PID file, one port, one log stream, one crash = one restart.
+
+#### Port Selection
+
+The backend attempts to bind to port `9427` on `127.0.0.1` (localhost only — never binds to `0.0.0.0`). If port 9427 is occupied (e.g., another Wideframe backend instance or an unrelated service), the backend increments by 1 and retries, up to port `9437` (11 attempts total).
+
+```python
+DEFAULT_PORT = 9427
+MAX_PORT = 9437
+
+async def find_available_port() -> int:
+    for port in range(DEFAULT_PORT, MAX_PORT + 1):
+        try:
+            # Attempt to bind
+            server = await asyncio.start_server(
+                lambda r, w: None, "127.0.0.1", port
+            )
+            server.close()
+            await server.wait_closed()
+            return port
+        except OSError:
+            continue
+    raise RuntimeError(
+        f"No available port in range {DEFAULT_PORT}-{MAX_PORT}. "
+        "Is another Wideframe instance running?"
+    )
+```
+
+Once a port is selected, the backend writes it to `~/.wideframe/backend.port` as a plain-text integer. Plugins read this file to discover the backend's port on startup. The file is deleted on backend shutdown.
+
+If all 11 ports are occupied, the backend fails to start and writes an error to `~/.wideframe/logs/startup.log`. The plugin detects the missing `.port` file and displays: "Could not start the backend server. Another instance may be running, or ports 9427-9437 are in use."
+
+#### Process Management
+
+The backend writes its PID to `~/.wideframe/backend.pid` on startup. Plugin discovery follows this lifecycle:
+
+1. **Plugin starts** → Reads `~/.wideframe/backend.pid`.
+2. **PID file exists** → Checks if the process is alive:
+   - macOS: `kill(pid, 0)` (signal 0 checks existence without sending a signal).
+   - If alive → Read `~/.wideframe/backend.port`, connect.
+   - If dead (stale PID) → Delete `backend.pid` and `backend.port`, launch a new backend instance.
+3. **PID file does not exist** → Launch a new backend instance.
+4. **Backend launches** → Writes PID file, selects port, writes port file, opens log file, signals readiness via `GET /health` returning 200.
+
+Stale PID detection handles the case where the backend crashed without cleaning up (e.g., `kill -9`, machine power loss, kernel panic). The plugin must not assume the PID file is authoritative — always verify the process is alive.
+
+**Graceful shutdown sequence:**
+
+1. Backend receives SIGTERM (or all plugins disconnect and idle timeout expires).
+2. Close the WebSocket connections (send `close` frame with code 1001 "Going Away").
+3. Cancel all pending async tasks (jobs in progress are abandoned; they will be retried on next startup if the job source supports idempotent retry).
+4. Delete `~/.wideframe/backend.pid` and `~/.wideframe/backend.port`.
+5. Flush log buffers.
+6. Exit with code 0.
+
+**Forced shutdown:** On SIGKILL, no cleanup occurs. The PID and port files remain. The next plugin startup detects the stale PID and cleans up.
+
+#### Version Compatibility
+
+The backend advertises its version through the health endpoint:
+
+```
+GET /health
+
+Response 200:
+{
+  "status": "ok",
+  "version": "1.3.2",
+  "version_major": 1,
+  "version_minor": 3,
+  "version_patch": 2,
+  "uptime_seconds": 3847,
+  "connected_plugins": 2,
+  "python_version": "3.12.4"
+}
+```
+
+Plugin version-check rules:
+
+| Condition | Behavior |
+|-----------|----------|
+| Major version match, minor version match | Full compatibility. Proceed normally. |
+| Major version match, minor version mismatch (plugin newer) | Allowed. Plugin may use features the backend doesn't support — the plugin must handle `404 Not Found` on new endpoints gracefully. |
+| Major version match, minor version mismatch (backend newer) | Allowed. Backend may have new endpoints the plugin doesn't call. No issues. |
+| Major version mismatch | **Incompatible.** Plugin displays: "Your Wideframe backend is version X.x.x, but this plugin requires version Y.x.x. Please update [the backend / the plugin]." The message specifies which component is older and links to the update mechanism. |
+
+Major version bumps indicate breaking changes in the REST/WebSocket API contract (removed endpoints, changed request/response schemas, incompatible WebSocket message types). Minor version bumps add new endpoints or optional fields. Patch versions are bug fixes only.
+
+#### State Persistence
+
+The backend is intentionally stateless at the process level — all persistent state lives on the filesystem:
+
+| State Category | Storage Location | Format | Lifecycle |
+|----------------|-----------------|--------|-----------|
+| Workspaces | `~/Documents/Wideframe/<workspace_name>/` | Directory tree | Created by user/agent. Persist indefinitely. |
+| BRIEF.md | `~/Documents/Wideframe/<workspace>/BRIEF.md` | Markdown | Created per workspace. Updated as goals evolve. |
+| Session history | `~/.wideframe/sessions/<session_id>.json` | JSON | One file per chat session. Retained for 90 days. |
+| Analysis cache | `~/Documents/Wideframe/<workspace>/analysis/` | Markdown + JSON | Per-file analysis results. Invalidated if source file changes (mtime + size check). |
+| Transcript cache | `~/Documents/Wideframe/<workspace>/analysis/transcripts/` | JSON | Per-file transcripts. Same invalidation as analysis. |
+| API keys | macOS Keychain | Keychain items | Managed via `security` CLI. No filesystem copy. |
+| User preferences | `~/.wideframe/settings.json` | JSON | Notification preferences, default workspace root, etc. |
+| Job state | In-memory only | Python objects | Lost on crash. Jobs from external services (Gemini, AssemblyAI) are idempotent — re-submitting the same file skips already-processed items. |
+| Backend logs | `~/.wideframe/logs/` | JSONL + plain text | Rotated daily, 14-day retention. |
+| Diagnostic bundles | `~/.wideframe/diagnostics/` | JSON | Created on total failure. Retained for 30 days. |
+
+On startup, the backend:
+1. Creates `~/.wideframe/` if it does not exist.
+2. Scans `~/Documents/Wideframe/` for existing workspaces (directories containing a `BRIEF.md` or `sequences/` subdirectory).
+3. Loads `~/.wideframe/settings.json` for user preferences.
+4. Does **not** pre-load analysis caches — these are loaded lazily when a workspace is accessed.
+
+---
+
+## Backend Deep-Dive: WebSocket Protocol Specification
+
+The WebSocket endpoint at `ws://localhost:PORT/events` provides real-time bidirectional communication between the backend and connected plugins. All messages are JSON-encoded UTF-8 text frames. Binary frames are not used.
+
+#### Message Envelope
+
+Every message conforms to this envelope:
+
+```json
+{
+  "type": "string",
+  "payload": {},
+  "timestamp": "2026-06-12T14:23:01.456Z",
+  "request_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+}
+```
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `type` | string | Yes | Message type identifier (dot-separated namespace) |
+| `payload` | object | Yes | Type-specific data. May be empty `{}` for signal-only messages. |
+| `timestamp` | string (ISO 8601) | Yes | Server-generated UTC timestamp with millisecond precision |
+| `request_id` | string (UUID v4) | Conditional | Present on messages that are responses to a specific request. Absent on server-initiated push messages (job progress, timeline changes). Plugins use this to correlate responses with outstanding requests. |
+
+#### Message Types — Server to Plugin
+
+**`chat.token`** — A single streaming token from the LLM response.
+
+```json
+{
+  "type": "chat.token",
+  "payload": {
+    "text": "I'll analyze",
+    "session_id": "sess_abc123",
+    "message_index": 5
+  },
+  "timestamp": "2026-06-12T14:23:01.456Z",
+  "request_id": "req_xyz789"
+}
+```
+
+Tokens arrive at approximately 30-80ms intervals during streaming. The plugin appends each `text` value to the current message bubble. `message_index` is the ordinal position of this assistant message in the conversation (for ordering and deduplication).
+
+**`chat.complete`** — The LLM response is finished.
+
+```json
+{
+  "type": "chat.complete",
+  "payload": {
+    "session_id": "sess_abc123",
+    "message_index": 5,
+    "total_tokens": 1247,
+    "tool_calls_made": 3
+  },
+  "timestamp": "2026-06-12T14:23:08.912Z",
+  "request_id": "req_xyz789"
+}
+```
+
+Signals that no more `chat.token` messages will arrive for this `request_id`. The plugin transitions the message bubble from "streaming" to "complete" state (e.g., removes the typing indicator).
+
+**`job.progress`** — Progress update for an async job (analysis, transcription, generation).
+
+```json
+{
+  "type": "job.progress",
+  "payload": {
+    "job_id": "job_media_analysis_001",
+    "job_type": "media_analysis",
+    "percent": 45,
+    "message": "Analyzing clip 5 of 11...",
+    "files_completed": 4,
+    "files_total": 11
+  },
+  "timestamp": "2026-06-12T14:24:15.000Z"
+}
+```
+
+No `request_id` — this is a push notification. `percent` is an integer 0-100. `message` is a human-readable status string suitable for display in a progress overlay.
+
+**`job.complete`** — An async job finished successfully.
+
+```json
+{
+  "type": "job.complete",
+  "payload": {
+    "job_id": "job_media_analysis_001",
+    "job_type": "media_analysis",
+    "status": "completed",
+    "output_path": "/Users/editor/Documents/Wideframe/my_project/analysis/media_analyze_content/",
+    "files_processed": 11,
+    "duration_seconds": 47.3
+  },
+  "timestamp": "2026-06-12T14:25:02.300Z"
+}
+```
+
+**`job.error`** — An async job failed.
+
+```json
+{
+  "type": "job.error",
+  "payload": {
+    "job_id": "job_transcription_002",
+    "job_type": "transcription",
+    "error_message": "AssemblyAI returned 429: rate limit exceeded",
+    "error_code": "PROVIDER_RATE_LIMIT",
+    "retryable": true,
+    "failed_files": [
+      "interview_part3.mp4",
+      "interview_part4.mp4"
+    ]
+  },
+  "timestamp": "2026-06-12T14:25:10.100Z"
+}
+```
+
+`retryable` indicates whether the backend will automatically retry. If `true`, the plugin should show a "retrying..." indicator. If `false`, the plugin should surface the error to the user.
+
+**`timeline.changed`** — The NLE's timeline was modified (detected by the backend's polling or event subscription).
+
+```json
+{
+  "type": "timeline.changed",
+  "payload": {
+    "change_type": "clips_added",
+    "nle": "premiere",
+    "sequence_name": "Rough Cut v2",
+    "details": {
+      "clips_added": 3,
+      "track": "V1",
+      "position_range": [120.5, 185.3]
+    }
+  },
+  "timestamp": "2026-06-12T14:26:00.000Z"
+}
+```
+
+Change types: `clips_added`, `clips_removed`, `clips_moved`, `clips_trimmed`, `sequence_created`, `sequence_deleted`, `markers_changed`, `properties_changed`. The backend detects changes by periodically reading the NLE's timeline state and diffing against its cached copy.
+
+**`workspace.updated`** — Workspace state changed (new file, sequence created, analysis complete).
+
+```json
+{
+  "type": "workspace.updated",
+  "payload": {
+    "workspace_path": "/Users/editor/Documents/Wideframe/my_project",
+    "change_type": "sequence_created",
+    "details": {
+      "sequence_path": "/Users/editor/Documents/Wideframe/my_project/sequences/rough_cut.wfseq.json"
+    }
+  },
+  "timestamp": "2026-06-12T14:27:00.000Z"
+}
+```
+
+**`health.pong`** — Response to a `health.ping` from the plugin.
+
+```json
+{
+  "type": "health.pong",
+  "payload": {},
+  "timestamp": "2026-06-12T14:28:30.000Z"
+}
+```
+
+#### Message Types — Plugin to Server
+
+**`health.ping`** — Keepalive probe. The plugin sends this every 30 seconds.
+
+```json
+{
+  "type": "health.ping",
+  "payload": {},
+  "timestamp": "2026-06-12T14:28:30.000Z"
+}
+```
+
+The backend must respond with `health.pong` within 5 seconds. If the plugin does not receive a `pong` within 10 seconds, it considers the connection stale and initiates reconnection.
+
+**`timeline.state`** — Plugin pushes the current NLE timeline state to the backend (used for initial sync and periodic updates).
+
+```json
+{
+  "type": "timeline.state",
+  "payload": {
+    "nle": "premiere",
+    "sequence_name": "Rough Cut v2",
+    "state": { ... }
+  },
+  "timestamp": "2026-06-12T14:29:00.000Z"
+}
+```
+
+The `state` object conforms to the abstract timeline model schema.
+
+#### Keepalive and Timeout
+
+- **Ping interval**: Plugin sends `health.ping` every **30 seconds**.
+- **Pong deadline**: Backend must respond within **10 seconds**.
+- **Stale threshold**: If no `pong` is received after **90 seconds** (3 missed ping cycles), the plugin considers the WebSocket connection dead and initiates reconnection.
+- **Backend-side**: If no `ping` is received from a plugin for **120 seconds**, the backend considers that plugin disconnected and removes it from the active connections list. This triggers the idle-timeout countdown if no other plugins are connected.
+
+#### Reconnection Strategy
+
+When the WebSocket connection drops (network error, backend crash, timeout), the plugin uses exponential backoff to reconnect:
+
+| Attempt | Delay | Cumulative Wait |
+|---------|-------|-----------------|
+| 1 | 1 second | 1s |
+| 2 | 2 seconds | 3s |
+| 3 | 4 seconds | 7s |
+| 4 | 8 seconds | 15s |
+| 5 | 16 seconds | 31s |
+| 6+ | 30 seconds (cap) | 61s, 91s, 121s, ... |
+
+The backoff resets to 1 second after a successful connection that survives for at least 60 seconds. This prevents rapid reconnection loops when the backend is in a crash-restart cycle.
+
+During reconnection, the plugin UI shows a yellow "Reconnecting..." indicator in the connection status bar. The chat interface remains visible but input is disabled (grayed out with tooltip: "Waiting for backend connection..."). Once reconnected, the plugin:
+
+1. Re-sends `timeline.state` to synchronize the backend with the current NLE state.
+2. Queries `GET /jobs?status=active` to re-subscribe to any running jobs.
+3. Re-enables the input bar.
+
+Maximum reconnection attempts: unlimited. The plugin keeps trying indefinitely until the user closes the panel or the backend comes back online.
+
+---
+
+## Abstract Model Deep-Dive: Validation, Serialization, and Edge Cases
+
+#### Serialization Format
+
+The abstract timeline model is serialized as JSON with the following conventions:
+
+- **Timestamps**: ISO 8601 format with timezone (`2026-06-12T14:23:01.456Z`). Used for metadata fields (creation date, modification date), not for timeline positions.
+- **Timeline positions**: Floating-point seconds (e.g., `120.543`). Precision is maintained to 6 decimal places, which provides sub-frame accuracy at all supported frame rates up to 240fps.
+- **Fractions** (frame rate): Serialized as `{"num": 30000, "den": 1001}` rather than a float to preserve exact rational representation. On deserialization, the `Fraction` type is reconstructed from `num`/`den`. The float representation (`29.97`) is also included as a convenience field (`fps_float`) but is never used for calculations.
+- **File paths**: Absolute POSIX paths (e.g., `/Users/editor/Media/clip.mp4`). Tilde expansion (`~`) is resolved before serialization. Symlinks are stored as-is (the symlink path, not the target).
+- **Colors**: Hexadecimal strings with leading `#` (e.g., `#FFFFFF`, `#00000080` for RGBA). Marker colors use named constants from the NLE's palette (e.g., `"Blue"`, `"Red"`, `"Green"`).
+- **File extension**: `.wfseq.json`. This matches the existing Wideframe sequence format for backward compatibility. The abstract model is a superset of the current format — existing `.wfseq.json` files are valid abstract model instances.
+- **Encoding**: UTF-8 without BOM. Newlines are `\n` (Unix-style). The file ends with a single newline.
+
+Example serialized clip:
+
+```json
+{
+  "id": "clip_a1b2c3d4",
+  "source_path": "/Users/editor/Documents/Wideframe/project/bins/hooks/opening.mp4",
+  "track_id": "track_v1",
+  "position_seconds": 0.0,
+  "duration_seconds": 5.338667,
+  "trim_start_seconds": 12.5,
+  "trim_end_seconds": 17.838667,
+  "source_width": 3840,
+  "source_height": 2160,
+  "source_fps": 29.97,
+  "source_rotation": 0,
+  "transform": {
+    "scale_x": 0.5,
+    "scale_y": 0.5,
+    "position_x": 0.0,
+    "position_y": 0.0,
+    "rotation": 0.0,
+    "anchor_x": 0.0,
+    "anchor_y": 0.0
+  },
+  "volume_db": 0.0,
+  "pan": 0.0,
+  "speed": 1.0,
+  "opacity": 1.0,
+  "interpret_fps": null,
+  "fade_in_seconds": 0.0,
+  "fade_out_seconds": 0.0,
+  "color_correction": null,
+  "link_id": "link_001"
+}
+```
+
+#### Validation Rules
+
+All validation is performed on load (deserialization) and before write (serialization). Validation errors are surfaced as structured exceptions with the field path, expected range, and actual value.
+
+**Sequence-level validation:**
+
+| Field | Constraint | Error Message Template |
+|-------|-----------|----------------------|
+| `fps` | Must be > 0 and <= 240 | "fps must be between 0 (exclusive) and 240 (inclusive), got {value}" |
+| `fps.num` | Must be a positive integer | "fps numerator must be a positive integer, got {value}" |
+| `fps.den` | Must be a positive integer | "fps denominator must be a positive integer, got {value}" |
+| `width` | Must be > 0 and <= 8192 | "width must be between 1 and 8192, got {value}" |
+| `height` | Must be > 0 and <= 8192 | "height must be between 1 and 8192, got {value}" |
+| `sample_rate` | Must be one of: 22050, 44100, 48000, 88200, 96000 | "sample_rate must be a standard audio sample rate, got {value}" |
+
+**Clip-level validation:**
+
+| Field | Constraint | Error Message Template |
+|-------|-----------|----------------------|
+| `source_path` | Must be an absolute path. File (or symlink target) must exist. | "source_path '{path}' does not exist or is not accessible" |
+| `position_seconds` | Must be >= 0 | "position_seconds must be non-negative, got {value}" |
+| `duration_seconds` | Must be > 0 | "duration_seconds must be positive, got {value}" |
+| `trim_start_seconds` | Must be >= 0 | "trim_start_seconds must be non-negative, got {value}" |
+| `trim_end_seconds` | Must be > `trim_start_seconds` | "trim_end_seconds ({value}) must be greater than trim_start_seconds ({trim_start})" |
+| `volume_db` | Must be >= -96.0 and <= +24.0 | "volume_db must be between -96.0 and +24.0, got {value}" |
+| `opacity` | Must be >= 0.0 and <= 1.0 | "opacity must be between 0.0 and 1.0, got {value}" |
+| `speed` | Must be >= 0.01 and <= 100.0 | "speed must be between 0.01 and 100.0, got {value}" |
+| `source_width` | Must be > 0 | "source_width must be positive, got {value}" |
+| `source_height` | Must be > 0 | "source_height must be positive, got {value}" |
+| `source_rotation` | Must be one of: 0, 90, 180, 270 | "source_rotation must be 0, 90, 180, or 270, got {value}" |
+
+**Cross-clip validation (per track):**
+
+No two clips on the same track may overlap in timeline position. Overlap is defined as:
+
+```python
+def clips_overlap(clip_a, clip_b) -> bool:
+    a_start = clip_a.position_seconds
+    a_end = a_start + clip_a.duration_seconds
+    b_start = clip_b.position_seconds
+    b_end = b_start + clip_b.duration_seconds
+    return a_start < b_end and b_start < a_end
+```
+
+If overlap is detected, the validation error includes both clip IDs, their time ranges, and the overlap duration:
+
+> "Clips '{clip_a.id}' ({a_start}s-{a_end}s) and '{clip_b.id}' ({b_start}s-{b_end}s) overlap by {overlap_duration}s on track '{track_id}'"
+
+**Transform validation:**
+
+| Field | Constraint | Notes |
+|-------|-----------|-------|
+| `scale_x` | Must be > 0 and <= 100.0 | 100.0 = 10000% zoom; anything beyond is likely an error |
+| `scale_y` | Must be > 0 and <= 100.0 | Same as scale_x |
+| `rotation` | Must be >= -360.0 and <= 360.0 | Values outside this range are normalized (modulo 360) with a warning |
+| `position_x` | No constraint (can be off-screen) | Warned if abs(value) > width * 2 |
+| `position_y` | No constraint (can be off-screen) | Warned if abs(value) > height * 2 |
+
+#### Coordinate System
+
+The abstract model uses a center-origin coordinate system for clip transforms:
+
+- **Origin**: (0, 0) is the center of the sequence frame.
+- **X axis**: Positive X is to the right. A clip at `position_x = 960` in a 1920-wide sequence is flush against the right edge (its center is at the right edge).
+- **Y axis**: Positive Y is downward. This matches screen coordinates and is consistent with Premiere Pro and Resolve. It differs from FCPXML, which uses positive-Y-up — the FCP adapter inverts Y coordinates during translation.
+- **Scale**: `scale_x = 1.0` and `scale_y = 1.0` mean the clip is displayed at 100% of its source size (not 100% of the sequence size). To fit a 3840x2160 clip into a 1920x1080 sequence, set `scale_x = 0.5, scale_y = 0.5`.
+- **Rotation**: Clockwise in degrees. `rotation = 90` rotates the clip 90 degrees clockwise.
+- **Anchor point**: `anchor_x` and `anchor_y` define the rotation/scale center, also relative to the sequence center. Default (0, 0) means rotation and scaling happen around the sequence center. Setting anchor to the clip's top-left corner requires calculating the offset based on the clip's scaled dimensions.
+
+Coordinate translation to each NLE:
+
+| Property | Abstract Model | Premiere Pro | DaVinci Resolve | FCP (FCPXML) |
+|----------|---------------|-------------|-----------------|--------------|
+| Position origin | Center (0,0) | Top-left (0,0) | Center (0,0) | Center (0,0) |
+| Position Y direction | Down (+) | Down (+) | Down (+) | Up (+) |
+| Scale unit | Multiplier (1.0) | Percentage (100.0) | Multiplier (1.0) | Multiplier (1.0) |
+| Rotation direction | Clockwise (+) | Clockwise (+) | Clockwise (+) | Clockwise (+) |
+
+Premiere adapter conversion:
+```python
+premiere_x = abstract_x + (sequence_width / 2)
+premiere_y = abstract_y + (sequence_height / 2)
+premiere_scale = abstract_scale * 100.0
+```
+
+FCP adapter conversion:
+```python
+fcp_x = abstract_x
+fcp_y = -abstract_y  # Invert Y axis
+fcp_scale = abstract_scale
+```
+
+#### Edge Case Limits
+
+The abstract model enforces soft and hard limits to prevent resource exhaustion and ensure reasonable NLE import behavior:
+
+| Limit | Soft (Warning) | Hard (Rejected) | Rationale |
+|-------|---------------|-----------------|-----------|
+| Clips per sequence | 5,000 | 10,000 | Premiere slows significantly above 5K clips. FCP handles 10K but with lag. |
+| Timeline duration | 8 hours | 24 hours | Beyond 24h, frame counters overflow at some frame rates. Rational time arithmetic remains correct, but NLE UIs may not display properly. |
+| Video tracks | 32 | 64 | FCP's connected-clip model handles unlimited lanes, but Premiere and Resolve have practical track limits. |
+| Audio tracks | 32 | 64 | Resolve supports up to 1000 audio tracks, but Premiere and FCP are more constrained. |
+| Captions per sequence | 25,000 | 50,000 | Feature-length subtitle files can reach 5K+. 50K covers multi-language bundles. |
+| Markers per sequence | 5,000 | 10,000 | Practical limit; more markers degrade NLE timeline rendering performance. |
+| Transitions per sequence | 500 | 2,000 | Each transition requires source handle validation; 2K+ is computationally expensive. |
+| Source file path length | 200 characters | 1024 characters | macOS supports 1024; Windows (future) supports 260 without long-path opt-in. |
+| Clip `duration_seconds` | 3600 (1 hour) | 86400 (24 hours) | A single clip longer than 1 hour is unusual and likely an error. |
+
+When a soft limit is hit, the validator emits a warning but allows the operation. The warning is logged and may be surfaced to the user:
+
+> "This sequence has 6,247 clips. Performance in Premiere Pro may be degraded above 5,000 clips. Consider splitting into multiple sequences."
+
+When a hard limit is hit, the validator rejects the operation with a clear error message explaining the limit and suggesting alternatives.
+
+#### Version Evolution
+
+The abstract model uses semantic versioning embedded in the serialized JSON:
+
+```json
+{
+  "model_version": "1.3.0",
+  "name": "Rough Cut v2",
+  "width": 1920,
+  ...
+}
+```
+
+Version evolution rules:
+
+- **Patch version (1.3.x)**: Bug fixes in validation logic or serialization. No schema changes. All files are forward- and backward-compatible.
+- **Minor version (1.x.0)**: New optional fields added with defaults. Old files missing the new fields are auto-populated with defaults on load. New files with the extra fields are safely ignored by old readers (unknown fields are preserved but not processed). Examples: adding `color_correction` to clips (default: `null`), adding `link_id` (default: `null`).
+- **Major version (x.0.0)**: Breaking changes — required fields added, field types changed, field semantics altered. Old files must be explicitly migrated.
+
+Auto-migration on load:
+
+```python
+def migrate(data: dict) -> dict:
+    version = data.get("model_version", "1.0.0")
+    major, minor, patch = parse_version(version)
+
+    if major == 1 and minor < 1:
+        # v1.0 -> v1.1: Added 'link_id' to clips
+        for track in data["tracks"]:
+            for clip in track["clips"]:
+                clip.setdefault("link_id", None)
+        data["model_version"] = "1.1.0"
+
+    if major == 1 and minor < 2:
+        # v1.1 -> v1.2: Added 'color_correction' to clips
+        for track in data["tracks"]:
+            for clip in track["clips"]:
+                clip.setdefault("color_correction", None)
+        data["model_version"] = "1.2.0"
+
+    if major == 1 and minor < 3:
+        # v1.2 -> v1.3: Added 'interpret_fps' to clips
+        for track in data["tracks"]:
+            for clip in track["clips"]:
+                clip.setdefault("interpret_fps", None)
+        data["model_version"] = "1.3.0"
+
+    return data
+```
+
+Migrations are idempotent — running the same migration on an already-migrated file produces no changes. The migrated file is re-saved only if changes were made.
+
+---
+
+## Premiere Deep-Dive: ExtendScript Error Recovery
+
+This subsection details the comprehensive error recovery strategy for the ExtendScript bridge, covering syntax errors, runtime errors, silent failures, timeouts, partial execution, and deprecation fallthrough.
+
+#### Syntax Error Recovery
+
+ExtendScript uses ECMAScript 3 (ES3) syntax. The most common syntax errors are inadvertent use of modern JavaScript features:
+
+| Modern Feature | ES3 Equivalent | Detection |
+|---------------|----------------|-----------|
+| `let` / `const` | `var` | Script returns "SyntaxError: illegal character" |
+| `=>` (arrow function) | `function() {}` | Script returns "SyntaxError: missing }" |
+| Template literals (`` ` ``) | String concatenation | Script returns "SyntaxError: illegal character" |
+| Destructuring `{a, b} = obj` | `var a = obj.a; var b = obj.b;` | Various syntax errors |
+| `for...of` | `for (var i = 0; i < arr.length; i++)` | Script returns "SyntaxError" |
+| Default parameters | Manual check + assignment | Script returns "SyntaxError" |
+
+Recovery procedure:
+
+1. `executeScript()` returns an error object (not an exception — UXP wraps ExtendScript errors in the return value).
+2. The bridge inspects the error message for known syntax error patterns.
+3. The bridge logs the failing script source (first 500 characters) and the full error to `~/.wideframe/logs/extendscript_errors.jsonl`.
+4. Syntax errors are **not retried** — they indicate a code defect, not a transient failure. The bridge immediately escalates to the `.prproj` fallback tier.
+5. The error log entry includes the `.jsx` filename, the parameter set, and the Premiere version, enabling developers to reproduce and fix the issue.
+
+#### Runtime Error Recovery
+
+All `.jsx` scripts are wrapped in a try/catch envelope by the bridge before execution:
+
+```javascript
+// Injected wrapper (added by ExtendScriptBridge.wrapWithParams())
+var __params = {"clip_path": "/path/to/clip.mp4", "track": 1, "position": 5.0};
+try {
+    // --- Original .jsx script content ---
+    var seq = app.project.activeSequence;
+    if (!seq) throw new Error("NO_ACTIVE_SEQUENCE");
+    // ... rest of script ...
+    // Return structured result
+    JSON.stringify({"status": "ok", "data": resultData});
+} catch (e) {
+    JSON.stringify({
+        "status": "error",
+        "error_type": e.name || "UnknownError",
+        "error_message": e.message || String(e),
+        "error_line": e.line || -1,
+        "error_source": e.source || "",
+        "script_name": "__SCRIPT_NAME__"
+    });
+}
+```
+
+The bridge parses the returned JSON string. If `status` is `"error"`, it constructs an `ExtendScriptError` with the full context and passes it to the `CapabilityRouter` for fallback evaluation.
+
+Common runtime errors and their handling:
+
+| Error | Cause | Recovery |
+|-------|-------|----------|
+| `NO_ACTIVE_SEQUENCE` | No sequence is open in Premiere | Surface to user: "Please open a sequence in Premiere Pro first." Do not retry or fall through. |
+| `null is not an object` | Clip or track reference is stale (clip was deleted between reads) | Re-read timeline state, identify the changed clips, retry with updated references. Max 1 retry. |
+| `Index out of range` | Track index exceeds available tracks | Verify track count via UXP API, adjust index, retry once. |
+| `Object is invalid` | Project item reference expired (project was closed/reopened) | Force full project re-scan, rebuild references, retry once. |
+| `Cannot set property on locked track` | Track is locked in Premiere UI | Surface to user: "Track {N} is locked. Unlock it in Premiere to continue." Do not retry. |
+
+#### Silent Failure Detection
+
+Some ExtendScript operations return success but produce no visible effect. These are the most dangerous failure mode because they corrupt the agent's internal state model (it believes the operation succeeded).
+
+Detection strategy — **verify after every mutation**:
+
+1. **Before the operation**: Read the current timeline state via `readTimeline.jsx` and record a fingerprint (clip count per track, total duration, marker count).
+2. **Execute the operation**: Run the mutating `.jsx` script (e.g., `insertClip.jsx`).
+3. **After the operation**: Re-read the timeline state and compute a new fingerprint.
+4. **Compare**: Check whether the expected change occurred:
+   - For `insertClip`: clip count on target track increased by 1.
+   - For `setClipProperties`: the target clip's property value matches the requested value (within tolerance for float values).
+   - For `addTransition`: transition exists between the specified clips.
+5. **If no change detected**: Log the silent failure with full context (script name, params, before/after fingerprints). Escalate to `.prproj` fallback.
+
+The verification read adds ~200-500ms per operation. For single operations, this is acceptable. For batch operations (5+ items), verification is performed once after the entire batch rather than per-item, comparing the aggregate expected state.
+
+#### Timeout Handling
+
+ExtendScript execution blocks the Premiere UI thread. Operations that exceed the timeout threshold are considered hung:
+
+| Timeout Type | Threshold | Action |
+|-------------|-----------|--------|
+| Per-call timeout | 10 seconds | Kill the script execution (UXP `script.executeScript` resolves with an error on timeout). Log the timeout. Retry once with the same script. |
+| Retry timeout | 10 seconds | If the retry also times out, abandon this tier. Log both timeouts. Escalate to `.prproj`. |
+| Batch cumulative timeout | 60 seconds | If a batch of chunked operations exceeds 60s total wall time, abort remaining chunks. Record which chunks completed. Forward remaining items to `.prproj`. |
+
+When a timeout occurs:
+1. The UXP runtime cancels the pending `executeScript` promise.
+2. The Premiere UI thread is released (Premiere becomes responsive again).
+3. The bridge waits 500ms for Premiere to stabilize before any further ExtendScript calls.
+4. The bridge logs: `{"event": "extscript_timeout", "script": "insertClip.jsx", "timeout_ms": 10000, "attempt": 1}`.
+
+#### Partial Execution Recovery
+
+When a batch of N operations fails at operation K (where 1 <= K <= N), operations 1 through K-1 have already been applied to the Premiere timeline. The bridge must handle this partial state:
+
+1. **Detect the failure point**: The bridge tracks which items in the batch have been dispatched. When an error occurs at item K, items 1..K-1 are marked as "applied" and items K..N are marked as "pending."
+
+2. **Read the actual state**: Perform a verification read of the timeline to confirm which operations actually took effect. This is necessary because the last operation (K) may have partially executed (e.g., clip inserted but properties not set).
+
+3. **Determine the residual set**: Compare the expected state (all N operations applied) with the actual state (K-1 operations applied, plus potentially a partial Kth operation). The residual set is everything not yet applied.
+
+4. **Forward to `.prproj`**: Pass only the residual set to the `.prproj` fallback. The generated `.prproj` contains only the remaining clips/properties/transitions. On import, the already-placed items remain untouched (they exist on the timeline, not in the imported project).
+
+5. **Never duplicate**: The bridge never re-applies an operation that the verification read confirms was successful. This prevents duplicate clips, double volume adjustments, or stacked transitions.
+
+Example: a batch of 30 clip insertions fails at clip #15 with a timeout.
+
+```
+Clips 1-14:  Applied (verified by timeline read)
+Clip 15:     Partially applied (clip inserted but volume not set)
+Clips 16-30: Not applied
+
+Recovery:
+1. Read timeline → confirm clips 1-15 are present
+2. For clip 15: set volume via a single targeted ExtendScript call (small, fast, unlikely to timeout)
+3. For clips 16-30: generate .prproj with these 15 clips, import into project
+```
+
+#### Deprecation Fallthrough
+
+When Adobe fully deprecates ExtendScript (projected September 2026), the bridge must degrade gracefully:
+
+**Kill switch**: The bridge has a configuration flag `EXTSCRIPT_ENABLED` in `~/.wideframe/settings.json`:
+
+```json
+{
+  "extscript_enabled": true
+}
+```
+
+Setting this to `false` disables all ExtendScript calls globally. The `CapabilityRouter` skips Tier 2 (ExtendScript) for all operations and falls directly to Tier 3 (`.prproj`).
+
+**Automatic detection**: On startup, the bridge attempts a simple probe script:
+
+```javascript
+// Probe: return Premiere version string
+app.version;
+```
+
+If `executeScript` throws with an error indicating ExtendScript is no longer available (e.g., `"ExtendScript engine not found"`, `"Script execution not supported"`), the bridge:
+
+1. Sets `EXTSCRIPT_ENABLED = false` in memory (does not persist — checked every startup).
+2. Logs: `"ExtendScript unavailable in Premiere {version}. All operations will use .prproj fallback."`.
+3. All subsequent operations route directly to `.prproj`.
+
+The user is not notified unless a specific operation fails that would have been trivial via ExtendScript (e.g., reading a single clip property that UXP also cannot do). In that case, the agent reports the limitation naturally in conversation.
+
+---
+
+## Resolve Deep-Dive: Python Subprocess Management
+
+The Python bridge is a long-running subprocess managed by the backend server. This subsection specifies launch, health monitoring, crash recovery, Resolve restart handling, and page-switching discipline.
+
+#### Launch Sequence
+
+The backend launches the Python bridge subprocess when a Resolve plugin connection is first requested (lazy startup — not on backend boot):
+
+```python
+import asyncio
+import signal
+
+async def launch_resolve_bridge(port: int) -> asyncio.subprocess.Process:
+    """Launch the Resolve Python bridge as a managed subprocess."""
+
+    # 1. Locate Python 3.12 (required by Resolve's DaVinciResolveScript)
+    python_path = await find_resolve_python()  # See "Python Version Management" section
+    if not python_path:
+        raise ResolveBridgeError(
+            "Python 3.12 not found. DaVinci Resolve requires Python 3.12 "
+            "to be installed for scripting API access."
+        )
+
+    # 2. Set environment variables required by DaVinciResolveScript
+    env = os.environ.copy()
+    env["RESOLVE_SCRIPT_API"] = "/Library/Application Support/Blackmagic Design/DaVinci Resolve/Developer/Scripting"
+    env["RESOLVE_SCRIPT_LIB"] = "/Applications/DaVinci Resolve/DaVinci Resolve.app/Contents/Libraries/Fusion/fusionscript.so"
+    env["PYTHONPATH"] = (
+        env.get("PYTHONPATH", "") + ":" +
+        "/Library/Application Support/Blackmagic Design/DaVinci Resolve/Developer/Scripting/Modules"
+    )
+
+    # 3. Launch subprocess
+    bridge_script = Path(__file__).parent / "resolve_bridge.py"
+    process = await asyncio.create_subprocess_exec(
+        python_path, str(bridge_script),
+        "--port", str(port),
+        "--log-level", "info",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=env,
+    )
+
+    # 4. Wait for readiness (bridge exposes GET /health on its port)
+    await wait_for_health(f"http://127.0.0.1:{port}/health", timeout=15)
+
+    return process
+```
+
+The bridge port is selected from the range 9440-9450 (separate from the backend's port range of 9427-9437) to avoid collisions.
+
+#### Health Monitoring
+
+The backend pings the bridge every 10 seconds via HTTP:
+
+```
+GET http://127.0.0.1:{bridge_port}/health
+
+Response 200:
+{
+  "status": "ok",
+  "resolve_connected": true,
+  "resolve_version": "19.1.0.055",
+  "resolve_product": "DaVinci Resolve Studio",
+  "current_project": "My Documentary",
+  "current_page": "edit",
+  "uptime_seconds": 847
+}
+```
+
+Health check outcomes:
+
+| Outcome | Detection | Action |
+|---------|-----------|--------|
+| Healthy | 200 response with `resolve_connected: true` | No action. Reset missed-ping counter. |
+| Bridge alive, Resolve disconnected | 200 response with `resolve_connected: false` | Enter Resolve reconnection loop (see below). |
+| Bridge unresponsive | No response within 3 seconds | Increment missed-ping counter. |
+| Bridge dead | 3 consecutive missed pings (30 seconds of no response) OR process exit detected via `process.returncode != None` | Kill the process (if still running), wait 2 seconds, relaunch. |
+
+#### Crash Recovery
+
+When the bridge crashes mid-operation:
+
+1. **Detection**: The backend's health monitor detects the crash (either via process exit or 3 missed pings).
+
+2. **In-flight operation**: The operation that was executing when the bridge crashed is marked as failed. The backend returns an error to the plugin:
+   ```json
+   {
+     "type": "job.error",
+     "payload": {
+       "error_message": "Resolve connection lost during operation. Reconnecting...",
+       "error_code": "BRIDGE_CRASHED",
+       "retryable": true
+     }
+   }
+   ```
+
+3. **Relaunch**: The backend waits 2 seconds (to avoid rapid restart loops), then launches a new bridge subprocess.
+
+4. **Post-relaunch verification**: After the new bridge reports healthy, the backend verifies that the Resolve project state is consistent:
+   - Is the same project still open?
+   - Is the same timeline still active?
+   - Has the timeline state changed (e.g., did Resolve auto-save during the crash)?
+
+5. **Retry policy**: The failed operation is retried automatically once (after 3 seconds). If it fails again, the error is surfaced to the user without further retry.
+
+6. **Crash loop detection**: If the bridge crashes 3 times within 5 minutes, the backend stops relaunching and reports:
+   > "The Resolve connection is unstable and has crashed multiple times. This may indicate a compatibility issue with your Resolve version ({version}). Please restart DaVinci Resolve and try again."
+
+#### Resolve Restart Handling
+
+If Resolve itself is quit and relaunched (or crashes), the bridge loses its connection object. All API calls return `None` or raise exceptions.
+
+Detection: The bridge's internal health check calls `resolve.GetProjectManager()` every 5 seconds. If this returns `None`, Resolve is considered disconnected.
+
+Reconnection loop:
+
+```python
+async def reconnect_to_resolve(max_wait: int = 60) -> bool:
+    """Attempt to reconnect to Resolve after it restarts."""
+    start = time.monotonic()
+    attempt = 0
+
+    while time.monotonic() - start < max_wait:
+        attempt += 1
+        try:
+            resolve = dvr_script.scriptapp("Resolve")
+            if resolve is not None:
+                pm = resolve.GetProjectManager()
+                if pm is not None:
+                    log.info(f"Reconnected to Resolve on attempt {attempt}")
+                    return True
+        except Exception as e:
+            log.debug(f"Reconnection attempt {attempt} failed: {e}")
+
+        await asyncio.sleep(5)  # Retry every 5 seconds
+
+    log.warning(f"Failed to reconnect to Resolve after {max_wait}s")
+    return False
+```
+
+During the reconnection loop:
+- The bridge's `/health` endpoint returns `{"status": "ok", "resolve_connected": false, "reconnecting": true}`.
+- The backend relays this to the plugin, which displays: "Waiting for DaVinci Resolve to become available..."
+- Any operations submitted during this period are queued (up to 10 operations). When Resolve reconnects, queued operations are replayed in order.
+- If reconnection fails after 60 seconds, queued operations are rejected with `RESOLVE_NOT_AVAILABLE`.
+
+After successful reconnection:
+- The bridge re-navigates the object hierarchy (`GetProjectManager()` -> `GetCurrentProject()` -> `GetCurrentTimeline()`).
+- The bridge sends a full state update to the backend (`timeline.state` WebSocket message).
+- If the user opened a different project after restarting Resolve, the bridge detects this (project name mismatch) and notifies the backend, which updates the plugin UI accordingly.
+
+#### Page Switching Discipline
+
+Some Resolve API operations require the user to be on a specific page. For example, `fu.GetCurrentComp()` requires the Fusion page to have been visited (see Known Bugs section). The bridge handles page switching transparently:
+
+```python
+@contextmanager
+def on_page(resolve, target_page: str):
+    """Context manager that switches to a page and restores the original."""
+    original_page = resolve.GetCurrentPage()
+    if original_page != target_page:
+        resolve.OpenPage(target_page)
+        time.sleep(1.0)  # Page switch takes ~1s to stabilize
+    try:
+        yield
+    finally:
+        if original_page != target_page:
+            resolve.OpenPage(original_page)
+            time.sleep(0.5)  # Shorter delay for return
+```
+
+Page switching is visible to the user (Resolve's UI flickers as it switches pages). This is acceptable for infrequent operations (Fusion comp access, Fairlight audio operations) but should be minimized:
+
+- **Never switch pages for Edit-page operations.** The Edit page is the default and most common context. All timeline, media pool, and marker operations work from the Edit page.
+- **Batch Fusion operations.** If multiple Fusion operations are needed, collect them and execute in a single `on_page("fusion")` context rather than switching per-operation.
+- **Inform the user.** If a page switch is necessary, the agent mentions it: "I need to briefly switch to the Fusion page to access the composition — you'll see a quick page change."
+
+---
+
+## FCP Deep-Dive: Connected Clip Attachment Algorithm
+
+The conversion from the abstract model's track-based V2+ clips to FCPXML's connected clips is the most algorithmically complex part of the FCPXML generator. This subsection specifies the exact algorithm, tie-breaking rules, and edge case handling.
+
+#### Core Algorithm
+
+```
+FUNCTION attach_connected_clips(spine: Spine, abstract_sequence: Sequence):
+    """Convert all V2+ clips to connected clips attached to the spine."""
+
+    FOR track_index FROM 2 TO max_video_track(abstract_sequence):
+        track = abstract_sequence.tracks["V" + track_index]
+        lane = track_index - 1  // V2 → lane 1, V3 → lane 2, V4 → lane 3
+
+        FOR each overlay_clip IN track.clips:
+            overlay_start = overlay_clip.position_seconds
+            overlay_end = overlay_start + overlay_clip.duration_seconds
+
+            // Step 1: Find all spine clips that overlap this overlay clip's range
+            overlapping = []
+            FOR each spine_element IN spine.elements:
+                IF spine_element.type == "gap" OR spine_element.type == "clip":
+                    elem_start = spine_element.timeline_start
+                    elem_end = spine_element.timeline_end
+
+                    // Calculate overlap duration
+                    overlap_start = MAX(overlay_start, elem_start)
+                    overlap_end = MIN(overlay_end, elem_end)
+                    overlap_duration = overlap_end - overlap_start
+
+                    IF overlap_duration > 0:
+                        overlapping.append({
+                            "element": spine_element,
+                            "overlap_duration": overlap_duration,
+                            "element_start": elem_start
+                        })
+
+            // Step 2: Select the anchor (spine element to attach to)
+            IF overlapping is empty:
+                // No overlap — clip is beyond the spine or in an uncharted gap
+                anchor = find_nearest_spine_element(spine, overlay_start)
+            ELSE IF overlapping.length == 1:
+                anchor = overlapping[0].element
+            ELSE:
+                // Multiple overlapping spine elements — select by greatest overlap
+                // Tie-break by earliest start time
+                overlapping.sort_by(
+                    key=(-overlap_duration, element_start)
+                )
+                anchor = overlapping[0].element
+
+            // Step 3: Calculate the offset relative to the anchor
+            // In FCPXML, connected clip offset is relative to the anchor clip's
+            // start position in the timeline
+            connected_offset = overlay_start - anchor.timeline_start
+
+            // Step 4: Build the connected clip element
+            connected_clip = AssetClip(
+                ref=get_or_create_asset(overlay_clip.source_path),
+                lane=lane,
+                offset=to_rational(connected_offset, frame_rate),
+                start=to_rational(overlay_clip.trim_start_seconds, frame_rate),
+                duration=to_rational(overlay_clip.duration_seconds, frame_rate),
+                // ... transform, opacity, volume from overlay_clip properties
+            )
+
+            // Step 5: Attach to the anchor
+            anchor.add_connected_clip(connected_clip)
+
+    RETURN spine
+```
+
+#### Finding the Nearest Spine Element (No Overlap Case)
+
+When a V2+ clip has no overlap with any spine element (e.g., it sits entirely in a region beyond the last spine clip or within an uncharted gap), the algorithm must still find an anchor:
+
+```
+FUNCTION find_nearest_spine_element(spine: Spine, target_time: float) -> SpineElement:
+    """Find the nearest spine element to attach to when no overlap exists."""
+
+    // Strategy: prefer preceding clip, then following clip, then extend spine
+
+    preceding = None
+    following = None
+
+    FOR each element IN spine.elements:
+        IF element.timeline_end <= target_time:
+            preceding = element  // Keep updating — we want the closest preceding
+        ELIF element.timeline_start >= target_time AND following IS None:
+            following = element  // First element after target
+            BREAK  // No need to continue
+
+    // Preference order:
+    // 1. Nearest preceding spine clip (not gap)
+    IF preceding IS NOT None AND preceding.type == "clip":
+        RETURN preceding
+
+    // 2. Nearest preceding gap (connected clips CAN attach to gaps in FCPXML)
+    IF preceding IS NOT None AND preceding.type == "gap":
+        RETURN preceding
+
+    // 3. Nearest following spine clip
+    IF following IS NOT None AND following.type == "clip":
+        RETURN following
+
+    // 4. Nearest following gap
+    IF following IS NOT None AND following.type == "gap":
+        RETURN following
+
+    // 5. No spine elements exist — create a gap element to serve as anchor
+    gap = Gap(
+        duration=to_rational(target_time + overlay_clip.duration_seconds, frame_rate)
+    )
+    spine.prepend(gap)
+    RETURN gap
+```
+
+#### Tie-Breaking Rules
+
+When multiple spine clips have equal overlap with a V2+ clip, the following deterministic rules apply:
+
+| Scenario | Rule | Rationale |
+|----------|------|-----------|
+| Two spine clips have exactly equal overlap duration | Select the clip with the **earlier** start time | Deterministic, predictable, matches editorial intuition (overlay "belongs to" the clip it starts over) |
+| V2+ clip exactly spans two V1 clips 50/50 | Select the **first** (earlier) clip | Same as above |
+| V2+ clip starts at the exact boundary between two spine clips (zero overlap with the first, full overlap with the second) | Select the **second** clip (the one with overlap) | The first clip has zero overlap; the algorithm naturally selects the one with nonzero overlap |
+| V2+ clip is entirely within a gap | Attach to the **gap element** | FCPXML allows connected clips on `<gap>` elements. This preserves the overlay's timeline position without forcing it onto a distant clip. |
+| Gap and clip have equal overlap | Prefer the **clip** over the gap | Clips are more stable anchors; gaps may be removed during timeline edits in FCP |
+
+#### Audio Track Lane Assignment
+
+Audio tracks below the primary storyline use negative lane values:
+
+```
+Audio track mapping:
+  A1 (primary audio linked to V1) → Part of the spine clip (no separate lane)
+  A2 (standalone audio)           → lane = -1
+  A3 (standalone audio)           → lane = -2
+  A4 (standalone audio)           → lane = -3
+  ...
+  An                              → lane = -(n - 1)
+```
+
+If A1 audio is linked to a V1 video clip (shared `link_id`), the audio is not a separate connected clip — it is part of the same `<asset-clip>` element in the spine, with appropriate audio role assignment. Only standalone audio clips (no `link_id` match to any V1 clip) become connected clips with negative lanes.
+
+#### Edge Cases
+
+**Edge case 1: V2 clip starts before its anchor spine clip.**
+
+This can happen when a V2 clip starts before the first V1 clip (e.g., a title card that appears before the main content). FCPXML allows negative offsets on connected clips:
+
+```xml
+<asset-clip ref="r2" offset="0s" duration="10010/2500s" ...>
+    <!-- Connected clip starts 2 seconds BEFORE the anchor -->
+    <asset-clip ref="r3" lane="1" offset="-5005/2500s" duration="5005/2500s" .../>
+</asset-clip>
+```
+
+FCP imports negative offsets correctly. The connected clip appears before its anchor in the timeline. However, this should be validated by testing with the target FCPXML version, as older versions may handle negative offsets differently.
+
+**Edge case 2: V2 clip spans across many V1 clips.**
+
+If a V2 clip spans 5 or more V1 clips (e.g., a long lower-third graphic), it is attached to the V1 clip with the greatest overlap. The connected clip's duration extends beyond its anchor — this is valid in FCPXML. FCP renders the connected clip for its full duration regardless of the anchor's duration.
+
+**Edge case 3: V2 clip entirely within a gap (no V1 clips at that time).**
+
+Create a `<gap>` element in the spine if one doesn't already exist at that position. Attach the V2 clip to the gap:
+
+```xml
+<spine>
+    <asset-clip ref="r2" offset="0s" duration="10010/2500s" .../>
+    <gap offset="10010/2500s" duration="5005/2500s">
+        <!-- V2 clip attached to the gap -->
+        <asset-clip ref="r3" lane="1" offset="0s" duration="3003/2500s" .../>
+    </gap>
+    <asset-clip ref="r4" offset="15015/2500s" duration="7507/2500s" .../>
+</spine>
+```
+
+**Edge case 4: V3+ clips (lane 2, 3, etc.).**
+
+The same algorithm applies. Lane numbers increment with track index:
+- V2 → lane 1
+- V3 → lane 2
+- V4 → lane 3
+
+Multiple connected clips can share the same anchor with different lanes. FCP stacks them vertically in the timeline:
+
+```xml
+<asset-clip ref="r2" offset="0s" duration="10010/2500s" ...>
+    <asset-clip ref="r3" lane="1" offset="0s" duration="5005/2500s" .../>  <!-- V2 -->
+    <asset-clip ref="r4" lane="2" offset="2002/2500s" duration="3003/2500s" .../>  <!-- V3 -->
+</asset-clip>
+```
+
+**Edge case 5: Overlapping connected clips on the same lane.**
+
+The abstract model forbids overlap on the same track (validated upstream). If this invariant is violated, the FCPXML generator rejects the sequence with:
+
+> "Clips '{clip_a}' and '{clip_b}' overlap on track V{track_index}. FCPXML does not allow overlapping connected clips on the same lane. Split or trim the clips to remove the overlap."
+
+**Edge case 6: Connected clip with zero duration.**
+
+Rejected during validation. Minimum connected clip duration is one frame at the sequence's frame rate.
+
+#### Verification After Generation
+
+After the full connected-clip attachment pass, the generator performs a consistency check:
+
+1. **All V2+ clips accounted for**: Count connected clips across all spine elements. Must equal the total number of V2+ clips in the abstract model.
+2. **No orphaned connected clips**: Every connected clip has a valid anchor (not null, not deleted).
+3. **Lane uniqueness per time range**: No two connected clips on the same lane overlap in timeline position within the same anchor.
+4. **Offset validity**: Every connected clip's offset + duration does not result in a negative timeline position (unless intentionally using a negative offset as described in Edge Case 1).
+
+
 ## Summary
 
 This plan transforms the Wideframe agent from a standalone video editing assistant into a native plugin platform spanning Adobe Premiere Pro, DaVinci Resolve, and Final Cut Pro. The core intelligence — media analysis, transcript processing, sequence building, editing workflows, AI generation, and cloud integrations — transfers directly. The new engineering work centers on three areas: NLE-specific adapter layers (ExtendScript bridge for Premiere, Python scripting bridge for Resolve, FCPXML interchange for FCP), an FCPXML generator that translates the track-based abstract model to FCP's spine-based data model, and a client-server architecture that lets multiple NLE plugins share one backend.
