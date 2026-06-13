@@ -8636,6 +8636,4500 @@ After the full connected-clip attachment pass, the generator performs a consiste
 3. **Lane uniqueness per time range**: No two connected clips on the same lane overlap in timeline position within the same anchor.
 4. **Offset validity**: Every connected clip's offset + duration does not result in a negative timeline position (unless intentionally using a negative offset as described in Edge Case 1).
 
+---
+
+## Advanced Features Roadmap
+
+The following 10 features represent the next evolution of the platform beyond the core NLE plugin experience. Each is designed to be built incrementally on top of the existing architecture.
+
+---
+
+## Feature 1: Real-Time Collaboration
+
+Multiple editors share a workspace with live awareness of each other's work. This is NOT Google Docs-style co-editing of the same timeline -- NLEs do not support concurrent timeline mutations, and attempting to simulate it would require CRDT-based operational transforms on proprietary file formats that change every release cycle. Instead, this is workspace-level collaboration: team members see who is working on what, share analysis results, divide footage across bins, coordinate sequence builds, and leave timestamped notes -- all without overwriting each other's work.
+
+### 1.1 Use Cases
+
+**Post house with multiple editors on the same campaign.** A three-person team working on a Q1 ad campaign for a shoe brand: Editor A pulls selects from 47 UGC clips and organizes bins by content type (product close-ups, lifestyle shots, testimonials). Editor B builds the hero 30-second cut from those selects. Editor C adds captions and prepares alternate aspect ratios. Each editor works in their own NLE (potentially different NLEs -- one on Premiere, another on Resolve) but shares the same workspace state: bin organization, analysis results, sequence metadata, and BRIEF.md.
+
+**Remote collaboration -- editor and colorist.** An editor in LA builds the rough cut and exports a sequence. A colorist in NYC opens the same workspace, sees the completed sequence, reads the BRIEF.md for creative direction, and begins color grading notes. The colorist leaves markers on specific clips noting color issues. The editor sees these markers appear in real time and can respond without leaving their NLE.
+
+**Producer/editor workflow.** A producer reviews AI-generated selects and leaves notes: "Use this take, not that one," "This clip should go in the hook section," "Trim the first 2 seconds of this interview answer." The editor opens the workspace, reads the producer's notes as markers and chat messages, and builds the sequence accordingly. The producer watches progress via the presence system without interrupting.
+
+**Assistant editor prep.** An assistant editor ingests and organizes rushes overnight. By morning, the lead editor opens the workspace to find: all footage analyzed and transcribed, bins organized by scene/setup/take, a BRIEF.md summarizing the footage, and preliminary selects marked. The lead editor can immediately start cutting without spending hours on prep.
+
+### 1.2 Architecture
+
+#### 1.2.1 System Overview
+
+The collaboration system consists of three layers:
+
+```
++---------------------------+       +---------------------------+
+|  Editor A (Premiere/UXP)  |       |  Editor B (Resolve/Web)   |
+|  +-----------------------+|       |  +-----------------------+|
+|  | Local Backend (REST)  ||       |  | Local Backend (REST)  ||
+|  | Port 47831            ||       |  | Port 47831            ||
+|  +-----------+-----------+|       +-----------+-----------+  |
++--------------|------------+                   |              |
+               |                                |
+               v                                v
+       +-------+--------------------------------+-------+
+       |          Collaboration Relay Server             |
+       |  (Cloud-hosted WebSocket, wss://collab.wf.io)  |
+       +-------------------------------------------------+
+               |                                |
+               v                                v
++--------------|------------+       +-----------|----------+
+|  Editor C (FCP/SwiftUI)  |       |  Producer (Web-only) |
+|  +-----------------------+|       |  (no NLE, just chat) |
+|  | Local Backend (REST)  ||       +----------------------+
+|  +-----------+-----------+|
++--------------------------+
+```
+
+**Local backend.** Each participant runs the existing local backend server (REST + WebSocket on localhost). This server owns all local state: workspace files, sequences, analysis cache, rendered outputs. The collaboration layer does NOT replace the local backend -- it adds a sync channel on top of it.
+
+**Collaboration relay server.** A cloud-hosted WebSocket relay (or self-hosted for enterprise). This server is stateless in the hot path -- it relays messages between connected participants and persists workspace sync state to a backing store (PostgreSQL for metadata, S3 for larger payloads like analysis results). It does NOT touch source media, rendered outputs, or NLE project files.
+
+**Separation of concerns.** The local backend handles all NLE interaction, media analysis, sequence editing, and rendering. The collaboration server handles presence, sync, locking, and messaging. A participant can work entirely offline; changes queue locally and sync when reconnected.
+
+#### 1.2.2 Collaboration Server
+
+**Technology stack:**
+- Runtime: Rust (Tokio async runtime) for the relay server, matching the local backend's stack
+- Transport: WebSocket with TLS (wss://), using `tokio-tungstenite`
+- Authentication: JWT tokens issued by the Wideframe auth service, scoped per workspace
+- Persistence: PostgreSQL for workspace metadata, sync state, and message history; S3-compatible object storage for analysis result blobs
+- Deployment: Container-based (Docker), horizontally scalable behind a load balancer with sticky sessions (WebSocket connections must pin to a single relay instance for the duration of the connection; the backing store handles cross-instance consistency)
+
+**Relay protocol:**
+- Each connected client subscribes to one or more workspace channels
+- Messages are typed JSON envelopes: `{ "type": "sync_event", "workspace_id": "...", "payload": {...} }`
+- The relay fans out each message to all other subscribers of the same workspace channel
+- Messages are persisted to the backing store for offline participants to catch up on reconnection
+- Heartbeat: clients send a ping every 30 seconds; the server drops connections after 90 seconds of silence and broadcasts a `participant_offline` event
+
+**Self-hosted option:**
+- Enterprise customers can deploy the relay server on their own infrastructure
+- Docker Compose file provided with PostgreSQL and MinIO (S3-compatible) as backing stores
+- Configuration via environment variables: `COLLAB_DB_URL`, `COLLAB_S3_ENDPOINT`, `COLLAB_S3_BUCKET`, `COLLAB_JWT_SECRET`
+- No phone-home or license check on the relay server itself; entitlement is enforced client-side via the Wideframe subscription tier
+
+#### 1.2.3 Workspace Sync
+
+**What syncs:**
+
+| Data | Sync Behavior | Conflict Strategy |
+|------|---------------|-------------------|
+| `BRIEF.md` | Full file sync on every save | Three-way merge (see below) |
+| `analysis/` results | File-level sync (Markdown + JSON) | Last-write-wins (analysis is idempotent) |
+| Bin organization (`bins/` symlinks) | Additive merge | Adding a symlink never conflicts; removing requires lock |
+| Sequence metadata (name, description, track layout) | Field-level sync | Last-write-wins per field |
+| Sequence content (clips, captions, markers) | NOT synced directly -- sequence-level locking | N/A (only one editor at a time) |
+| Conversation history | Append-only log | No conflicts (append-only) |
+| Markers and notes | Append-only with edit/delete | Optimistic with server timestamp ordering |
+| Workspace description | Field-level sync | Last-write-wins |
+| Source media files | NOT synced (too large) | N/A |
+| Rendered outputs | NOT synced (too large; can be regenerated) | N/A |
+| `.caldata/workspace.json` | Identity fields sync (name, description) | Last-write-wins per field |
+
+**What does NOT sync:**
+- Source media files (video, audio, images). These are typically on shared storage (NAS, Dropbox, Google Drive) that participants access independently. The workspace stores symlinks to these files, and the symlink targets must resolve on each participant's machine. If participants use different mount points for the same storage, a path-mapping configuration translates between them (e.g., Editor A's `/Volumes/NAS/project` maps to Editor B's `~/Library/CloudStorage/GoogleDrive-editor-b/project`).
+- Rendered outputs. These are large and can be regenerated from sequences.
+- NLE project files (`.prproj`, `.drp`). Each editor exports sequences to their own NLE format locally.
+
+**Sync payload format:**
+
+```json
+{
+  "type": "workspace_sync",
+  "workspace_id": "ws_abc123",
+  "participant_id": "user_def456",
+  "timestamp": "2026-06-13T14:30:00.000Z",
+  "operations": [
+    {
+      "op": "file_update",
+      "path": "analysis/media_analyze_content/clip-xyz.md",
+      "content_hash": "sha256:abcdef...",
+      "content_url": "s3://collab-bucket/ws_abc123/analysis/clip-xyz.md"
+    },
+    {
+      "op": "symlink_add",
+      "path": "bins/hooks/great-opening.mp4",
+      "target": "/Volumes/NAS/project/source/video/great-opening.mp4"
+    }
+  ]
+}
+```
+
+#### 1.2.4 Conflict Resolution
+
+**Last-write-wins (LWW)** for simple scalar fields: workspace name, workspace description, individual sequence metadata fields. Each field carries a Lamport timestamp; the relay server accepts the higher timestamp. If timestamps are equal (extremely rare -- requires simultaneous writes within the same millisecond), the server breaks the tie by participant ID (lexicographic order). The "losing" write is preserved in a conflict log visible to the workspace owner.
+
+**Three-way merge for BRIEF.md:**
+1. The relay server stores the last-synced version of BRIEF.md as the common ancestor.
+2. When two participants edit BRIEF.md concurrently, the server performs a three-way merge using a line-level diff algorithm (similar to `git merge`).
+3. If the merge succeeds cleanly (edits are in different sections), the merged result is broadcast to all participants.
+4. If the merge has conflicts (edits overlap), the server inserts conflict markers (`<<<<<<< Editor A` / `>>>>>>> Editor B`) and notifies both participants. The next editor to save BRIEF.md resolves the conflict.
+5. Merge granularity is per-section (identified by `##` headings). Edits to different sections never conflict.
+
+**Sequence-level locking:**
+- Only one editor can modify a given sequence at a time.
+- To edit a sequence, a participant must acquire a lock: `{ "op": "lock_acquire", "resource_type": "sequence", "resource_id": "hero_cut.wfseq.json" }`
+- The lock is granted by the relay server if no other participant holds it. The lock is denied if another participant already holds it -- the requesting participant sees a message: "Sarah is currently editing hero_cut."
+- Locks are advisory, not enforced at the filesystem level. The local backend checks lock state before executing sequence mutations and warns the user if they attempt to edit an unlocked sequence that another participant is viewing.
+- Lock timeout: if a participant holds a lock for more than 30 minutes without any sync activity, the server sends a "lock expiring" warning. After 45 minutes, the lock is automatically released and the participant is notified.
+- Explicit release: participants release locks when they finish editing, switch to another sequence, or close the workspace.
+- Crash recovery: if a participant disconnects without releasing a lock (crash, network failure), the lock is released after 2 minutes of missed heartbeats. Any unsaved changes are queued locally and synced on reconnection.
+
+**Bin organization additive merge:**
+- Adding a symlink to a bin never conflicts. If two editors add different clips to the same bin simultaneously, both additions are accepted.
+- Removing a symlink from a bin requires a lightweight lock on that specific symlink. This prevents the case where Editor A is about to use a clip that Editor B just removed from the bin.
+- Moving a symlink between bins (e.g., from `bins/unsorted/` to `bins/hooks/`) is implemented as an atomic add + remove, requiring a lock on the source symlink.
+
+### 1.3 Data Model
+
+```python
+from dataclasses import dataclass, field
+from datetime import datetime
+from enum import Enum
+from typing import Optional
+
+
+class ParticipantStatus(Enum):
+    ONLINE = "online"
+    AWAY = "away"        # No activity for 5+ minutes
+    OFFLINE = "offline"  # Disconnected
+
+
+class ParticipantRole(Enum):
+    OWNER = "owner"      # Full control, can manage participants
+    EDITOR = "editor"    # Can modify sequences, bins, analysis
+    VIEWER = "viewer"    # Read-only: can view analysis, leave notes
+
+
+class LockState(Enum):
+    UNLOCKED = "unlocked"
+    LOCKED = "locked"
+    LOCK_EXPIRING = "lock_expiring"  # Warning: approaching timeout
+
+
+@dataclass
+class CursorPosition:
+    """What a participant is currently looking at in the workspace."""
+    context_type: str          # "sequence", "bin", "analysis", "source_clip"
+    context_id: str            # Sequence filename, bin name, clip path
+    timecode: Optional[float]  # Playhead position in seconds (for sequences)
+    viewport_range: Optional[tuple[float, float]]  # Visible timeline range
+
+
+@dataclass
+class Participant:
+    id: str                    # Wideframe user ID
+    display_name: str          # Human-readable name
+    email: str                 # For invite/notification purposes
+    avatar_url: Optional[str]  # Profile picture URL
+    role: ParticipantRole
+    status: ParticipantStatus
+    current_activity: str      # Human-readable: "Editing: hero_cut", "Analyzing footage", "Idle"
+    last_seen: datetime
+    cursor_position: Optional[CursorPosition]
+    nle: Optional[str]         # "premiere", "resolve", "fcp", None (web-only)
+    path_mappings: dict[str, str]  # Local path prefix → canonical path prefix
+
+
+@dataclass
+class Lock:
+    resource_type: str         # "sequence", "bin_symlink"
+    resource_id: str           # Sequence filename or symlink path
+    holder_id: str             # Participant ID
+    acquired_at: datetime
+    expires_at: datetime       # acquired_at + 45 minutes
+    last_activity: datetime    # Updated on every sync event from the holder
+
+
+@dataclass
+class Note:
+    """A timestamped note left by a participant on a workspace resource."""
+    id: str                    # UUID
+    author_id: str             # Participant ID
+    timestamp: datetime
+    resource_type: str         # "workspace", "sequence", "clip", "bin"
+    resource_id: str           # The thing being annotated
+    timecode: Optional[float]  # For time-specific notes on sequences/clips
+    text: str
+    resolved: bool             # Editor can mark notes as resolved
+    resolved_by: Optional[str] # Participant ID who resolved
+
+
+@dataclass
+class SyncEvent:
+    """A single event in the sync stream."""
+    id: str                    # UUID, globally unique
+    type: str                  # Event type (see below)
+    workspace_id: str
+    participant_id: str
+    timestamp: datetime
+    payload: dict              # Type-specific data
+    lamport_clock: int         # Monotonically increasing logical clock
+
+
+# SyncEvent types:
+# - "participant_joined"       Participant connected to workspace
+# - "participant_left"         Participant disconnected
+# - "participant_activity"     Activity or cursor update
+# - "brief_updated"           BRIEF.md content changed
+# - "analysis_complete"       New analysis result available
+# - "transcript_complete"     New transcript available
+# - "bin_symlink_added"       New symlink in a bin
+# - "bin_symlink_removed"     Symlink removed from a bin
+# - "sequence_locked"         Participant acquired sequence lock
+# - "sequence_unlocked"       Participant released sequence lock
+# - "sequence_metadata_updated"  Sequence name/description/settings changed
+# - "note_added"              New note on a resource
+# - "note_resolved"           Note marked as resolved
+# - "marker_added"            New marker on a sequence or clip
+# - "workspace_metadata_updated"  Workspace name/description changed
+
+
+@dataclass
+class CollaborationSession:
+    """The live state of a collaborative workspace."""
+    workspace_id: str
+    workspace_name: str
+    participants: list[Participant]
+    locks: dict[str, Lock]     # resource_id -> Lock
+    sync_cursor: int           # Lamport clock of last processed event
+    pending_events: list[SyncEvent]  # Events queued for sending
+    conflict_log: list[dict]   # Record of LWW conflicts for audit
+
+
+@dataclass
+class PathMapping:
+    """Maps between participants' local paths for the same storage."""
+    canonical_prefix: str      # The "neutral" path (e.g., "//NAS/project/")
+    participant_prefixes: dict[str, str]  # participant_id -> local prefix
+    # Example:
+    # canonical: "//NAS/project/"
+    # editor_a: "/Volumes/NAS/project/"
+    # editor_b: "~/Library/CloudStorage/GoogleDrive-b/project/"
+```
+
+### 1.4 Per-NLE Implementation
+
+All three NLE plugins connect to the collaboration relay via WebSocket -- this is a separate connection from the local backend WebSocket used for NLE-agent communication. The collaboration WebSocket carries only sync events and presence data; it never carries NLE-specific commands.
+
+#### 1.4.1 Premiere Pro (UXP Panel)
+
+**Connection.** The UXP panel opens a WebSocket to the collaboration relay using the browser-native `WebSocket` API available in UXP's CEP-compatible runtime. Authentication is handled via a JWT token stored in the local backend's session state, passed as a query parameter on the WebSocket URL: `wss://collab.wf.io/ws?token=<jwt>&workspace=<id>`.
+
+**Presence UI.** The left sidebar (already used for workspace navigation) gains a "Team" section at the top:
+- Colored dots next to participant names: green (online), yellow (away), gray (offline)
+- Clicking a participant expands to show their current activity and NLE
+- A small lock icon appears next to sequence names that are currently locked, with the holder's name in a tooltip
+
+**Activity feed.** The existing chat panel (used for agent interaction) gains a secondary "Activity" tab showing a reverse-chronological feed of sync events:
+- "Sarah finished analyzing 12 clips" (analysis_complete)
+- "Mike locked hero_cut sequence" (sequence_locked)
+- "Alex added 3 clips to hooks bin" (bin_symlink_added)
+- Events are shown as lightweight system messages (gray text, no avatar) distinct from agent chat messages
+
+**Notes.** Participants can leave notes via the chat panel by prefixing with `@note`: "@note The color temperature is too warm on clips 3-7." Notes are synced to all participants and appear as markers in the sequence timeline (if a timecode is attached) or as chat messages in the activity feed (if workspace-level).
+
+**Lock interaction.** When an editor opens a sequence for editing, the UXP panel automatically requests a lock. If the lock is denied, a modal appears: "Sarah is currently editing hero_cut. You can view the sequence read-only or wait for the lock." The editor can choose to view read-only (inspect but not modify) or set a "notify me" flag that alerts them when the lock is released.
+
+#### 1.4.2 DaVinci Resolve (Web Panel)
+
+**Connection.** The web-based panel (running in Resolve's embedded Chromium webview) uses the standard browser `WebSocket` API. Same connection pattern as Premiere.
+
+**Presence UI.** Identical to Premiere -- the web panel's layout is consistent across NLEs. Participant dots in the sidebar, lock icons on sequences, activity feed in the chat area.
+
+**Resolve-specific considerations:**
+- Resolve's scripting API (`DaVinciResolveScript`) does not support real-time event subscriptions. The local backend polls Resolve's state (current timeline, playhead position) every 2 seconds and translates that into presence updates sent to the collaboration relay.
+- When Resolve's active timeline changes, the local backend updates the participant's `current_activity` and broadcasts it.
+- Lock acquisition is triggered when the local backend detects that the user has opened a timeline that corresponds to a Wideframe sequence.
+
+#### 1.4.3 Final Cut Pro (Workflow Extension / SwiftUI)
+
+**Connection.** The SwiftUI Workflow Extension uses `URLSessionWebSocketTask` for the collaboration relay connection. This is a native Swift API that handles TLS, reconnection, and background operation.
+
+**Presence UI.** The SwiftUI sidebar renders participant presence using native SwiftUI views (`HStack`, `Circle` for status dots, `AsyncImage` for avatars). The visual design matches the web-based panels but uses native rendering for better integration with macOS UI conventions.
+
+**FCP-specific considerations:**
+- FCP's Workflow Extension API does not expose the current timeline or playhead position. The participant's `cursor_position` is limited to what the user is viewing in the Wideframe panel (which workspace, which sequence metadata) rather than what they're viewing in FCP itself.
+- Lock acquisition is manual: the user clicks a "Start Editing" button next to a sequence name in the panel. This is because FCP does not notify extensions when the user opens a project or timeline.
+- Notes left by FCP users can reference timecodes, but the timecodes are entered manually (typed into the note) rather than captured from FCP's playhead.
+
+#### 1.4.4 Web-Only Participants (Producers/Reviewers)
+
+Participants without an NLE can join a workspace via a web browser at `https://app.wideframe.com/workspace/<id>`. They see:
+- Full workspace state: bins, analysis results, sequence metadata, BRIEF.md
+- Activity feed and participant presence
+- Note and marker creation interface
+- Sequence preview (rendered frames at key timecodes, not real-time playback)
+- No sequence editing capability -- web-only participants are always Viewers
+
+### 1.5 Workspace Sync Protocol Detail
+
+#### 1.5.1 Delta-Based Sync
+
+All sync is delta-based: only changes are transmitted, never full state dumps (except during initial join, see below).
+
+**Event ordering.** Each participant maintains a local Lamport clock that increments on every local event and updates to `max(local, received) + 1` on every received event. Events are applied in Lamport clock order. If two events have the same Lamport clock (tie), they are ordered by participant ID (deterministic tiebreak ensures all participants converge to the same state).
+
+**Initial join.** When a participant connects to a workspace for the first time (or reconnects after an extended offline period), the relay server sends a "catch-up" payload containing all events since the participant's last `sync_cursor`. If the participant has never connected, the server sends the current workspace state as a synthetic "snapshot" event. The catch-up payload is bounded: if the delta exceeds 10,000 events, the server sends a full snapshot instead.
+
+**Event coalescing.** The relay server coalesces rapid-fire events from the same participant within a 500ms window. For example, if an editor saves BRIEF.md three times in quick succession, only the final state is broadcast. This reduces bandwidth and avoids "flickering" updates on other participants' screens.
+
+#### 1.5.2 Optimistic Local Updates
+
+When a participant makes a change (e.g., adds a symlink to a bin), the local backend applies the change immediately to the local workspace and sends the event to the relay server. The UI reflects the change instantly without waiting for server confirmation.
+
+**Server confirmation.** The relay server assigns a global sequence number to each event and broadcasts it to all participants (including the originator). The originator's local backend compares the server-confirmed event with its optimistic local state. In the common case, they match and no action is needed. If the server rejects the event (e.g., due to a conflict), the local backend rolls back the optimistic change and applies the server's authoritative state.
+
+**Rollback mechanism.** Each optimistic change creates a rollback entry in a local queue. If the server rejects the change within 5 seconds, the rollback is applied automatically. If 5 seconds pass without rejection, the rollback entry is discarded (the change is considered confirmed). This 5-second window is generous -- typical round-trip times are under 200ms.
+
+#### 1.5.3 Offline Support
+
+**Queueing.** When the collaboration WebSocket disconnects (network failure, laptop sleep, airplane mode), the local backend queues all local changes in a persistent file (`~/.wideframe/collab_queue/<workspace_id>.jsonl`). The queue is append-only JSONL, one event per line.
+
+**Reconnection.** When the WebSocket reconnects, the local backend:
+1. Sends all queued events to the relay server in order
+2. Receives any events that occurred while offline (catch-up)
+3. Applies conflict resolution (LWW, three-way merge) to reconcile
+
+**Offline work is fully functional.** The participant can analyze footage, build sequences, organize bins, and leave notes while offline. All changes queue locally and sync on reconnection. The only capabilities lost offline are: seeing other participants' presence, acquiring sequence locks (offline edits to locked sequences will conflict on reconnection), and receiving real-time activity updates.
+
+**Conflict on reconnection.** If an offline participant edited a sequence that was locked by another participant during the offline period, the reconnection sync flags the conflict. The offline participant's changes are preserved in a `.conflict` copy of the sequence file, and they are notified: "Mike edited hero_cut while you were offline. Your changes are saved as hero_cut.conflict.wfseq.json. Review and merge manually."
+
+#### 1.5.4 Bandwidth
+
+Typical sync payloads:
+
+| Event Type | Payload Size | Frequency |
+|------------|-------------|-----------|
+| Presence update | ~200 bytes | Every 30 seconds per participant |
+| Activity change | ~300 bytes | On each user action |
+| Cursor position | ~150 bytes | Every 2 seconds (throttled) |
+| Bin symlink add/remove | ~400 bytes | Per operation |
+| Analysis result | 5-50 KB | Per analyzed clip |
+| BRIEF.md update | 1-10 KB | Per save |
+| Sequence metadata | ~500 bytes | Per field change |
+| Note/marker | ~500 bytes | Per note |
+
+**Total bandwidth estimate for a 4-person team actively collaborating:** ~50 KB/minute upstream, ~150 KB/minute downstream (3x fan-out). This is negligible relative to the bandwidth available on any modern internet connection. Analysis result blobs (the largest payloads) are uploaded to S3 and shared via URL, not inline in the WebSocket stream.
+
+### 1.6 Security
+
+**Transport encryption.** All WebSocket connections use TLS 1.3. Certificate pinning is not used (to support enterprise proxies) but HSTS is enforced on the relay server.
+
+**End-to-end encryption (E2EE).** Workspace content (BRIEF.md, analysis results, notes, sequence metadata) is encrypted client-side before transmission. The relay server sees only opaque ciphertext and cannot read workspace content.
+
+- **Key management:** When a workspace owner enables collaboration, a workspace key is generated locally using AES-256-GCM. This key is shared with invited participants via a key exchange protocol (X25519 Diffie-Hellman). Each participant stores the workspace key in their local keychain (macOS Keychain for native, IndexedDB for web).
+- **Key rotation:** When a participant is removed from a workspace, the owner generates a new workspace key and re-distributes it to remaining participants. The relay server cannot initiate key rotation.
+- **Limitations:** E2EE means the relay server cannot perform server-side search or indexing of workspace content. Full-text search across workspaces is performed client-side.
+
+**Authentication and authorization:**
+- Workspace access is controlled by invite. The workspace owner generates an invite link (`https://app.wideframe.com/invite/<token>`) that can optionally be password-protected.
+- Invite tokens are single-use (consumed on first accept) or multi-use (for team invites, with an optional cap on the number of uses).
+- Each invite specifies a role: Owner, Editor, or Viewer.
+
+**Role-based permissions:**
+
+| Action | Owner | Editor | Viewer |
+|--------|-------|--------|--------|
+| View workspace state (analysis, bins, sequences) | Yes | Yes | Yes |
+| Leave notes and markers | Yes | Yes | Yes |
+| Modify BRIEF.md | Yes | Yes | No |
+| Add/remove bin symlinks | Yes | Yes | No |
+| Edit sequences (with lock) | Yes | Yes | No |
+| Create/delete sequences | Yes | Yes | No |
+| Invite participants | Yes | No | No |
+| Remove participants | Yes | No | No |
+| Change participant roles | Yes | No | No |
+| Delete workspace | Yes | No | No |
+| Transfer ownership | Yes | No | No |
+
+**Audit logging.** All collaboration events (joins, leaves, lock acquisitions, edits, invites, role changes) are logged to the relay server's audit table with participant ID, timestamp, and event type. The workspace owner can export the audit log. For enterprise deployments, the audit log can be forwarded to a SIEM via webhook.
+
+### 1.7 Edge Cases and Failure Modes
+
+**Simultaneous lock requests.** If two participants request a lock on the same sequence within the same server tick, the server grants the lock to the request with the lower participant ID (deterministic tiebreak). The other participant receives a `lock_denied` response.
+
+**Participant crash during locked edit.** The lock holder's heartbeat stops. After 2 minutes, the server releases the lock and broadcasts `sequence_unlocked`. If the crashed participant reconnects and had unsaved changes, those changes are in their local backend's state -- they can re-acquire the lock and save, or discard.
+
+**Network partition.** If a participant loses connectivity to the relay server but retains local network (or is fully offline), they continue working locally. The local backend periodically attempts to reconnect (exponential backoff: 1s, 2s, 4s, 8s, max 60s). On reconnection, the catch-up protocol reconciles state.
+
+**Divergent path mappings.** Participant A's source media is at `/Volumes/NAS/project/clip.mp4`; Participant B's is at `~/GoogleDrive/project/clip.mp4`. The path mapping system translates between these prefixes when syncing bin symlinks. If a path cannot be resolved on a participant's machine (e.g., the storage is not mounted), the bin entry shows as "media offline" with the original path and a suggestion to configure path mapping.
+
+**Large workspace catch-up.** A participant who was offline for days reconnects to a workspace with 500+ new events. The relay server compresses the catch-up payload (gzip, typically 10:1 for JSON events) and streams it in chunks. The local backend applies events incrementally, updating the UI after each chunk. A progress indicator shows "Syncing: 347/500 events."
+
+**BRIEF.md merge conflict.** When a three-way merge produces conflicts, all participants are notified. The conflict markers remain in BRIEF.md until an Editor resolves them. The file is still readable (conflict markers are valid Markdown), and other sync operations are not blocked by an unresolved BRIEF.md conflict.
+
+### 1.8 Pricing and Entitlements
+
+| Tier | Collaboration Support |
+|------|-----------------------|
+| Free | No collaboration (single-user only) |
+| Pro | No collaboration (single-user only) |
+| Team | Up to 10 participants per workspace, cloud relay included |
+| Enterprise | Unlimited participants, self-hosted relay option, SSO integration, audit log export |
+
+**Self-hosted relay** is available only on the Enterprise tier. The relay server binary is distributed as a Docker image. Enterprise customers receive a license key that unlocks the self-hosted mode in the client plugins. The license key does not expire but is tied to the customer's domain for JWT validation.
+
+---
+
+## Feature 2: Template Marketplace
+
+Users create, share, and sell reusable workflow templates. A template captures everything needed to reproduce a specific type of edit -- not just a timeline structure, but the agent's decision-making rules, caption styles, transition presets, and editing instructions. Templates are the bridge between "I made a great TikTok ad" and "my entire team can make great TikTok ads without me explaining how every time."
+
+### 2.1 What a Template Contains
+
+A template is a self-contained package that encodes both structure and creative intent:
+
+**Sequence blueprint.** The skeleton of the timeline: track layout, duration targets, section structure (hook/body/CTA for ads, intro/content/outro for podcasts, cold-open/titles/act-1/act-2/act-3 for narrative). Each section specifies a duration range (not a fixed duration), a description of what belongs there, and constraints (e.g., "no clips longer than 3 seconds in the hook section").
+
+**Editing instructions.** The rules the agent follows when building a sequence from this template. These are natural-language instructions stored as a string, equivalent to the `## Editing Instructions` section in BRIEF.md. Examples:
+- "Use jump cuts between body clips. No transitions except a dip-to-white before CTA."
+- "Keep text overlays to 3-5 words max. One idea per screen."
+- "Alternate between wide and close-up shots. Never put two wide shots adjacent."
+- "Music should duck -12dB under dialogue, then return to full volume during B-roll."
+
+**Caption presets.** Complete styling for captions: font family, weight, size, colors (fill, stroke, background, shadow), position (CEA zone and pixel offsets), animation style. Multiple caption presets per template are supported (e.g., one for subtitles, one for title cards, one for lower-thirds).
+
+**Music and audio guidelines.** Volume levels for different track types (dialogue, music, SFX), fade durations, music genre suggestions, BPM range, and ducking rules. These are advisory -- the agent uses them when selecting or generating music and when mixing audio tracks.
+
+**Source requirements.** A manifest of what footage the template expects. Each requirement specifies a content type (product-shot, lifestyle, testimonial, B-roll, text-card), a minimum and maximum count, and a description. The agent compares requirements against available footage and reports gaps before building.
+
+**Example output.** An optional reference sequence (stored as a `.wfseq.json` file) showing what the result should look like. The agent can analyze this reference to understand pacing, rhythm, and structure beyond what the textual instructions convey.
+
+**Metadata.** Name, description, author, category, tags, version, license (free or premium), preview images/video URL, creation date, last updated date, compatibility (minimum Wideframe version).
+
+### 2.2 Template Format (Specification)
+
+```json
+{
+  "$schema": "https://templates.wideframe.com/schema/v1.json",
+  "template_version": "1.0",
+  "min_wideframe_version": "2.4.0",
+
+  "metadata": {
+    "id": "tmpl_9f8e7d6c5b4a",
+    "name": "TikTok Product Ad (15s)",
+    "description": "Fast-paced product showcase optimized for TikTok. Uses quick cuts, bold text, and high-energy music to drive product awareness. Best for physical products with strong visual appeal.",
+    "author": {
+      "id": "user_abc123",
+      "display_name": "CreativeStudio",
+      "verified": true
+    },
+    "category": "social-media-ads",
+    "tags": ["tiktok", "product", "short-form", "15-second", "e-commerce"],
+    "license": "premium",
+    "price_usd": 4.99,
+    "preview_video_url": "https://templates.wideframe.com/preview/tmpl_9f8e7d6c5b4a.mp4",
+    "preview_images": [
+      "https://templates.wideframe.com/preview/tmpl_9f8e7d6c5b4a_thumb1.jpg",
+      "https://templates.wideframe.com/preview/tmpl_9f8e7d6c5b4a_thumb2.jpg"
+    ],
+    "created_at": "2026-03-15T10:00:00Z",
+    "updated_at": "2026-05-20T14:30:00Z",
+    "downloads": 1247,
+    "rating": 4.7,
+    "review_count": 89
+  },
+
+  "sequence_blueprint": {
+    "duration_target_seconds": 15,
+    "duration_tolerance_seconds": 2,
+    "resolution": { "width": 1080, "height": 1920 },
+    "fps": 30,
+    "tracks": {
+      "video": ["V1", "V2"],
+      "audio": ["A1", "A2"]
+    },
+    "track_assignments": {
+      "V1": "Primary footage (product shots, lifestyle)",
+      "V2": "Text overlays and graphics",
+      "A1": "Music",
+      "A2": "Sound effects (optional)"
+    },
+    "sections": [
+      {
+        "name": "hook",
+        "duration_min_seconds": 1.5,
+        "duration_max_seconds": 3.0,
+        "description": "Attention-grabbing opening. Must stop the scroll within 0.5 seconds. Use the most visually striking product shot or an unexpected visual.",
+        "constraints": {
+          "max_clip_count": 2,
+          "max_clip_duration_seconds": 2.0,
+          "required_source_types": ["product-shot"],
+          "text_overlay": {
+            "required": false,
+            "max_words": 3
+          }
+        }
+      },
+      {
+        "name": "body",
+        "duration_min_seconds": 8.0,
+        "duration_max_seconds": 10.0,
+        "description": "Product showcase. 3-4 quick cuts showing the product from different angles, in use, and in context. Build energy with progressively shorter clips.",
+        "constraints": {
+          "min_clip_count": 3,
+          "max_clip_count": 5,
+          "max_clip_duration_seconds": 3.0,
+          "required_source_types": ["product-shot", "lifestyle"],
+          "pacing": "accelerating",
+          "text_overlay": {
+            "required": true,
+            "position": "each_clip",
+            "max_words": 5
+          }
+        }
+      },
+      {
+        "name": "cta",
+        "duration_min_seconds": 2.0,
+        "duration_max_seconds": 3.0,
+        "description": "Call to action. Product name, price or offer, and where to buy. Can use a text card or final product shot with text overlay.",
+        "constraints": {
+          "max_clip_count": 1,
+          "required_source_types": ["product-shot", "text-card"],
+          "text_overlay": {
+            "required": true,
+            "max_words": 8,
+            "must_include": ["product_name"]
+          },
+          "transition_before": {
+            "type": "dip-to-white",
+            "duration_seconds": 0.3
+          }
+        }
+      }
+    ]
+  },
+
+  "editing_instructions": "Use hard cuts between all clips except the transition into CTA. Cut on the beat if music has a clear rhythm. Keep text overlays to 3-5 words maximum -- one idea per screen. Body clips should get progressively shorter (3s, 2.5s, 2s, 1.5s) to build energy. Music should be upbeat, 120+ BPM, electronic or pop. Audio level: music at -6dB, no dialogue in this template. If source footage is landscape, use fill-crop framing centered on the product (not letterbox).",
+
+  "caption_presets": {
+    "title_text": {
+      "font_family": "Montserrat",
+      "font_weight": "Bold",
+      "font_size": 72,
+      "fill_color": "#FFFFFF",
+      "stroke_visible": true,
+      "stroke_color": "#000000",
+      "stroke_width": 3,
+      "background_visible": false,
+      "shadow_color": "#000000",
+      "shadow_opacity": 0.5,
+      "shadow_distance": 4,
+      "shadow_blur": 8,
+      "cea_zone": 4,
+      "alignment": "center"
+    },
+    "cta_text": {
+      "font_family": "Montserrat",
+      "font_weight": "ExtraBold",
+      "font_size": 84,
+      "fill_color": "#FFD700",
+      "stroke_visible": true,
+      "stroke_color": "#000000",
+      "stroke_width": 4,
+      "background_visible": true,
+      "background_color": "#000000",
+      "background_opacity": 0.7,
+      "background_padding": 0.3,
+      "background_corner_radius": 0.15,
+      "cea_zone": 4,
+      "alignment": "center"
+    }
+  },
+
+  "audio_guidelines": {
+    "music": {
+      "volume_db": -6,
+      "genre_suggestions": ["electronic", "pop", "upbeat"],
+      "bpm_range": [120, 140],
+      "fade_in_seconds": 0.0,
+      "fade_out_seconds": 0.5
+    },
+    "sfx": {
+      "volume_db": -12,
+      "suggestions": ["whoosh on transitions", "impact on CTA reveal"]
+    },
+    "dialogue": null
+  },
+
+  "source_requirements": [
+    {
+      "type": "product-shot",
+      "min_count": 3,
+      "max_count": 6,
+      "description": "Close-up product shots with clean backgrounds. Minimum 1080p. At least one should be a hero shot (product centered, well-lit).",
+      "duration_min_seconds": 2,
+      "preferred_orientation": "portrait"
+    },
+    {
+      "type": "lifestyle",
+      "min_count": 2,
+      "max_count": 4,
+      "description": "Product in use — hands holding it, being worn, in a room setting. Shows scale and context.",
+      "duration_min_seconds": 3,
+      "preferred_orientation": "any"
+    },
+    {
+      "type": "text-card",
+      "min_count": 0,
+      "max_count": 1,
+      "description": "Optional CTA graphic with product name, price, and website. If not provided, the agent generates a text overlay instead.",
+      "preferred_orientation": "portrait"
+    }
+  ],
+
+  "example_sequence": null
+}
+```
+
+### 2.3 Template Format Versioning
+
+The template format is versioned independently of the Wideframe application. The `template_version` field in the template JSON specifies which version of the format the template was authored against. The `min_wideframe_version` field specifies the minimum Wideframe version required to use the template (for templates that use features added in later versions).
+
+**Version 1.0** (launch): Core schema as shown above. Supports sequence blueprints, editing instructions, caption presets, audio guidelines, and source requirements.
+
+**Future versions** may add: multi-sequence templates (e.g., a YouTube video with separate intro bumper, main content, and end card sequences), conditional logic in editing instructions (e.g., "if the product is food, use warm color grading"), template variables (e.g., `{{product_name}}` in caption text), and audio asset bundles (royalty-free music and SFX included with the template).
+
+**Backward compatibility.** The template parser ignores unknown fields, so templates authored for a future version can be loaded by older clients (with graceful degradation for unsupported features). The `min_wideframe_version` field prevents templates from being used on clients that lack critical features.
+
+### 2.4 Marketplace Architecture
+
+#### 2.4.1 Template Registry
+
+A cloud-hosted API (REST) serving template metadata, search, and downloads.
+
+**Endpoints:**
+
+| Endpoint | Method | Description |
+|----------|--------|-------------|
+| `/v1/templates` | GET | Browse/search templates (pagination, filtering, sorting) |
+| `/v1/templates/{id}` | GET | Get template metadata and download URL |
+| `/v1/templates/{id}/download` | GET | Download template JSON (auth required for premium) |
+| `/v1/templates` | POST | Upload a new template (creator auth required) |
+| `/v1/templates/{id}` | PUT | Update template metadata/content (author only) |
+| `/v1/templates/{id}/reviews` | GET/POST | Read and write reviews |
+| `/v1/templates/{id}/rating` | POST | Submit a rating (1-5 stars) |
+| `/v1/categories` | GET | List template categories |
+| `/v1/creators/{id}` | GET | Creator profile and template list |
+| `/v1/purchases` | GET | User's purchased templates |
+| `/v1/purchases` | POST | Purchase a premium template |
+
+**Search and filtering:**
+- Full-text search across name, description, tags, and editing instructions
+- Filter by: category, tags, resolution (portrait/landscape/square), duration range, price (free/premium), rating, author
+- Sort by: popularity (downloads), rating, newest, price
+- Pagination: cursor-based (not offset-based) for stable results
+
+**Storage:**
+- Template JSON files stored in S3
+- Preview videos and images stored in S3 with CloudFront CDN
+- Metadata indexed in PostgreSQL with full-text search (pg_trgm + GIN index)
+
+#### 2.4.2 Local Cache
+
+Downloaded templates are cached on the user's machine at `~/.wideframe/templates/`. The cache directory structure:
+
+```
+~/.wideframe/templates/
+├── registry/                    # Templates from the marketplace
+│   ├── tmpl_9f8e7d6c5b4a/
+│   │   ├── template.json        # The template definition
+│   │   ├── metadata.json        # Cached marketplace metadata (rating, downloads)
+│   │   └── example_sequence.wfseq.json  # Optional reference sequence
+│   └── tmpl_1a2b3c4d5e6f/
+│       └── ...
+├── local/                       # User-created templates (not published)
+│   ├── my-podcast-template/
+│   │   └── template.json
+│   └── client-x-ad-format/
+│       └── template.json
+└── cache_index.json             # Local index for fast browsing
+```
+
+**Cache invalidation.** The local cache stores the template's `updated_at` timestamp. When the user browses the template library, the client sends a batch check to the registry: "do any of my cached templates have a newer version?" If yes, the updated template is re-downloaded. Cache checks happen at most once per hour to avoid unnecessary network requests.
+
+#### 2.4.3 Template Browser (In-Plugin)
+
+The template browser is a section in the left sidebar of the NLE plugin, consistent across all three NLEs (Premiere/UXP, Resolve/Web, FCP/SwiftUI). It has three tabs:
+
+1. **Browse** -- Marketplace search and discovery. Shows a grid/list of templates with thumbnails, names, categories, ratings, and prices. Search bar at the top. Category filter chips below the search bar. Clicking a template opens a detail view with: full description, preview video, editing instructions summary, source requirements, reviews, and a "Use Template" / "Purchase" button.
+
+2. **My Templates** -- Templates the user has purchased or created. Divided into "Purchased" and "Created" sub-sections. Each template shows its name, last used date, and a "Use" button.
+
+3. **Create** -- Interface for creating a new template from an existing sequence (see Section 2.6).
+
+### 2.5 Using a Template
+
+The workflow for applying a template to a workspace:
+
+**Step 1: Select template.** User selects a template from the browser (Browse or My Templates tab). The template detail view shows source requirements.
+
+**Step 2: Agent assesses source footage.** The agent reads the template's `source_requirements` and compares them against analyzed footage in the current workspace. This requires footage to be analyzed first (`media-analyze-content-batch`). The agent maps each requirement to available clips:
+
+```
+Template: "TikTok Product Ad (15s)"
+
+Source Requirements:
+  [OK] product-shot: needs 3-6, found 5
+    - product_hero_01.mp4 (close-up, well-lit, portrait) ★ hero candidate
+    - product_detail_02.mp4 (texture close-up)
+    - product_angle_03.mp4 (45-degree angle)
+    - product_unbox_04.mp4 (unboxing reveal)
+    - product_spin_05.mp4 (360-degree spin)
+  [OK] lifestyle: needs 2-4, found 3
+    - lifestyle_hands_01.mp4 (hands holding product)
+    - lifestyle_desk_02.mp4 (product on desk setup)
+    - lifestyle_outdoor_03.mp4 (product in outdoor setting)
+  [MISSING] text-card: needs 0-1, found 0
+    - Template says optional. Agent will generate a text overlay for CTA instead.
+```
+
+**Step 3: Agent reports and confirms.** The agent presents the assessment and asks for confirmation: "I can build this template with your footage. The CTA section will use a generated text overlay since you don't have a text card graphic. Want me to proceed, or would you prefer to provide a CTA graphic?"
+
+**Step 4: Agent builds.** The agent creates a new sequence following the template's blueprint:
+1. Creates sequence with the template's resolution, fps, and track layout
+2. Writes the template's editing instructions to the workspace BRIEF.md (under `## Editing Instructions`)
+3. Selects clips for each section based on the template's constraints and the footage analysis
+4. Adds clips to the timeline with appropriate transforms (checking source dimensions via `media-info-batch`)
+5. Applies caption presets for text overlays
+6. Generates or selects music based on audio guidelines
+7. Applies volume levels and fades per the audio guidelines
+8. Adds transitions where specified by the template
+
+**Step 5: User iterates.** The user reviews the sequence in the timeline viewer and can request changes. The editing instructions from the template remain in BRIEF.md, so subsequent agent actions are consistent with the template's creative intent.
+
+### 2.6 Creating a Template
+
+The workflow for creating a template from an existing sequence:
+
+**Step 1: User initiates.** User clicks "Save as Template" in the sequence context menu or the "Create" tab of the template browser. The user provides a base sequence to extract structure from.
+
+**Step 2: Agent analyzes structure.** The agent inspects the sequence and extracts:
+- Track layout (number and purpose of V and A tracks)
+- Section boundaries (detected from gaps, transitions, or markers)
+- Clip durations and pacing patterns
+- Caption styling (font, colors, positions)
+- Audio levels and fade patterns
+- Transition types and durations
+
+**Step 3: Agent proposes template.** The agent generates a draft template JSON and presents it in human-readable form:
+
+```
+I extracted this template from your sequence:
+
+Name: [user provides]
+Sections:
+  1. Hook (0:00 - 0:02.5): 1 clip, bold text overlay
+  2. Body (0:02.5 - 0:12): 4 clips, accelerating pacing (3s → 1.5s)
+  3. CTA (0:12 - 0:15): 1 clip, dip-to-white transition, gold text
+
+Caption style: Montserrat Bold, 72pt, white with black stroke
+Music: -6dB, upbeat
+
+Does this look right? I can adjust sections, rename them, or change the constraints.
+```
+
+**Step 4: User refines.** The user can adjust section boundaries, rename sections, modify constraints, and add/edit editing instructions. This is a conversational process -- the user describes changes in natural language, and the agent updates the template.
+
+**Step 5: User fills metadata.** The user provides: template name, description, category, tags, and source requirements (what footage someone would need to use this template). The agent suggests sensible defaults based on the sequence content.
+
+**Step 6: Save or publish.**
+- "Save locally" stores the template in `~/.wideframe/templates/local/`
+- "Publish to marketplace" uploads the template to the registry. If the template is premium, the user sets a price.
+- Publishing requires a connected creator account (free to create).
+
+### 2.7 Creator Program
+
+**Who can publish.** Any Wideframe user can publish free templates. Premium (paid) templates require joining the Creator Program, which involves: email verification, agreeing to the Creator Terms of Service, and connecting a Stripe account for payouts.
+
+**Revenue split.** 70% to the creator, 30% to Wideframe. Payouts are monthly via Stripe Connect. Minimum payout threshold: $10.
+
+**Verification.** Creators who consistently produce high-rated templates and have a track record of quality can apply for "Verified Creator" status. Verified creators get a badge next to their name, higher placement in search results, and access to template analytics (download trends, demographic breakdowns).
+
+**Template review.** Published templates are reviewed by the Wideframe team before appearing in the marketplace. Review criteria: template must produce a usable result (not an empty or broken timeline), editing instructions must be coherent, source requirements must be reasonable, and the template must not contain offensive content. Review typically completes within 48 hours.
+
+### 2.8 Per-NLE Implementation
+
+**Templates are NLE-agnostic.** A template defines abstract structure (sections, constraints, styling) and creative instructions. The agent translates these into NLE-specific operations at build time. The same template produces identical results whether the user is in Premiere, Resolve, or FCP.
+
+**Caption preset translation:**
+- **Premiere:** Caption presets map directly to the CEA-708 caption system in `.prproj` export. Font family is resolved to a PostScript name. Colors, stroke, background, and shadow map 1:1.
+- **Resolve:** Caption presets are translated to Fusion text nodes or Resolve's built-in subtitle system. Font family resolution uses Resolve's font enumeration API.
+- **FCP:** Caption presets are written to FCPXML `<caption>` elements. Font family resolution uses CoreText. Some styling options (shadow, animated text) may have limited support in FCPXML and fall back to simpler equivalents.
+
+**Template browser UI:**
+- **Premiere (UXP):** Rendered as a React component in the UXP panel. Template thumbnails loaded lazily. Preview video plays in an embedded HTML5 `<video>` element.
+- **Resolve (Web):** Same React component as Premiere, running in the embedded Chromium webview.
+- **FCP (SwiftUI):** Native SwiftUI views using `LazyVGrid` for the template grid, `AsyncImage` for thumbnails, and `AVPlayer` for preview video. The visual design matches the web-based panels but uses native controls.
+
+### 2.9 Edge Cases
+
+**Template with missing fonts.** If a template specifies a font family that is not installed on the user's system, the agent:
+1. Checks if the font is available via `font-family-list`
+2. If not, suggests a similar system font and notes the substitution
+3. The user can install the font and re-apply, or accept the substitution
+
+**Template with outdated features.** If a template uses a `template_version` newer than the user's Wideframe version supports, the agent:
+1. Checks `min_wideframe_version` against the current version
+2. If incompatible, shows: "This template requires Wideframe 2.6+. You're on 2.4. Update to use this template, or I can apply the parts that are compatible."
+3. Unknown fields in the template JSON are silently ignored (forward compatibility).
+
+**Insufficient source footage.** If the user's footage does not meet the template's minimum source requirements, the agent:
+1. Reports which requirements are not met
+2. Suggests alternatives: "You need 3 product shots but only have 1. I can: (a) use the same shot multiple times with different trim points, (b) use lifestyle shots as product shots, or (c) generate placeholder images with AI."
+3. Proceeds only with user confirmation
+
+**Template abuse/spam.** The marketplace review process catches most abuse. Additional safeguards:
+- Rate limiting on template uploads (max 5 per day per creator)
+- Automated checks for duplicate templates (content hash comparison)
+- Community reporting: users can flag templates as broken, misleading, or inappropriate
+- Templates with consistently low ratings (<2.0 average after 10+ reviews) are automatically delisted
+
+---
+
+## Feature 3: Voice Control and Dictation
+
+Full voice-driven editing via microphone input. The agent parses natural language voice commands with timeline context awareness and executes them. This goes beyond basic speech-to-text -- the agent understands spatial and temporal references grounded in the current timeline state ("the clip on the right," "the last 3 seconds," "before the cut"), resolves ambiguity using conversation history, and chains multi-step operations from a single utterance.
+
+### 3.1 Command Categories
+
+#### 3.1.1 Navigation
+
+Commands that move the playhead or change what the user is viewing.
+
+| Command | Action | Notes |
+|---------|--------|-------|
+| "Go to the beginning" | Move playhead to 00:00:00 | |
+| "Jump to the end" | Move playhead to sequence end | |
+| "Go to marker 3" / "Jump to the intro marker" | Move playhead to a marker by index or name | Fuzzy match on marker names |
+| "Scrub to 1 minute 30" / "Go to 1:30" | Move playhead to absolute timecode | Accepts HH:MM:SS, MM:SS, or natural language |
+| "Forward 5 seconds" / "Back 10 seconds" | Move playhead relative to current position | |
+| "Go to the next clip" / "Previous clip" | Move playhead to the start of the next/previous clip on the active track | |
+| "Go to the next cut" | Move playhead to the nearest edit point | |
+| "Zoom in on this section" | Change timeline zoom level to show a narrower range around playhead | NLE-dependent |
+
+#### 3.1.2 Clip Manipulation
+
+Commands that modify clip properties or structure.
+
+| Command | Action | Notes |
+|---------|--------|-------|
+| "Trim this clip by 2 seconds from the end" | Adjust trim_end on the selected/current clip | Ripple behavior on by default |
+| "Trim the beginning by half a second" | Adjust trim_start | |
+| "Split here" / "Cut here" | Split the clip under the playhead at the current timecode | Creates two clips from one |
+| "Delete this clip" / "Remove the selected clip" | Remove clip from timeline | With ripple (close gap) by default |
+| "Delete this clip and leave a gap" | Remove without ripple | |
+| "Extend this clip by 3 seconds" | Increase trim_end (if source has enough handles) | Agent checks handles first |
+| "Slow this down to half speed" | Set speed to 0.5 | |
+| "Speed this up 2x" | Set speed to 2.0 | |
+| "Mute this clip" / "Unmute" | Toggle audio clip mute state | |
+| "Set volume to minus 6 dB" | Set clip volume | |
+| "Fade in over 1 second" | Set fade_in_seconds | |
+
+#### 3.1.3 Arrangement
+
+Commands that change the order or position of clips on the timeline.
+
+| Command | Action | Notes |
+|---------|--------|-------|
+| "Swap clips 3 and 4" / "Swap these two clips" | Exchange positions of two clips | References by index or selection |
+| "Move this clip to track V2" | Change the clip's track assignment | |
+| "Move this clip to the beginning" | Reposition clip to timeline start | Ripple shifts other clips |
+| "Insert a 2-second gap after this clip" | Add dead space | |
+| "Ripple delete this clip" | Remove and close the gap | |
+| "Move this before the interview clip" | Reposition relative to a named/described clip | Agent uses analysis to identify clips by content |
+
+#### 3.1.4 Effects and Styling
+
+Commands that apply visual or audio effects.
+
+| Command | Action | Notes |
+|---------|--------|-------|
+| "Add a cross-dissolve between these clips" | Add video transition | Agent checks handles first |
+| "Fade out the audio over 1 second" | Apply audio fade | |
+| "Add a dip to black at the end" | Add transition before the last clip or at sequence end | |
+| "Remove the transition" | Delete a transition | Resolves "the transition" from context |
+| "Make this black and white" | Apply desaturation via color_correction | |
+| "Brighten this clip" | Increase exposure in color_correction | Agent applies a sensible default (+0.5 EV) |
+| "Add a title that says 'Summer Collection'" | Add a caption with the specified text | Uses workspace default caption style |
+| "Change the font to Helvetica" | Update caption font_family | |
+| "Make the text bigger" | Increase caption font_size | Relative: +12pt from current |
+
+#### 3.1.5 Analysis and Workflow
+
+Commands that trigger AI-powered analysis or multi-step workflows.
+
+| Command | Action | Notes |
+|---------|--------|-------|
+| "Analyze this clip" | Run media-analyze-content on the selected clip | |
+| "Transcribe the selected footage" | Run media-transcript-get-batch on selected clips | |
+| "What's in this clip?" | Analyze and describe the clip's content | Agent responds in chat |
+| "Pull selects from the B-roll bin" | Execute selects workflow on bin contents | Follows selects-workflow.md |
+| "Build a 30-second highlight reel" | Multi-step: analyze, select, arrange, add music | |
+| "Add captions to this sequence" | Transcribe sequence audio, generate timestamped captions | |
+| "Find every clip where she talks about the product" | Search transcripts for relevant moments | |
+| "How long is this sequence?" | Report duration | Simple query, no mutation |
+
+#### 3.1.6 Undo and Playback
+
+| Command | Action | Notes |
+|---------|--------|-------|
+| "Undo" / "Undo that" | Revert the last operation | |
+| "Redo" | Re-apply the last undone operation | |
+| "Go back 3 steps" | Undo 3 operations | Agent confirms before bulk undo |
+| "Play" / "Pause" / "Stop" | Control playback | NLE-dependent (FCP limitation) |
+| "Play from here" | Start playback from current playhead | |
+| "Play at half speed" | Reduce playback rate | |
+| "Loop this section" | Set in/out points and loop playback | |
+| "Play the last 5 seconds" | Move playhead back 5s and play | |
+
+### 3.2 Architecture
+
+#### 3.2.1 Processing Pipeline
+
+```
++------------------+     +------------------+     +------------------+     +-----------+
+| Microphone Input | --> | Speech-to-Text   | --> | Intent Parsing   | --> | Execution |
+| (device audio)   |     | (local STT)      |     | (LLM + context)  |     | (adapter) |
++------------------+     +------------------+     +------------------+     +-----------+
+                                |                         |                       |
+                                v                         v                       v
+                         +-------------+          +----------------+      +----------------+
+                         | Transcribed |          | Structured     |      | NLE command or |
+                         | text string |          | intent + args  |      | caltools call  |
+                         +-------------+          +----------------+      +----------------+
+```
+
+**Stage 1: Microphone input.** Raw audio captured from the user's microphone. Captured at 16kHz mono (speech-optimized). No audio is stored to disk -- it is processed in a streaming buffer and discarded after transcription.
+
+**Stage 2: Speech-to-text.** Real-time transcription of the audio buffer. The STT engine runs locally on the user's device for privacy and low latency (see Section 3.2.2 for engine selection). The output is a text string with word-level timestamps and confidence scores.
+
+**Stage 3: Intent parsing.** The transcribed text is sent to the LLM (Claude) along with timeline context (current state of the sequence, selected clip, playhead position, recent operations). The LLM parses the natural language into a structured intent:
+
+```json
+{
+  "intent": "trim_clip",
+  "target": {
+    "resolution": "selected_clip",
+    "clip_id": "clip_abc123"
+  },
+  "parameters": {
+    "trim_side": "end",
+    "trim_amount_seconds": 2.0
+  },
+  "confidence": 0.95
+}
+```
+
+**Stage 4: Execution.** The structured intent is translated into the same operations used by typed commands -- `sequence-clips-update`, `sequence-clips-add`, etc. There is no separate code path for voice commands. The adapter layer maps intents to caltools commands, and the local backend executes them.
+
+#### 3.2.2 Speech-to-Text Engine Selection
+
+The STT engine is selected based on platform availability and quality:
+
+**Primary: macOS Speech Recognition (SFSpeechRecognizer)**
+- Available on all macOS 10.15+ systems
+- On-device processing (no network required for short utterances)
+- Real-time streaming transcription with word-level timestamps
+- Accessed via the native Swift layer (FCP plugin) or via a lightweight Swift helper process (Premiere/Resolve plugins)
+- Supports 60+ languages
+- Limitations: accuracy degrades in noisy environments; no custom vocabulary
+
+**Fallback: Whisper (bundled)**
+- Used when macOS Speech Recognition is unavailable (e.g., the user has disabled dictation in System Settings) or when the user explicitly requests higher accuracy
+- Whisper `base.en` model (141MB) bundled with Wideframe. `small.en` (461MB) available as an optional download for better accuracy
+- Runs locally via `whisper.cpp` (C++ implementation, no Python dependency)
+- Not real-time -- processes audio in chunks (buffered at 3-second intervals). Typical latency: 0.5-1s per chunk on Apple Silicon
+- Higher accuracy than macOS STT in noisy environments due to Whisper's noise robustness
+
+**Engine switching.** The user can switch between engines in Settings > Voice Control > STT Engine. The default is "Auto" (macOS STT primary, Whisper fallback). If macOS STT produces low-confidence results (< 0.6 average word confidence) for 3 consecutive utterances, the system automatically suggests switching to Whisper: "I'm having trouble understanding you. Want me to switch to the higher-accuracy speech engine? It may be slightly slower."
+
+#### 3.2.3 Intent Parsing Detail
+
+The LLM receives the transcribed text along with a context payload:
+
+```json
+{
+  "transcribed_text": "trim this clip by 2 seconds from the end",
+  "confidence": 0.92,
+  "timeline_context": {
+    "sequence_name": "hero_cut",
+    "sequence_duration_seconds": 45.0,
+    "playhead_position_seconds": 12.5,
+    "selected_clip": {
+      "id": "clip_abc123",
+      "source_path": "bins/hooks/product-hero.mp4",
+      "track": "V1",
+      "start_time_seconds": 10.0,
+      "end_time_seconds": 15.0,
+      "trim_start_seconds": 0.0,
+      "trim_end_seconds": 5.0,
+      "source_duration_seconds": 12.0
+    },
+    "adjacent_clips": {
+      "previous": { "id": "clip_xyz789", "track": "V1", "end_time_seconds": 10.0 },
+      "next": { "id": "clip_def456", "track": "V1", "start_time_seconds": 15.0 }
+    },
+    "tracks": ["V1", "V2", "A1", "A2"],
+    "clip_count": 12,
+    "marker_count": 3,
+    "markers": [
+      { "name": "Intro", "time_seconds": 0.0 },
+      { "name": "Hook End", "time_seconds": 3.0 },
+      { "name": "CTA", "time_seconds": 40.0 }
+    ]
+  },
+  "recent_operations": [
+    { "operation": "clips_add", "clip_id": "clip_abc123", "timestamp": "2026-06-13T14:28:00Z" },
+    { "operation": "clips_update", "clip_id": "clip_xyz789", "timestamp": "2026-06-13T14:27:30Z" }
+  ],
+  "conversation_history_last_3": [
+    { "role": "user", "text": "Add the product hero shot to the timeline" },
+    { "role": "agent", "text": "Added product-hero.mp4 to V1 at 10.0 seconds." },
+    { "role": "user", "text": "trim this clip by 2 seconds from the end" }
+  ]
+}
+```
+
+The LLM uses this context to:
+1. Resolve "this clip" to `clip_abc123` (the selected clip)
+2. Understand "from the end" means adjusting `trim_end_seconds` (not `trim_start_seconds`)
+3. Verify the clip has enough source material (source_duration 12.0 > current trim_end 5.0, so trimming 2 seconds leaves trim_end at 3.0 -- valid)
+4. Generate the structured intent with high confidence
+
+### 3.3 Context Awareness and Reference Resolution
+
+The voice system must resolve ambiguous references in natural language. This is the most challenging aspect of voice control and the area where the LLM's understanding of timeline semantics is critical.
+
+#### 3.3.1 Spatial References
+
+| Reference | Resolution Strategy |
+|-----------|---------------------|
+| "This clip" | Selected clip. If nothing is selected, the clip under the playhead on V1. If the playhead is in a gap, the nearest clip (preferring the clip that ends at or before the playhead). |
+| "The clip on the right" / "The next clip" | The next clip on the same track after the resolved "this clip," in timeline order. |
+| "The clip on the left" / "The previous clip" | The previous clip on the same track. |
+| "The clip above" / "The clip on V2" | The clip on the track above the current track at the current playhead position. If no clip exists there, the agent says "There's no clip on V2 at this timecode." |
+| "The last clip" | The final clip on V1 (or the specified track) in timeline order. |
+| "The first clip" | The first clip on V1 in timeline order. |
+| "Clip 3" / "The third clip" | The 3rd clip on V1 in timeline order (1-indexed). |
+| "The interview clip" / "The product shot" | Content-based resolution using analysis results. The agent searches clip analysis metadata for clips matching the description. If multiple clips match, the agent picks the one closest to the playhead (or asks for clarification if they are equidistant). |
+
+#### 3.3.2 Temporal References
+
+| Reference | Resolution Strategy |
+|-----------|---------------------|
+| "The last 3 seconds" | The final 3 seconds of the selected clip. If no clip is selected, the final 3 seconds of the sequence. |
+| "The first 2 seconds" | The opening 2 seconds of the selected clip or sequence. |
+| "Before the cut" | The region from the playhead backward to the nearest edit point (cut between clips). |
+| "After the cut" | The region from the nearest edit point forward to the playhead. |
+| "This section" | If markers define sections, the region between the two markers bracketing the playhead. If no markers, the current clip's duration. |
+| "Here" | The current playhead position (a point, not a range). |
+| "From here to the end" | Playhead position to sequence end. |
+| "The part where she says 'amazing'" | The agent searches transcripts for the word "amazing" and identifies the clip and timecode. If the word appears multiple times, the agent picks the occurrence closest to the playhead. |
+
+#### 3.3.3 Conversational References
+
+The agent maintains a short-term memory of the conversation for resolving references that depend on prior context:
+
+| Reference | Resolution Strategy |
+|-----------|---------------------|
+| "Do the same thing to the next clip" | Repeat the last operation, targeting the next clip. "Last operation" is from `recent_operations`. |
+| "Undo that" | "That" refers to the most recent operation in `recent_operations`. |
+| "Make it shorter" | "It" refers to the most recently discussed or modified clip. |
+| "Actually, make it 3 seconds instead" | Revise the last operation. The agent undoes the previous action and re-applies with the new parameter. |
+| "The other one" | In a context where two clips were discussed, "the other one" refers to the one NOT most recently acted upon. |
+
+#### 3.3.4 Ambiguity Resolution
+
+When the agent cannot confidently resolve a reference (confidence < 0.7), it asks for clarification via chat message rather than guessing:
+
+- **Ambiguous target:** "I found 3 clips that could be 'the product shot.' Do you mean the close-up at 0:05, the wide shot at 0:20, or the lifestyle shot at 0:35?"
+- **Ambiguous action:** "When you say 'trim this,' do you mean trim from the start or the end?"
+- **Ambiguous amount:** "How many seconds should I trim?"
+- **Multiple interpretations:** "I can interpret 'move this to the right' as either moving the clip later on the timeline or moving its position to the right within the frame. Which do you mean?"
+
+The agent errs on the side of asking rather than acting when the consequence of a wrong interpretation is a destructive operation (deleting a clip, removing a section). For non-destructive operations (adjusting volume, changing a caption), the agent acts on its best interpretation and notes what it did: "I trimmed 2 seconds from the end. Say 'undo' if you meant the beginning."
+
+### 3.4 UI Integration
+
+#### 3.4.1 Microphone Button
+
+A microphone icon in the chat input bar, to the left of the text input field. Three states:
+
+1. **Idle (default):** Gray microphone icon. Click or press-and-hold to activate.
+2. **Listening:** Red pulsing microphone icon with a waveform visualization. The agent is capturing audio.
+3. **Processing:** Orange spinning indicator. The agent has finished capturing and is transcribing + parsing the intent.
+
+#### 3.4.2 Activation Modes
+
+Two modes, selectable in Settings > Voice Control > Activation Mode:
+
+**Push-to-talk (default).** Hold the microphone button (or press a keyboard shortcut -- default: `Cmd+Shift+V`) to record. Release to stop. The audio is sent for transcription on release. This mode avoids false activations and gives the user explicit control over when the agent is listening.
+
+**Toggle mode.** Click the microphone button once to start listening; click again to stop. A voice activity detection (VAD) system auto-stops after 2 seconds of silence. This mode is hands-free friendly but requires reliable VAD.
+
+**Keyboard shortcut.** The keyboard shortcut works even when the NLE (not the plugin panel) has focus. Implementation varies by NLE:
+- **Premiere (UXP):** Global keyboard shortcut registered via UXP's `uxp.shell` API. Falls back to a CEP-level event listener if UXP shortcut registration is unavailable.
+- **Resolve (Web):** No reliable way to capture global shortcuts from a webview. The shortcut only works when the Wideframe panel has focus. A system-level shortcut can be configured via macOS Accessibility > Keyboard Shortcuts as a workaround.
+- **FCP (SwiftUI):** Global shortcut registered via `NSEvent.addGlobalMonitorForEvents`. This works even when FCP has focus, but requires Accessibility permissions. The Extension requests permissions on first use.
+
+#### 3.4.3 Live Transcription Display
+
+While the agent is listening, the transcribed text appears in the chat input bar in real-time (streaming from the STT engine). This serves two purposes:
+1. **Feedback:** The user can see whether the agent is hearing them correctly.
+2. **Correction:** If the transcription is wrong, the user can stop recording and type a correction instead of re-speaking.
+
+The live transcription uses a monospace font in a slightly different color (gray) to distinguish it from typed input. Once the user stops recording (releases the push-to-talk button or clicks the toggle), the transcribed text is "committed" -- it changes to the normal input font color and is sent for intent parsing.
+
+#### 3.4.4 Waveform Visualization
+
+During recording, a small waveform visualization appears above the chat input bar. This shows the real-time audio level, serving as confirmation that the microphone is working and picking up the user's voice. The waveform is rendered using:
+- **Premiere/Resolve (Web):** Canvas API, updated at 30fps from the audio buffer's RMS level.
+- **FCP (SwiftUI):** A custom SwiftUI `Shape` view driven by `AVAudioEngine` tap data.
+
+### 3.5 Per-NLE Implementation
+
+| Aspect | Premiere Pro (UXP) | DaVinci Resolve (Web) | Final Cut Pro (SwiftUI) |
+|--------|-------------------|----------------------|------------------------|
+| **Speech recognition** | macOS SFSpeechRecognizer via Swift helper process. The UXP panel spawns a lightweight Swift CLI (`wf-stt-helper`) that captures microphone audio, runs SFSpeechRecognizer, and streams transcribed text back to UXP via stdout JSON lines. | macOS SFSpeechRecognizer via the same Swift helper process. The webview panel communicates with the helper via the local backend (REST endpoint `/v1/voice/start`, `/v1/voice/stop`, WebSocket stream for live transcription). | SFSpeechRecognizer called directly from SwiftUI via `SFSpeechAudioBufferRecognitionRequest`. No helper process needed -- the Workflow Extension has native access to Speech framework. |
+| **Microphone access** | Requires microphone permission. The Swift helper process triggers the macOS permission dialog on first use. The UXP panel itself does not access the microphone directly. | Same as Premiere -- the Swift helper handles permissions. | `NSMicrophoneUsageDescription` in the Extension's Info.plist. macOS prompts on first use. |
+| **Playhead position** | Read via ExtendScript `app.project.activeSequence.getPlayerPosition()`. Updated every 500ms via a polling timer in the UXP panel. | Read via `DaVinciResolveScript` `timeline.GetCurrentTimecode()`. Updated every 2 seconds (Resolve's scripting API is slower than Premiere's). | **Not available.** FCP's Workflow Extension API does not expose the playhead position. The agent cannot resolve "here" to a specific timecode. Voice commands that reference "here" prompt the user: "I can't see your playhead position in FCP. What timecode are you at?" The user can type the timecode or use a marker as a reference point. |
+| **Playback control** | ExtendScript `player.play()`, `player.stop()`. Supports play, pause, stop, and shuttle (variable speed playback). | Resolve API `SetCurrentTimecode()` for navigation. Playback control is limited: `timeline.GrabAllStills()` workaround for pseudo-play is unreliable. Voice playback commands are translated to "move playhead to X" instead. | **Not available.** FCP Workflow Extensions cannot control playback. Voice playback commands ("play," "pause") are acknowledged but not executed: "I can't control FCP's playback directly. Press Space to play/pause." |
+| **Clip selection** | ExtendScript `activeSequence.getSelection()`. Returns selected clips with track_item_ids that map to caltools clip IDs. | Resolve API `GetCurrentVideoItem()` returns the clip under the playhead. No multi-clip selection API. | **Not available.** The Extension cannot read FCP's selection state. "This clip" is resolved by asking the user or using the last clip discussed in conversation. |
+| **Feedback** | Chat message in the UXP panel. Optional: native macOS notification via `wf-stt-helper`. | Chat message in the web panel. | Chat message in the SwiftUI panel. Optional: `AVSpeechSynthesizer` for spoken confirmation (e.g., "Done. Trimmed 2 seconds from the end."). Spoken feedback is off by default; enabled in Settings > Voice Control > Spoken Feedback. |
+
+### 3.6 Privacy
+
+**Voice data processing is local.** The STT engine (macOS SFSpeechRecognizer or Whisper) runs entirely on the user's device. Raw audio never leaves the machine. Apple's SFSpeechRecognizer may use Apple's servers for some languages/models, but this is Apple's standard behavior and covered by Apple's privacy policy, not Wideframe's.
+
+**Only transcribed text is sent to the LLM.** The intent parsing step sends the transcribed text string (plus timeline context) to Claude. This is the same data path as typed commands -- no additional data is shared.
+
+**No voice recordings are stored.** The audio buffer is discarded after transcription. No `.wav`, `.m4a`, or other audio files are written to disk. The transcribed text is stored in conversation history (same as typed messages) and can be cleared by the user.
+
+**Microphone access is opt-in.** Voice control is disabled by default. The user must enable it in Settings > Voice Control and grant microphone permissions. The microphone is only active during push-to-talk hold or toggle-mode recording -- there is no always-on listening.
+
+**Users can disable voice control entirely.** Settings > Voice Control > Enabled: Off. This hides the microphone button from the UI and prevents the Swift helper process from launching.
+
+### 3.7 Limitations, Fallbacks, and Edge Cases
+
+#### 3.7.1 FCP Limitations
+
+FCP's Workflow Extension API is the most constrained of the three NLEs. Voice control in FCP operates in a "suggestion mode" where the agent generates the intent and describes the action, but cannot always execute it directly:
+
+- **No playhead access:** Commands referencing "here" cannot be resolved automatically. The agent prompts for a timecode.
+- **No playback control:** "Play," "pause," and shuttle commands are acknowledged but not executed. The agent suggests keyboard shortcuts.
+- **No selection access:** "This clip" cannot be resolved from FCP's selection. The agent uses conversation context or asks.
+- **No split at playhead:** The "split here" command cannot determine where "here" is. The agent asks for a timecode or marker name.
+
+**Workaround for FCP users:** The agent maintains a virtual playhead position based on the last known state (from markers, from user-provided timecodes, or from the last operation). When the user says "go to marker 3 and split," the agent knows marker 3's timecode from the sequence data and can perform the split at that exact timecode via `sequence-clips-update`. This works for marker-based and timecode-based commands but not for "here" commands.
+
+#### 3.7.2 Noisy Environments
+
+When STT confidence is consistently low (< 0.6 average across an utterance):
+
+1. **First occurrence:** The agent shows the transcription and asks: "I heard: '[transcription]'. Is that right? (Say 'yes' to confirm or type your command instead.)"
+2. **Second consecutive low-confidence:** "I'm having trouble hearing you clearly. You can: (a) move closer to the microphone, (b) switch to the higher-accuracy speech engine in Settings, or (c) type your commands instead."
+3. **Third consecutive:** The agent automatically switches to Whisper (if not already using it) and notifies the user.
+
+The confidence threshold is configurable in Settings > Voice Control > Confidence Threshold (default: 0.6, range: 0.3-0.9). Lower values accept noisier transcriptions; higher values trigger confirmation more often.
+
+#### 3.7.3 Ambiguous Commands
+
+When the LLM's intent parsing produces multiple plausible interpretations:
+
+- **Two interpretations, one clearly dominant (>0.85 vs <0.5):** Execute the dominant interpretation. Mention the alternative: "I trimmed from the end. If you meant the beginning, say 'undo' and try again."
+- **Two interpretations, both plausible (both >0.5):** Ask for clarification: "Did you mean trim from the start or the end?"
+- **No clear interpretation (<0.5 for all):** "I didn't understand that. Could you rephrase? For example: 'trim 2 seconds from the end of this clip.'"
+
+#### 3.7.4 Complex Multi-Step Commands
+
+For commands that describe a multi-step workflow ("build a highlight reel with the best clips, add music, and export"), the agent:
+
+1. **Decomposes** the command into discrete steps: (a) pull selects, (b) arrange into a sequence, (c) add music, (d) render.
+2. **Presents the plan** in the chat: "Here's what I'll do: 1. Pull the top 10 clips from your footage. 2. Arrange them into a 60-second highlight reel. 3. Add background music. 4. Export as MP4. Sound good?"
+3. **Waits for confirmation** before executing. Multi-step workflows are too consequential to execute without confirmation -- unlike single-clip operations where "undo" is sufficient.
+4. **Executes step by step**, reporting progress in the chat. The user can interrupt at any point: "Stop" or "Wait" pauses execution. "Skip the music" modifies the plan mid-execution.
+
+#### 3.7.5 Unsupported Languages
+
+The STT engine supports the user's system language. If the user speaks a language not supported by the STT engine:
+
+- macOS SFSpeechRecognizer supports 60+ languages. If the user's language is not supported, the agent falls back to Whisper, which supports 99 languages.
+- If neither engine supports the language, voice control is unavailable. The agent shows: "Voice control doesn't support [language] yet. Please type your commands."
+- Language detection is automatic (both engines detect the spoken language). The user does not need to configure the language manually, but can override in Settings > Voice Control > Language.
+
+#### 3.7.6 Simultaneous Voice and Typed Input
+
+If the user types a command while voice recording is active, the typed command takes priority. The voice recording is discarded and the typed command is processed. This prevents conflicts between simultaneous input modes.
+
+If the user activates voice while a previous voice command is still being processed (intent parsing or execution), the new recording queues behind the in-progress command. A "busy" indicator appears on the microphone button.
+
+#### 3.7.7 Accessibility Considerations
+
+- **Users who cannot speak:** Voice control is entirely optional. All functionality is available via typed commands. The microphone button can be hidden in Settings.
+- **Users with speech impediments:** The confidence threshold can be lowered to accept less-clear speech. Whisper's accuracy with atypical speech patterns is generally better than macOS STT.
+- **Screen reader compatibility:** The waveform visualization has an ARIA label describing the current state ("Recording in progress, 3 seconds elapsed"). The transcription text is announced by VoiceOver as it appears.
+
+### 3.8 Performance Expectations
+
+| Metric | Target | Notes |
+|--------|--------|-------|
+| STT latency (push-to-talk release to text) | < 500ms | macOS SFSpeechRecognizer streaming mode |
+| STT latency (Whisper fallback) | < 1.5s | Per 3-second audio chunk on Apple Silicon |
+| Intent parsing latency (LLM round-trip) | < 2s | Claude API with streaming; timeline context adds ~500 tokens |
+| Total voice-to-action latency | < 3s | From end of speech to operation execution |
+| Memory overhead (STT helper process) | < 50 MB | macOS SFSpeechRecognizer |
+| Memory overhead (Whisper base.en) | < 200 MB | whisper.cpp with Metal acceleration |
+| CPU usage during recording | < 5% | Audio capture + STT on a dedicated thread |
+## Feature: Smart Conforming and Auto-Relink
+
+Automatically relink proxy media to full-resolution originals and handle media management across different storage locations. This solves the common post-production problem: footage was edited with proxies (or on a laptop with local copies), and now needs to be relinked to the original camera files on a NAS/SAN/external drive.
+
+### Problem Statement
+
+Professional post-production workflows almost always involve a proxy/online split. Editors work with lightweight H.264 proxies for speed, then conform to the original camera-native media (R3D, BRAW, ARRIRAW, MXF) for final color and delivery. This relink step is one of the most error-prone and tedious tasks in post: NLE built-in relink dialogs are slow, fragile, and clip-by-clip. The problem compounds when:
+
+- Multiple cameras were used (each with its own folder structure and naming convention)
+- Media moved between drives or volumes since the proxy edit was built
+- Proxy filenames don't exactly match originals (suffixes like `_proxy`, `_lr`, codec extensions differ)
+- Some originals are camera RAW formats requiring sidecar files to be co-located
+
+The Smart Conforming system automates this end-to-end: scan the project or sequence for all media references, locate the corresponding originals across configured search paths, verify each match for resolution/codec/duration integrity, and execute the relink in the appropriate NLE format.
+
+### Core Capabilities
+
+1. **Proxy-to-original relinking**: Match proxy files to their full-res originals by filename pattern, embedded metadata (camera serial, reel, timecode), or visual fingerprinting
+2. **Camera card structure recognition**: Understand folder structures from RED (.R3D), ARRI (ARRIRAW/.mxf), Sony (XDCAM/.mp4), Blackmagic (.braw), Canon (C-Log/.mp4), DJI, GoPro, iPhone
+3. **Cross-volume relinking**: When media moves between drives, find the new location by scanning configured search paths
+4. **Resolution/codec mismatch detection**: Flag when relinked media has different resolution, codec, or frame rate than expected
+5. **Batch relinking**: Relink all offline media in a project at once, not one clip at a time
+6. **Partial relink with reporting**: When only some originals can be found, relink what is available and produce a detailed report of unresolved media with last-known paths, expected characteristics, and suggested search locations
+7. **Sidecar awareness**: Ensure camera RAW sidecar files (.rmd, .cif, .xmp, .drx) are co-located with the found originals -- warn if originals exist but sidecars are missing
+
+### Matching Strategies (Priority Order)
+
+The system attempts each strategy in order, stopping at the first confident match. If a strategy produces multiple candidates, it falls through to the next strategy to disambiguate. If all strategies are exhausted with multiple candidates remaining, the system presents the ambiguity to the user.
+
+#### Strategy 1: Exact Filename Match
+
+The fastest path. The proxy filename maps directly to the original with a known suffix/extension transformation.
+
+```
+A001_C003_proxy.mp4  ->  A001_C003.R3D
+A001_C003_lr.mp4     ->  A001_C003.braw
+DJI_0042_lowres.mp4  ->  DJI_0042.MP4
+```
+
+Implementation:
+- Strip known proxy suffixes: `_proxy`, `_lr`, `_lowres`, `_prores_proxy`, `_h264`
+- Try all known camera-native extensions in order: `.R3D`, `.braw`, `.arriraw`, `.mxf`, `.MXF`, `.MP4`, `.mp4`, `.MOV`, `.mov`
+- Search configured paths for a file matching `{stripped_name}.{extension}`
+- Confidence: 0.95 if exactly one match found; 0.7 if multiple matches found (fall through to next strategy)
+
+#### Strategy 2: Embedded Metadata Match
+
+Professional cameras embed identifying metadata in every file. When filenames have been altered (batch renamed, ingested through a DAM), metadata is the ground truth.
+
+Fields extracted (via `ffprobe` / `media-info-batch`):
+- `camera_serial_number` (EXIF/QuickTime `com.apple.proapps.serialno` / RED `CameraSerial`)
+- `reel_name` (MXF `Material Package Name` / QuickTime `reel`)
+- `timecode` (embedded start timecode)
+- `camera_model` (helps narrow codec expectations)
+- `creation_date` (correlate with folder structure dates)
+
+Matching logic:
+1. Extract metadata from the proxy file
+2. Scan all candidate originals in search paths, extracting their metadata (cached after first scan)
+3. Match on `(camera_serial, reel_name, timecode)` tuple -- this is globally unique across any shoot
+4. If timecode is missing, fall back to `(camera_serial, creation_date)` with a 5-second tolerance window
+5. Confidence: 0.99 for full tuple match; 0.85 for serial+date match
+
+#### Strategy 3: Filename Pattern Rules (Configurable)
+
+Users can define custom mapping rules for their facility's naming conventions. Rules are stored in the workspace `BRIEF.md` or a dedicated `.wideframe/relink_rules.json`.
+
+```json
+{
+  "rules": [
+    {
+      "name": "Facility proxy convention",
+      "proxy_pattern": "^(.+)_PXY\\.(mp4|mov)$",
+      "original_pattern": "{1}.R3D",
+      "priority": 1
+    },
+    {
+      "name": "DIT dailies naming",
+      "proxy_pattern": "^DAY(\\d+)_CAM([AB])_(\\d+)\\.mp4$",
+      "original_pattern": "SHOOT_DAY{1}/{2}CAM/CLIP_{3}.braw",
+      "priority": 2
+    }
+  ]
+}
+```
+
+Implementation:
+- Apply regex capture groups from proxy filename
+- Substitute into original pattern template
+- Search configured paths for the constructed filename/path
+- Confidence: 0.90 (user-defined rules are trusted but not verified against content)
+
+#### Strategy 4: Directory Structure Match
+
+Recognize camera card folder hierarchies and match by relative path within the card structure. This handles the case where an entire camera card is the search target.
+
+The system maintains a registry of known card structures (see Camera Card Structures section below). When scanning search paths, it identifies card roots by their characteristic directory layout, then maps proxy filenames to their position within the card hierarchy.
+
+Example: A proxy named `A001C003_220315_R1A2.mp4` is found within a RED card structure at `R001/A001C003_220315_R1A2.R3D`. The directory structure matcher recognizes `R001/` as a RED magazine folder and resolves the path.
+
+Confidence: 0.85 (structure match is strong but doesn't verify content)
+
+#### Strategy 5: Visual Fingerprint
+
+Last resort, used when filenames and metadata have been stripped or altered beyond recognition. Extracts perceptual hashes from the first, middle, and last frames of both proxy and candidate originals, then matches by visual similarity.
+
+Implementation:
+- Extract frames at 0s, 50%, and duration-2s from the proxy using `ffmpeg`
+- Compute pHash (perceptual hash, DCT-based) for each frame
+- For each candidate original in search paths, extract the same three frames and compute pHash
+- Match by Hamming distance: < 8 bits difference = strong match, 8-16 = weak match, > 16 = no match
+- Cross-verify: all three frame positions must match (prevents false positives from common slates/color bars)
+- Confidence: 0.80 for 3/3 frame match; 0.60 for 2/3 frame match; reject 1/3 or below
+
+Performance considerations:
+- Frame extraction is I/O bound -- parallelize across files but limit to 4 concurrent extractions
+- Cache fingerprints per search path so subsequent relinks on the same drive are near-instant
+- Skip fingerprinting for files where duration differs by more than 1 second (can't be the same clip)
+
+### Data Model
+
+```python
+@dataclass
+class RelinkCandidate:
+    """Represents a proxy-to-original mapping, confirmed or pending."""
+
+    # Proxy information (source of truth: the file currently in the project/sequence)
+    proxy_path: str                       # Absolute path to proxy file
+    proxy_resolution: tuple[int, int]     # e.g., (1920, 1080)
+    proxy_codec: str                      # e.g., "h264"
+    proxy_fps: float                      # e.g., 23.976
+    proxy_duration: float                 # seconds
+    proxy_fingerprint: str | None         # pHash of first frame (computed lazily)
+    proxy_metadata: dict                  # camera_serial, reel, timecode, etc.
+
+    # Original information (populated after matching)
+    original_path: str | None             # Absolute path to matched original
+    original_resolution: tuple[int, int] | None  # e.g., (4096, 2160) for 4K DCI
+    original_codec: str | None            # e.g., "r3d", "braw", "arriraw"
+    original_fps: float | None            # Must match proxy fps (or be a known conform)
+    original_duration: float | None       # Should match proxy within 0.5s tolerance
+    original_sidecar_paths: list[str]     # Associated sidecar files (.rmd, .xmp, etc.)
+
+    # Match metadata
+    match_method: str                     # "exact_filename", "metadata", "pattern", "directory", "fingerprint"
+    match_confidence: float               # 0.0 to 1.0
+    mismatches: list[str]                 # Human-readable mismatch descriptions
+    status: str                           # "matched", "unresolved", "ambiguous", "mismatch_warning"
+
+    # For ambiguous matches
+    alternative_candidates: list[dict]    # Other possible matches with paths + confidence
+
+
+@dataclass
+class RelinkSession:
+    """Top-level container for a relink operation."""
+
+    id: str                                # UUID
+    workspace_id: str | None               # Associated workspace, if any
+    source_project_path: str | None        # .prproj or .drp path being relinked
+    source_sequence_ids: list[str] | None  # Wideframe sequence IDs being relinked
+    search_paths: list[str]                # Volumes/directories to scan for originals
+
+    candidates: list[RelinkCandidate]      # All media requiring relinking
+
+    # Aggregate stats
+    total_clips: int
+    matched_clips: int
+    unresolved_clips: int
+    ambiguous_clips: int
+    mismatch_warnings: int
+
+    created_at: datetime
+    completed_at: datetime | None
+    status: str                            # "scanning", "matching", "review", "applying", "complete"
+
+
+@dataclass
+class CameraCardStructure:
+    """Recognized camera card folder structure."""
+
+    manufacturer: str                # "RED", "ARRI", "Sony", "Blackmagic", "Canon", "DJI", "GoPro", "Apple"
+    root_path: str                   # Absolute path to card root
+    card_format: str                 # "REDMAG", "ARRIRAW", "XDCAM", "BRAW", "XF", "DCIM", etc.
+    media_paths: list[str]           # Absolute paths to actual media files within the structure
+    sidecar_paths: list[str]         # Absolute paths to sidecar files (.rmd, .cif, .xmp, etc.)
+    reel_name: str | None            # Extracted from folder name or metadata
+    camera_serial: str | None        # Extracted from metadata if available
+
+    # Structure-specific metadata
+    magazine_name: str | None        # RED: R001, R002, etc.
+    camera_id: str | None            # ARRI: A, B, C camera letter
+    card_number: int | None          # Sequential card number within a shoot
+
+
+@dataclass
+class SearchPathIndex:
+    """Cached index of a search path for fast subsequent lookups."""
+
+    root_path: str
+    indexed_at: datetime
+    total_files: int
+    card_structures: list[CameraCardStructure]
+
+    # Lookup tables (populated during scan)
+    by_filename: dict[str, list[str]]         # filename -> [absolute_paths]
+    by_metadata: dict[str, str]               # "serial:reel:tc" -> absolute_path
+    by_fingerprint: dict[str, str]            # pHash -> absolute_path
+
+    # Volume info
+    volume_name: str
+    volume_uuid: str | None                   # For detecting the same drive mounted at different paths
+    free_space_bytes: int
+```
+
+### Camera Card Structures
+
+Each major camera system uses a distinct folder hierarchy. The system must recognize these structures when scanning search paths, both to locate media files and to identify sidecar files that must travel with the originals.
+
+#### RED Digital Cinema
+
+```
+REDMAG/
+  └── R001/                          # Magazine folder
+      ├── A001_C001_0101AB_001.R3D   # Main clip file (first segment)
+      ├── A001_C001_0101AB_002.R3D   # Second 2GB segment of same clip
+      ├── A001_C001_0101AB.RMD       # RED metadata sidecar
+      ├── A001_C002_0101CD_001.R3D
+      ├── A001_C002_0101CD.RMD
+      └── ...
+```
+
+Recognition signals: Directory named `R0##` containing `.R3D` and `.RMD` files. Filename pattern: `A###_C###_######_###.R3D`.
+
+Critical: RED clips can span multiple `.R3D` segment files (each ~2GB). The first segment (suffix `_001`) is the entry point; all segments must be present for playback. When relinking, verify all segments exist, not just the first.
+
+#### ARRI
+
+```
+CARD/
+  ├── Clips/
+  │   ├── A001C001_220315_R1A2.mxf     # ProRes/DNxHR wrapped in MXF
+  │   ├── A001C001_220315_R1A2.cif      # Clip Information File
+  │   └── ...
+  └── ARRIRAW/                          # If shooting RAW
+      ├── A001C001_220315/
+      │   ├── A001C001_220315.ari       # Frame 1
+      │   ├── A001C001_220315.0000001.ari
+      │   └── ...
+      └── ...
+```
+
+Recognition signals: Directory containing `Clips/` with `.mxf` + `.cif` pairs. ARRIRAW clips are directories of `.ari` frame sequences.
+
+Filename pattern: `A###C###_YYMMDD_R#X#.mxf` where A### = camera letter + reel, C### = clip number, YYMMDD = date, R#X# = reel/take info.
+
+#### Sony XDCAM
+
+```
+XDROOT/
+  └── Clip/
+      ├── C0001.MXF                    # Video essence
+      ├── C0001M01.XML                 # Non-realtime metadata
+      └── ...
+  └── Sub/
+      ├── C0001S01.MXF                 # Proxy (if camera generated)
+      └── ...
+  └── Edit/
+      └── ...
+  └── General/
+      └── ...
+```
+
+Alternative (newer Sony cameras):
+```
+PRIVATE/
+  └── M4ROOT/
+      └── CLIP/
+          ├── C0001.MP4
+          └── C0001M01.XML
+```
+
+Recognition signals: `XDROOT/Clip/` directory structure, or `M4ROOT/CLIP/` for newer models. Presence of companion `.XML` metadata files.
+
+#### Blackmagic Design
+
+```
+CARD/
+  └── Blackmagic RAW/
+      ├── A001_08181234_C001.braw
+      ├── A001_08181234_C001.sidecar
+      └── ...
+```
+
+Recognition signals: Directory named `Blackmagic RAW` (note the space) containing `.braw` files. Sidecar files have matching names with `.sidecar` extension.
+
+#### Canon (C-series: C70, C300, C500)
+
+```
+CONTENTS/
+  └── CLIPS001/
+      └── AA0001/
+          ├── AA0001_canon.MP4           # Main video file
+          ├── AA0001_canon_01.MP4        # Second stream (if dual recording)
+          └── AA0001_canon_01.CIF        # Clip info
+```
+
+Recognition signals: `CONTENTS/CLIPS###/` directory structure. Clip folders with 6-character alphanumeric names.
+
+#### DJI (Drones and Osmo)
+
+```
+DCIM/
+  └── DJI_001/                          # Older models
+      ├── DJI_0001.MP4
+      ├── DJI_0002.MP4
+      └── ...
+  └── 100MEDIA/                         # Newer models (Action cameras)
+      ├── DJI_20220315_120000_0001.MP4
+      └── ...
+```
+
+Recognition signals: `DCIM/DJI_###/` or `DCIM/100MEDIA/` with `DJI_` prefixed filenames.
+
+#### GoPro
+
+```
+DCIM/
+  └── 100GOPRO/
+      ├── GX010042.MP4                  # First chapter of clip 42
+      ├── GX020042.MP4                  # Second chapter of clip 42 (>4GB split)
+      ├── GX010043.MP4                  # Clip 43
+      └── ...
+```
+
+Recognition signals: `DCIM/100GOPRO/` directory. Filename pattern: `GX##0###.MP4` where first two digits after `GX` are the chapter number and last four are the clip number.
+
+Critical: GoPro uses chaptered recording. Files with the same last 4 digits but different chapter numbers (GX01, GX02, GX03) are segments of the same continuous recording. When relinking, all chapters must be found. The system should present chaptered clips as a single logical clip.
+
+#### Apple iPhone / iPad
+
+```
+DCIM/
+  └── 100APPLE/
+      ├── IMG_0001.MOV                  # Standard video
+      ├── IMG_0001.AAE                  # Adjustments sidecar
+      ├── IMG_E0001.MOV                 # Edited version (if user edited on device)
+      └── ...
+```
+
+Recognition signals: `DCIM/###APPLE/` directory. `IMG_####.MOV` for video, `IMG_####.HEIC` for photos. `.AAE` sidecar for edits.
+
+Note: ProRes recording (iPhone 13 Pro+) produces `.MOV` files in the same structure but at much larger sizes. The system should not assume iPhone footage is low-quality.
+
+### Search Path Configuration
+
+Users configure search paths through the relink dialog or workspace settings. Search paths tell the system where to look for original media.
+
+```json
+{
+  "search_paths": [
+    {
+      "path": "/Volumes/RAID/Projects/2024/Q1_Campaign",
+      "label": "Project NAS",
+      "recursive": true,
+      "max_depth": 6
+    },
+    {
+      "path": "/Volumes/CameraCards",
+      "label": "Camera card reader",
+      "recursive": true,
+      "max_depth": 4
+    },
+    {
+      "path": "/Volumes/LTO_Restore/Tape_042",
+      "label": "LTO restore",
+      "recursive": true,
+      "max_depth": 8
+    }
+  ],
+  "exclude_patterns": [
+    "**/Proxy/**",
+    "**/proxy/**",
+    "**/_proxy*",
+    "**/Thumbnails/**"
+  ]
+}
+```
+
+Search path scanning behavior:
+- Scan recursively up to `max_depth` (default: 6 levels)
+- Skip directories matching `exclude_patterns` (avoids re-matching proxies)
+- Build an in-memory index (`SearchPathIndex`) on first scan; cache for the session
+- Detect volume UUIDs to handle the same drive mounted at different paths across sessions
+- Report scan progress: "Scanning /Volumes/RAID... 12,847 files indexed"
+
+### Workflow
+
+#### Step 1: Identify Media to Relink
+
+The workflow starts from one of two entry points:
+
+**From a Wideframe sequence:**
+1. Read the sequence JSON and extract all unique `source_path` values
+2. Check which paths are accessible (file exists and is readable)
+3. Check which paths look like proxies (filename contains `_proxy`, `_lr`, etc., or resolution is significantly below sequence canvas)
+4. Present findings: "This sequence references 47 clips. 12 are proxies, 3 are offline (file not found), 32 are original media."
+
+**From a Premiere Pro project:**
+1. Run `prproj inspect` to extract all media paths
+2. Check file accessibility for each path
+3. Identify proxies by filename pattern or by comparing media resolution to sequence resolution
+4. Present findings with the same breakdown
+
+#### Step 2: Configure Search Paths
+
+If search paths are not already configured:
+1. Ask user: "Where are the original camera files? (e.g., external drive, NAS path, folder)"
+2. Accept one or more paths
+3. Validate each path exists and is readable
+4. Begin scanning (show progress)
+
+If search paths are configured from a previous relink session, offer to reuse them: "I have previous search paths configured: /Volumes/RAID/Projects, /Volumes/CameraCards. Use these, or add new ones?"
+
+#### Step 3: Match and Report
+
+Run matching strategies in priority order for each unresolved media reference. Compile results into a relink report.
+
+**Relink Report format (presented to user):**
+
+```
+Relink Report
+=============
+
+Matched (39 clips) -- ready to relink:
+  [HIGH]  A001_C003_proxy.mp4  ->  /Volumes/RAID/RED/R001/A001_C003_001.R3D
+          Method: exact_filename (confidence: 0.95)
+          Resolution: 1920x1080 -> 4096x2160 (4K DCI)
+
+  [HIGH]  B002_C011_lr.mp4     ->  /Volumes/RAID/ARRI/Clips/B002C011_220315.mxf
+          Method: metadata (confidence: 0.99)
+          Resolution: 1280x720 -> 3840x2160 (UHD)
+
+Warnings (3 clips) -- matched but with issues:
+  [WARN]  DJI_0042_proxy.mp4   ->  /Volumes/Cards/DJI_001/DJI_0042.MP4
+          Frame rate mismatch: proxy 24fps, original 30fps
+          (Proxy may have been conformed. Verify timeline playback after relink.)
+
+Ambiguous (2 clips) -- multiple candidates:
+  [AMBIG] GX010042.MP4  ->  2 candidates found:
+          1. /Volumes/RAID/GoPro/Day1/100GOPRO/GX010042.MP4 (8.2 GB)
+          2. /Volumes/RAID/GoPro/Day2/100GOPRO/GX010042.MP4 (6.1 GB)
+          (Same filename on different cards. Which day was this clip from?)
+
+Unresolved (3 clips) -- no match found:
+  [MISS]  mystery_clip_final.mp4 -- no matching original found
+          Last known path: /Volumes/OldDrive/Footage/mystery_clip.R3D
+          Suggestions: Check if OldDrive is connected. File may have been renamed.
+```
+
+#### Step 4: User Confirmation
+
+Present the report and ask for confirmation:
+- For matched clips with high confidence: "39 clips matched with high confidence. Proceed with relinking?"
+- For warnings: "3 clips have mismatches (see above). Relink anyway, or skip those?"
+- For ambiguous matches: Ask user to choose the correct candidate
+- For unresolved: "3 clips could not be matched. They will remain as-is."
+
+Never auto-relink without user confirmation. The act of changing media references is destructive (the original reference is replaced).
+
+#### Step 5: Execute Relink
+
+Apply the confirmed matches to the project or sequence.
+
+### Per-NLE Implementation
+
+#### Premiere Pro
+
+**Method A: prproj edit (preferred -- offline, no Premiere needed)**
+
+Use `prproj edit` operations to update source paths in the .prproj file. This is the most reliable path because it operates on the project file directly.
+
+Implementation:
+1. Back up the `.prproj` file (mandatory per backup rules)
+2. Run `prproj inspect` to build a map of `track_item_id` -> `media_path` for all clips
+3. For each confirmed relink, construct an `import_media` op to add the original to the project bin
+4. For each clip referencing the proxy, use the appropriate clip update operation to change its media reference
+5. Run `prproj validate` after all operations to verify structural integrity
+6. Report results to user with the backup path
+
+Limitation: Premiere's internal media linking is complex -- MasterClip objects, SubClips, and ClipProjectItems all carry path references. If `prproj edit` does not yet support a `change_media_path` operation, this is a tool gap. In that case, fall back to Method B or report the gap.
+
+**Method B: ExtendScript (requires Premiere running)**
+
+If Premiere Pro is running and the user has the ExtendScript integration enabled:
+```javascript
+// For each clip in the project
+var item = app.project.rootItem.children[i];
+item.changeMediaPath(newPath, overrideChecks);
+```
+
+This leverages Premiere's native relink engine, which handles MasterClip/SubClip cascading automatically.
+
+Limitation: Requires Premiere to be open. Not available in headless/server workflows.
+
+**Method C: Generate new .prproj with corrected paths**
+
+If the project is simple enough (or was agent-generated), rebuild it from scratch using `sequence-export-premiere` with corrected source paths in the sequence JSON. This is the nuclear option but is fully reliable.
+
+#### DaVinci Resolve
+
+**Method A: Resolve Python API**
+
+```python
+import DaVinciResolveScript as dvr
+resolve = dvr.scriptapp("Resolve")
+project_manager = resolve.GetProjectManager()
+project = project_manager.GetCurrentProject()
+media_pool = project.GetMediaPool()
+
+# For each clip in the media pool
+for folder in media_pool.GetRootFolder().GetSubFolderList():
+    for clip in folder.GetClipList():
+        current_path = clip.GetClipProperty("File Path")
+        if current_path in relink_map:
+            clip.ReplaceClip(relink_map[current_path])
+```
+
+Resolve's `ReplaceClip()` method handles timeline reference updates automatically -- all timeline instances of the clip update when the media pool item is relinked.
+
+**Method B: FCPXML round-trip**
+
+1. Export timeline as FCPXML from Resolve
+2. Parse FCPXML, update `<asset>` elements with corrected `src` attributes
+3. Re-import the modified FCPXML into Resolve
+
+This is more fragile than the API approach but works without Resolve's scripting environment.
+
+**Method C: Resolve database manipulation**
+
+Resolve stores projects in a PostgreSQL database (for multi-user setups) or SQLite (for local projects). Direct database manipulation is theoretically possible but unsupported and dangerous. Never pursue this approach.
+
+#### Final Cut Pro
+
+**FCPXML-based relink:**
+
+1. Export the FCP library/event/project as FCPXML
+2. Parse the XML and locate all `<asset>` elements:
+   ```xml
+   <asset id="r1" name="A001_C003" uid="..." src="file:///Volumes/Laptop/Proxies/A001_C003_proxy.mp4"
+          start="0s" duration="..." hasVideo="1" hasAudio="1">
+     <media-rep kind="original-media" src="file:///Volumes/Laptop/Proxies/A001_C003_proxy.mp4"/>
+   </asset>
+   ```
+3. Update the `src` attribute on both the `<asset>` and `<media-rep>` elements:
+   ```xml
+   <asset id="r1" name="A001_C003" uid="..." src="file:///Volumes/RAID/RED/R001/A001_C003_001.R3D"
+          start="0s" duration="..." hasVideo="1" hasAudio="1">
+     <media-rep kind="original-media" src="file:///Volumes/RAID/RED/R001/A001_C003_001.R3D"/>
+   </asset>
+   ```
+4. Generate a new FCPXML file for the user to import into FCP
+
+FCP limitation: FCPXML import creates new events/projects rather than updating in-place. The user must replace their existing project with the reimported version. This is a workflow friction point unique to FCP -- document it clearly in the relink report.
+
+Note: FCP is not officially supported as an editing destination today. FCPXML generation for relink is a read/write operation on a standardized XML format and does not require FCP plugin integration. This feature would be one of the first to ship when FCP support is added to the roadmap.
+
+### Edge Cases
+
+#### Frame Rate Conforms
+
+When a proxy was conformed to a different frame rate than the original (e.g., proxy was pulled down from 29.97 to 23.976, or high-frame-rate footage was interpreted at a different rate):
+
+- Detect by comparing proxy fps to original fps
+- If the original is high-frame-rate (60, 120, 240) and the proxy is standard (24, 25, 30), the proxy was likely interpreted. Preserve the interpretation setting in the relinked project.
+- If frame rates don't match a known conform pattern, warn the user: "Frame rate differs (proxy: 24fps, original: 29.97fps). The timeline timing may change after relinking."
+- Store the original `interpret_fps` setting in the RelinkCandidate so it can be re-applied after relinking
+
+#### Multiple Candidates for Same Proxy
+
+When two or more files match with equal confidence (e.g., same filename on multiple drives):
+
+1. Compare durations -- the correct original should match the proxy duration within 0.5 seconds
+2. Compare creation dates -- the original should predate the proxy
+3. If still ambiguous, ask the user to choose and remember the choice for similar files on the same drive
+4. Store the user's drive preference for the session: "Always prefer /Volumes/RAID over /Volumes/Backup for this project"
+
+#### Camera RAW Requiring Transcoding
+
+Some NLEs cannot natively play certain camera RAW formats:
+- RED .R3D: Requires RED SDK / REDCine-X plugin in Premiere, native in Resolve
+- ARRIRAW .ari: Frame sequence, needs ARRI plugin in Premiere, native in Resolve
+- Blackmagic .braw: Requires BRAW plugin in Premiere (free), native in Resolve
+
+When relinking to a format the target NLE may not support:
+1. Check the target NLE (known from the project file type or user specification)
+2. If the format requires a plugin, warn: "Your original files are RED .R3D. Premiere requires the RED plugin to play these. Make sure it's installed before opening the relinked project."
+3. Offer to generate intermediate ProRes/DNxHR files as an alternative to direct relinking
+
+#### Partial Relink
+
+When only some originals can be found:
+- Relink what is available; leave unresolved clips at their current paths
+- Tag unresolved clips in the project (add markers in Premiere, add tags in Resolve) so the user can find them
+- Generate a "missing media" report as a text file in the workspace
+- Suggest: "3 clips remain unresolved. When you connect the original drive, run relink again -- I'll pick up where I left off."
+
+#### Spanned/Chaptered Clips
+
+RED multi-segment (.R3D) and GoPro chaptered recordings require all segments to be present. If some segments are missing:
+- Report which segments are present and which are missing
+- Do not relink to a partial clip (the NLE will error on playback past the missing segment)
+- Mark as "partially found" in the report
+
+#### Cloud-Evicted Files
+
+When originals are on iCloud, Dropbox, or Google Drive and have been evicted (stub file only, content in cloud):
+- Detect via `cloud-status` tool
+- Report: "Original found at /path/to/file.R3D but the file is cloud-evicted (content not downloaded). Download before relinking?"
+- Offer to trigger download via `cloud-download` and wait for completion before relinking
+
+### Performance Considerations
+
+- **Search path scanning**: Cache the index per session. A typical NAS scan of 50,000 files takes 10-30 seconds. Subsequent lookups are instant.
+- **Fingerprint computation**: ~0.5s per file for frame extraction + hashing. For 100 files, budget ~50 seconds. Run in parallel (4 concurrent).
+- **Memory**: SearchPathIndex for 100,000 files is ~50MB in memory. Acceptable for modern systems.
+- **Progress reporting**: Report progress every 10% during scanning and matching phases. Long operations (>30 seconds) should show estimated time remaining.
+
+
+---
+
+
+## Feature: AI-Powered Color Matching
+
+Analyze the color grade of a reference image or clip, then generate color correction parameters or LUT files that match the look across all clips in a sequence. This bridges the gap between the agent's editing capabilities and the colorist's workflow, providing a starting point that gets 70-80% of the way to a final grade.
+
+### Problem Statement
+
+Color consistency is one of the most visible quality markers in professional video. Even a rough cut looks amateur if adjacent clips have different color temperatures, contrast ratios, or saturation levels. Professional colorists charge $150-500/hour, and many content creators skip grading entirely because it feels inaccessible.
+
+The AI Color Matching system solves two distinct problems:
+
+1. **Look matching**: "Make my footage look like this reference image/film/graded clip." The user has a creative target and wants their footage to match it.
+2. **Shot matching**: "Make all clips in this sequence look consistent." The user doesn't have a specific look in mind but wants visual coherence across cuts.
+
+Both problems are approachable through analysis + parameter generation without requiring real-time GPU-based color processing. The system generates artifacts (LUTs, CDLs, per-clip correction parameters) that any NLE can consume.
+
+### Core Capabilities
+
+1. **Reference analysis**: Analyze a reference image, movie still, or graded clip to extract its color signature -- shadow/midtone/highlight balance, saturation curve, color temperature, contrast ratio, tonal distribution
+2. **Look extraction**: Generate a 3D LUT (.cube file) or CDL (ASC Color Decision List) that transforms LOG/Rec.709 footage to match the reference
+3. **Shot matching**: Analyze all clips in a sequence and generate per-clip color corrections to make them visually consistent with each other or with a designated "hero" clip
+4. **Mood board matching**: Accept multiple reference images and synthesize their color characteristics to define a target look (weighted average or dominant-reference approach)
+5. **Scene-based grading**: Detect scene changes in a sequence and apply consistent grades within each scene, allowing intentional scene-to-scene variation
+6. **Iterative refinement**: Accept natural language adjustments ("warmer", "more contrast", "lift the shadows", "desaturate the greens") and regenerate the correction
+
+### Technical Architecture
+
+The color matching pipeline has four stages: analysis, characterization, correction generation, and verification.
+
+#### Stage 1: Analysis
+
+**Reference analysis** uses two parallel paths:
+
+Path A -- AI Vision Analysis (qualitative):
+- Submit reference image/frame to Gemini via `media-analyze-content-batch` with a color-focused custom prompt
+- Extract: dominant color palette, mood descriptor, highlight/shadow color cast, estimated color temperature, contrast character (flat, normal, high), saturation level (desaturated, natural, vibrant)
+- This gives the "feel" of the grade -- information that's hard to extract numerically
+
+Path B -- Numerical Analysis (quantitative):
+- Use `media-analyze-rgb-adaptive` on the reference to get RGB value distributions across the frame
+- Use `media-analyze-luma-adaptive` to get luminance distribution (shadows/mids/highlights split)
+- Extract histograms using ffmpeg:
+  ```
+  ./ffmpeg -i reference.jpg -vf "histogram=mode=levels:width=1280:height=720" -frames:v 1 histogram.png
+  ```
+- Compute numerical characteristics:
+  - Shadow density: percentage of pixels below 15% luminance
+  - Highlight density: percentage of pixels above 85% luminance
+  - Midtone center: weighted average luminance of pixels between 15-85%
+  - Color temperature estimate: ratio of blue channel energy to red channel energy
+  - Per-channel gamma curves: R, G, B response curves fitted from histogram data
+
+**Source footage analysis** applies the same Path B numerical analysis to each clip in the sequence.
+
+#### Stage 2: Characterization
+
+Convert raw analysis data into a structured color profile:
+
+```python
+@dataclass
+class ColorProfile:
+    """Describes the color characteristics of an image or clip."""
+
+    # Tonal distribution
+    shadows_density: float          # 0.0-1.0, percentage of pixels in shadow range
+    midtones_center: float          # 0.0-1.0, center of mass of midtone range
+    highlights_density: float       # 0.0-1.0, percentage of pixels in highlight range
+    contrast_ratio: float           # shadows_density / highlights_density
+    dynamic_range_stops: float      # Estimated stops of dynamic range in the image
+
+    # Color balance (per tonal range)
+    shadow_hue: float               # 0-360 degrees, dominant hue in shadows
+    shadow_saturation: float        # 0.0-1.0
+    midtone_hue: float
+    midtone_saturation: float
+    highlight_hue: float
+    highlight_saturation: float
+
+    # Overall characteristics
+    color_temperature_kelvin: int   # Estimated CCT (2000-12000K)
+    tint: float                     # Green-magenta axis (-1.0 to 1.0)
+    overall_saturation: float       # 0.0-2.0 (1.0 = neutral)
+
+    # Per-channel response curves (sampled at 17 points, 0.0-1.0)
+    red_curve: list[float]          # Input -> output mapping for red channel
+    green_curve: list[float]
+    blue_curve: list[float]
+
+    # AI-derived qualitative descriptors
+    mood: str                       # "warm", "cold", "moody", "bright", "cinematic", etc.
+    palette_description: str        # "teal and orange", "desaturated earth tones", etc.
+    grade_style: str                # "film emulation", "digital clean", "cross-processed", etc.
+
+
+@dataclass
+class ColorCorrection:
+    """Per-clip color correction parameters."""
+
+    clip_id: str                    # Sequence clip ID
+    source_path: str                # For reference
+
+    # ASC CDL parameters (portable across all NLEs and DI systems)
+    slope: tuple[float, float, float]       # R, G, B multipliers
+    offset: tuple[float, float, float]      # R, G, B offsets
+    power: tuple[float, float, float]       # R, G, B gamma
+    saturation: float                        # Global saturation multiplier
+
+    # Extended parameters (for NLEs that support them)
+    exposure: float                 # Stops of exposure adjustment
+    contrast: float                 # -100 to 100
+    temperature: float              # Kelvin delta from source
+    tint: float                     # Green-magenta delta
+
+    # Lift/Gamma/Gain (3-way color corrector)
+    lift: tuple[float, float, float]        # Shadow color adjustment (R, G, B)
+    gamma: tuple[float, float, float]       # Midtone color adjustment
+    gain: tuple[float, float, float]        # Highlight color adjustment
+
+    # Curve adjustments (if simple parameters aren't sufficient)
+    luma_curve: list[tuple[float, float]] | None     # Control points for luminance curve
+    red_curve: list[tuple[float, float]] | None
+    green_curve: list[tuple[float, float]] | None
+    blue_curve: list[tuple[float, float]] | None
+
+    # Metadata
+    match_confidence: float         # 0.0-1.0, how well this correction matches the target
+    notes: str                      # Human-readable description of what the correction does
+```
+
+#### Stage 3: Correction Generation
+
+Given a source ColorProfile and a target ColorProfile (from the reference), compute the correction that transforms source to target.
+
+**CDL Generation (primary output):**
+
+The ASC CDL (American Society of Cinematographers Color Decision List) is the universal color correction interchange format. Every NLE, color grading system, and DI tool supports it.
+
+```
+SOPNode: Output = (Input * Slope + Offset) ^ Power
+SatNode: Saturation multiplier applied after SOP
+```
+
+Computing CDL from profiles:
+1. **Slope**: `target_channel_mean / source_channel_mean` for each R, G, B channel. Handles overall color balance.
+2. **Offset**: After slope, `target_shadow_value - (source_shadow_value * slope)` for each channel. Lifts or lowers the shadows.
+3. **Power**: Fitted to match the midtone response. `power = log(target_mid) / log(source_mid * slope + offset)` for each channel.
+4. **Saturation**: `target_overall_saturation / source_overall_saturation`
+
+CDL output format:
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<ColorDecisionList xmlns="urn:ASC:CDL:v1.01">
+  <ColorDecision>
+    <ColorCorrection id="clip_001">
+      <SOPNode>
+        <Slope>1.1 0.95 0.85</Slope>
+        <Offset>0.02 -0.01 -0.03</Offset>
+        <Power>0.95 1.0 1.1</Power>
+      </SOPNode>
+      <SatNode><Saturation>1.15</Saturation></SatNode>
+    </ColorCorrection>
+  </ColorDecision>
+  <ColorDecision>
+    <ColorCorrection id="clip_002">
+      <SOPNode>
+        <Slope>1.05 0.98 0.88</Slope>
+        <Offset>0.01 -0.005 -0.02</Offset>
+        <Power>0.97 1.0 1.08</Power>
+      </SOPNode>
+      <SatNode><Saturation>1.12</Saturation></SatNode>
+    </ColorCorrection>
+  </ColorDecision>
+</ColorDecisionList>
+```
+
+**3D LUT Generation (for complex looks):**
+
+When CDL parameters cannot adequately represent the target look (e.g., cross-processing, film emulation, selective color shifts), generate a 3D LUT.
+
+3D LUT format (.cube):
+```
+TITLE "Reference Match - Moody Teal Orange"
+LUT_3D_SIZE 33
+
+# Domain
+DOMAIN_MIN 0.0 0.0 0.0
+DOMAIN_MAX 1.0 1.0 1.0
+
+# 3D LUT data (33x33x33 = 35,937 entries)
+# Each line: R_out G_out B_out (for the corresponding input R G B grid point)
+0.000000 0.000000 0.000000
+0.003906 0.000000 0.000000
+...
+```
+
+LUT generation approach:
+1. Build a 33x33x33 identity LUT (each grid point maps to itself)
+2. Apply the computed CDL transform to each grid point
+3. Apply additional per-channel curve adjustments for the non-linear parts of the look
+4. If the reference has selective color shifts (e.g., "teal in shadows, orange in highlights"), apply hue-dependent corrections to the relevant luminance range grid points
+5. Write the transformed grid as a .cube file
+
+Generating the LUT via ffmpeg (for verification):
+```
+./ffmpeg -f lavfi -i "smptebars=size=1920x1080:duration=1" \
+  -vf "colorbalance=rs=0.1:gm=-0.05:bh=-0.1,eq=contrast=1.1:brightness=0.02:saturation=1.15,curves=m='0/0 0.25/0.2 0.5/0.55 0.75/0.85 1/1'" \
+  -frames:v 1 reference_match.png
+```
+
+#### Stage 4: Verification
+
+After generating corrections, verify the match quality:
+
+1. For each corrected clip, render a verification frame using `sequence-render-frames`
+2. If using a LUT, apply via ffmpeg: `./ffmpeg -i source_frame.png -vf "lut3d=match_lut.cube" corrected_frame.png`
+3. Analyze the corrected frame's ColorProfile
+4. Compare to the target profile -- compute a match score:
+   - Color temperature delta: < 200K = good, 200-500K = acceptable, > 500K = poor
+   - Contrast ratio delta: < 0.1 = good, 0.1-0.3 = acceptable, > 0.3 = poor
+   - Per-channel mean delta: < 5% = good, 5-10% = acceptable, > 10% = poor
+   - Overall match score: weighted average of components (0.0-1.0)
+5. Present verification frames side-by-side (reference, original, corrected) in the response
+
+### Shot Matching Workflow (No External Reference)
+
+When the goal is internal consistency rather than matching an external reference:
+
+1. Analyze all clips in the sequence using `media-analyze-rgb-adaptive` and `media-analyze-luma-adaptive`
+2. Identify the "median" clip -- the one whose color characteristics are closest to the average of all clips. This becomes the implicit reference.
+3. Alternatively, ask the user: "Which clip has the look you want? I'll match the others to it."
+4. Generate per-clip CDL corrections to match each clip to the reference/median
+5. Apply corrections to the sequence via `sequence-clips-update` color_correction parameters
+6. Render verification frames at cut boundaries to confirm adjacent clips match
+
+### Scene-Based Grading
+
+For sequences with intentional scene changes (different locations, times of day, moods):
+
+1. Detect scene boundaries using `media-analyze-luma-adaptive` (large brightness changes) and `media-analyze-rgb-adaptive` (large color changes)
+2. Group clips by scene
+3. Within each scene, apply shot matching (consistency)
+4. Between scenes, preserve intentional differences
+5. Ask user: "I detected 4 scenes in your sequence. Should they all match, or should each scene have its own look?"
+
+### Mood Board Workflow
+
+When the user provides multiple reference images:
+
+1. Analyze each reference image's ColorProfile
+2. Determine synthesis strategy:
+   - **Average**: Blend all profiles equally -- produces a "middle ground" look
+   - **Dominant**: Weight toward the most saturated/distinctive reference
+   - **Per-range**: Different references for different tonal ranges (e.g., reference A for shadows, reference B for highlights)
+3. Ask user which strategy, or default to average
+4. Generate a single target profile from the synthesis
+5. Proceed with correction generation as normal
+
+### Iterative Refinement
+
+After initial correction, users can request adjustments in natural language:
+
+| User says | System adjusts |
+|-----------|---------------|
+| "warmer" | Increase color temperature by 300K |
+| "cooler" / "colder" | Decrease color temperature by 300K |
+| "more contrast" | Increase contrast by 15 (or steepen S-curve) |
+| "less contrast" / "flatter" | Decrease contrast by 15 (or flatten S-curve) |
+| "more saturated" / "richer" | Increase saturation by 0.15 |
+| "desaturate" / "muted" | Decrease saturation by 0.15 |
+| "lift the shadows" / "brighter shadows" | Increase offset by 0.02 across channels |
+| "crush the blacks" | Decrease offset, increase power |
+| "pull back the highlights" | Decrease gain/slope in highlights |
+| "more teal" | Shift shadow/midtone hue toward 180 degrees |
+| "more orange" | Shift highlight hue toward 30 degrees |
+| "film look" | Raised blacks (offset +0.03), slight desaturation, S-curve contrast |
+| "clean" / "digital" | Neutral offset, full saturation, linear contrast |
+
+Each adjustment is additive to the current correction. The system regenerates the LUT/CDL/parameters and renders a new verification frame.
+
+### Per-NLE Implementation
+
+#### Premiere Pro
+
+**LUT application:**
+- Place the generated `.cube` file in the workspace `renders/luts/` directory
+- When exporting to Premiere via `sequence-export-premiere`, include Lumetri Color effect with the LUT path
+- If editing an existing `.prproj`, add a Lumetri Color effect to each clip via `prproj edit` (if the operation exists) with the LUT reference
+- Alternatively, provide instructions: "Apply the LUT manually: select all clips > Effect Controls > Lumetri Color > Creative > Look > Browse > select `match_lut.cube`"
+
+**CDL application:**
+- Premiere's Lumetri Color panel has direct CDL support: Basic Correction tab maps to CDL parameters
+- Generate Premiere-specific color correction values and document them for the user
+- If `prproj edit` supports setting Lumetri properties, apply directly
+
+**Per-clip color_correction in sequence:**
+- The Wideframe sequence model already supports `color_correction` per clip (exposure, contrast, saturation, temperature, tint)
+- Set these values via `sequence-clips-update` before exporting to Premiere
+- These map to Lumetri Basic Correction parameters in the exported .prproj
+
+#### DaVinci Resolve
+
+Resolve is the premier color grading NLE. Integration is richest here:
+
+**PowerGrade/Still:**
+- Generate a PowerGrade (.dpx still + node graph) that Resolve can import directly
+- The PowerGrade captures the full correction as a node tree
+
+**CDL import:**
+- Resolve natively imports ASC CDL files
+- Apply per-clip via the Color page: right-click clip > Apply CDL
+
+**LUT application:**
+- Place `.cube` files in Resolve's LUT directory (`/Library/Application Support/Blackmagic Design/DaVinci Resolve/LUT/`)
+- Apply via the Color page node tree: add a Corrector node > 3D LUT
+
+**API-based grading (when Resolve is running):**
+```python
+timeline = project.GetCurrentTimeline()
+for i in range(1, timeline.GetItemListInTrack("video", 1) + 1):
+    clip = timeline.GetItemInTrack("video", 1, i)
+    # Set primary corrector values
+    clip.SetCDL({
+        "NodeIndex": 1,
+        "Slope": "1.1 0.95 0.85",
+        "Offset": "0.02 -0.01 -0.03",
+        "Power": "0.95 1.0 1.1",
+        "Saturation": "1.15"
+    })
+```
+
+**Scene-based grading in Resolve:**
+- Use Resolve's timeline markers to delineate scenes
+- Apply group grades per scene (Resolve's native grouping)
+
+#### Final Cut Pro
+
+**LUT via FCPXML:**
+- FCP supports Custom LUT effects
+- In FCPXML, LUTs are applied via the `<filter-video>` element referencing a Custom LUT:
+  ```xml
+  <filter-video ref="r42" name="Custom LUT">
+    <param name="LUT" value="/path/to/match_lut.cube"/>
+  </filter-video>
+  ```
+- Generate FCPXML with LUT references for user import
+
+**Color Board via FCPXML:**
+- FCP's Color Board parameters can be set in FCPXML:
+  ```xml
+  <adjust-colorConform>
+    <param name="color" key="9999/10201/10202/2/10013" value="0.1"/>  <!-- Color adjustment -->
+    <param name="saturation" key="9999/10201/10204/2/10013" value="1.15"/>
+    <param name="exposure" key="9999/10201/10203/2/10013" value="0.02"/>
+  </adjust-colorConform>
+  ```
+- This is fragile -- FCP's internal parameter keys can change between versions
+
+Note: As with other FCP features, this is on the roadmap. LUT generation is NLE-agnostic; the `.cube` file works in any NLE. The FCPXML-specific integration would come with broader FCP support.
+
+### Limitations and Expectations
+
+1. **Starting point, not final grade.** The system produces a "70% grade" -- close enough that a colorist (or the user with manual tweaking) can finish quickly. Set this expectation explicitly when presenting results.
+
+2. **Log footage requires base conversion.** Camera LOG footage (S-Log, C-Log, Log-C, REDLogFilm) must be converted to Rec.709 (or the target color space) before color matching makes sense. The system should detect LOG footage by analyzing the histogram (very flat, narrow range) and recommend applying the camera manufacturer's base LUT first.
+
+3. **Garbage in, garbage out.** Very different source footage (e.g., matching iPhone footage to ARRI Alexa) will produce approximate results at best. The system should detect large source-to-reference gaps and warn: "Your source footage has very different characteristics from the reference. The match will be approximate -- you may want to grade manually for best results."
+
+4. **No selective color correction.** The system generates global corrections (applied uniformly across the frame). It cannot do window-based corrections (e.g., "make only the sky more blue" or "warm up only the skin tones"). These require per-pixel masking that's NLE-specific.
+
+5. **HDR considerations.** When source or reference is HDR (Rec.2020/PQ/HLG), the LUT pipeline must operate in the correct color space. The system should detect HDR metadata and adjust accordingly -- or warn and default to SDR processing.
+
+6. **Temporal consistency.** A single-frame analysis may not capture the full range of a clip (bright and dark sections within one shot). For clips with significant brightness variation, analyze multiple frames and use the median profile.
+
+### Data Model for Generated Artifacts
+
+```python
+@dataclass
+class ColorMatchSession:
+    """Top-level container for a color matching operation."""
+
+    id: str
+    workspace_id: str
+    sequence_id: str | None
+
+    # Reference
+    reference_type: str              # "image", "clip", "mood_board"
+    reference_paths: list[str]       # Source reference files
+    reference_profile: ColorProfile
+
+    # Source clips
+    source_profiles: dict[str, ColorProfile]  # clip_id -> profile
+
+    # Generated corrections
+    corrections: dict[str, ColorCorrection]   # clip_id -> correction
+
+    # Generated artifacts
+    lut_path: str | None             # Path to generated .cube file
+    cdl_path: str | None             # Path to generated .cdl file
+
+    # Match quality
+    overall_match_score: float       # 0.0-1.0
+    per_clip_scores: dict[str, float]
+
+    # Iteration history
+    adjustments: list[dict]          # [{prompt: "warmer", delta: {...}, timestamp: ...}]
+
+    created_at: datetime
+    updated_at: datetime
+```
+
+
+---
+
+
+## Feature: Revision History and Version Control
+
+Git-like version control for sequences. Every edit creates a checkpoint. Users can branch, diff, and roll back sequences. Visual diff shows what changed between versions. This provides safety (undo any mistake), collaboration context (what changed and why), and creative exploration (branch to try alternatives without destroying the current version).
+
+### Problem Statement
+
+Video editing is inherently iterative. Editors try things, undo, try again. Client feedback requires going back to previous versions. Creative exploration means branching into alternatives. Yet current tools provide minimal undo support:
+
+- **NLE undo history** is session-scoped -- close the project, lose all undo history
+- **"Save As" versioning** (project_v1, project_v2, project_v3) creates filename chaos and doesn't track what changed between versions
+- **No branching** -- to try an alternative edit, you duplicate the entire project and lose the connection between versions
+- **No diffing** -- comparing two versions means opening them side by side and scrubbing through, trying to spot differences
+
+The Revision History system solves all of these by operating at the abstract timeline model layer (Wideframe sequences), providing automatic checkpointing, named branches, structural diffs, and instant rollback -- all transparent to the user's NLE workflow.
+
+### Core Capabilities
+
+1. **Auto-checkpoint**: Every agent operation that modifies a sequence creates a checkpoint before executing. The user never loses work.
+2. **Manual checkpoint**: User can save a named checkpoint at any time ("approved by client", "before music change", "rough cut locked").
+3. **Branching**: Create a named branch from any checkpoint to explore alternatives without affecting the main timeline.
+4. **Diff**: Structural and visual comparison between any two checkpoints -- what clips were added/removed/modified, what timing changed, what effects were altered.
+5. **Rollback**: Restore a sequence to any previous checkpoint instantly.
+6. **Merge**: Combine changes from two branches when possible, with conflict detection and resolution for incompatible changes.
+7. **Session attribution**: Each checkpoint records who made the change (agent, user, or session ID) and why (operation description).
+
+### Architecture
+
+#### Storage Layout
+
+Each workspace gains a `.wideframe/history/` directory (within the existing `.caldata/` machine-managed area) that stores all version control data for sequences in that workspace.
+
+```
+workspace_root/
+  ├── .caldata/
+  │   └── history/
+  │       ├── index.json                           # Branch heads, global config
+  │       ├── sequences/
+  │       │   └── {sequence_id}/
+  │       │       ├── checkpoints/
+  │       │       │   ├── {checkpoint_id}.json     # Full snapshot or patch
+  │       │       │   ├── {checkpoint_id}.json
+  │       │       │   └── ...
+  │       │       ├── branches.json                # Branch metadata
+  │       │       └── log.json                     # Chronological checkpoint log
+  │       └── gc.lock                              # Garbage collection lock
+  ├── sequences/
+  │   └── my_sequence.wfseq.json                   # Current (HEAD) sequence state
+  └── ...
+```
+
+#### Checkpoint Format
+
+Each checkpoint is either a **full snapshot** or a **delta patch**, determined by its position in the chain.
+
+**Full snapshot checkpoints** are stored at:
+- Every branch head (always up-to-date for fast branch switching)
+- Every 10th checkpoint on a branch (ensures reconstruction never requires more than 9 patch applications)
+- The initial checkpoint of every branch (the "fork point")
+
+**Delta patch checkpoints** use RFC 6902 JSON Patch format, storing only what changed relative to the parent checkpoint. This dramatically reduces storage: a typical "added 3 clips" operation produces a 500-byte patch vs. a 15KB full snapshot.
+
+```json
+{
+  "format": "patch",
+  "parent_id": "abc123...",
+  "operations": [
+    {"op": "add", "path": "/tracks/V1/clips/-", "value": {"id": "clip_047", "source_path": "bins/hooks/sunset.mp4", "start_time_seconds": 45.0, "trim_start_seconds": 2.0, "trim_end_seconds": 8.5}},
+    {"op": "add", "path": "/tracks/V1/clips/-", "value": {"id": "clip_048", "source_path": "bins/b-roll/cityscape.mp4", "start_time_seconds": 51.5, "trim_start_seconds": 0.0, "trim_end_seconds": 4.0}},
+    {"op": "replace", "path": "/tracks/V1/clips/6/trim_end_seconds", "value": 12.5}
+  ]
+}
+```
+
+### Data Model
+
+```python
+@dataclass
+class Checkpoint:
+    """An immutable point-in-time snapshot of a sequence."""
+
+    id: str                          # SHA-256 hash of (parent_id + patch_content + timestamp)
+    sequence_id: str                 # Which sequence this checkpoint belongs to
+    parent_id: str | None            # Previous checkpoint (None for initial)
+    branch: str                      # Branch name: "main", "client_v2", etc.
+
+    # Attribution
+    author: str                      # "agent", "user", or specific session ID
+    session_id: str                  # CalUI session that created this checkpoint
+    timestamp: datetime              # When the checkpoint was created
+
+    # Description
+    description: str                 # Human-readable: "Added 5 clips to V1", "Client approved"
+    operation: str                   # Machine-readable operation type
+    operation_details: dict | None   # Structured details of the operation
+
+    # Content (exactly one of these is populated)
+    snapshot: dict | None            # Full sequence JSON (for full snapshot checkpoints)
+    patch: list[dict] | None         # RFC 6902 JSON Patch operations (for delta checkpoints)
+
+    # Metadata
+    sequence_duration: float         # Duration at this checkpoint (for quick display)
+    clip_count: int                  # Number of clips at this checkpoint
+    track_count: int                 # Number of tracks at this checkpoint
+
+    # Integrity
+    content_hash: str                # SHA-256 of the full sequence state at this checkpoint
+                                     # (computed even for patch checkpoints, for verification)
+
+
+@dataclass
+class Branch:
+    """A named line of development for a sequence."""
+
+    name: str                        # "main", "client_v2", "experiment_fast_cuts"
+    head_checkpoint_id: str          # Current tip of the branch
+    created_from_checkpoint_id: str  # Checkpoint where this branch forked from its parent
+    parent_branch: str | None        # Branch this was forked from (None for "main")
+
+    created_at: datetime
+    created_by: str                  # "agent" or "user"
+    description: str                 # "Client asked for faster pacing"
+
+    # Status
+    is_active: bool                  # Currently checked out
+    is_merged: bool                  # Has been merged back into parent
+    merged_at: datetime | None
+    merged_into: str | None          # Branch name it was merged into
+
+
+@dataclass
+class SequenceHistory:
+    """Top-level version control state for a single sequence."""
+
+    sequence_id: str
+    sequence_name: str
+
+    branches: dict[str, Branch]      # name -> Branch
+    active_branch: str               # Currently checked out branch name
+
+    # Quick access
+    total_checkpoints: int
+    oldest_checkpoint: datetime
+    newest_checkpoint: datetime
+
+    # Configuration
+    auto_checkpoint_enabled: bool    # Default: True
+    max_checkpoints: int | None      # None = unlimited (default)
+
+
+@dataclass
+class HistoryIndex:
+    """Global index across all sequences in a workspace."""
+
+    workspace_id: str
+    sequences: dict[str, SequenceHistory]  # sequence_id -> SequenceHistory
+
+    # Workspace-level settings
+    auto_checkpoint_default: bool    # Default for new sequences
+    retention_policy: str            # "keep_all", "keep_30_days", "keep_100"
+```
+
+### Operations
+
+#### Auto-Checkpoint (Transparent)
+
+Every `sequence-clips-add`, `sequence-clips-update`, `sequence-clips-remove`, `sequence-transitions-add`, `sequence-captions-add`, `sequence-text-overlays-add`, and similar mutation operations automatically creates a checkpoint before executing.
+
+Implementation flow:
+1. Agent calls `sequence-clips-add` (or any mutating operation)
+2. The system reads the current sequence JSON
+3. Creates a checkpoint with the pre-mutation state
+4. Applies the mutation
+5. Updates the branch head to the new checkpoint
+6. Returns the normal operation result (no extra output to the user)
+
+The auto-checkpoint is invisible to the user during normal operation. They only interact with it when they want to undo or review history.
+
+Checkpoint description is auto-generated from the operation:
+- `sequence-clips-add` with 3 clips -> "Added 3 clips to V1 (sunset.mp4, cityscape.mp4, crowd.mp4)"
+- `sequence-clips-remove` with 1 clip -> "Removed clip from V2 (old_intro.mp4)"
+- `sequence-clips-update` modifying trim -> "Updated trim points on 2 clips (clip_007, clip_012)"
+- `sequence-transitions-add` -> "Added 4 cross-dissolve transitions on V1"
+- `sequence-captions-add` -> "Added 12 captions (subtitle track)"
+
+#### Manual Checkpoint
+
+User says: "Save a checkpoint" or "Mark this version"
+
+1. Agent reads current sequence state
+2. Creates a checkpoint with the user's description (or prompts for one)
+3. Confirms: "Saved checkpoint 'rough cut approved' on branch 'main' (checkpoint #47)"
+
+Manual checkpoints are always full snapshots (not deltas) for fast retrieval and clarity.
+
+#### Browse History
+
+User says: "Show me the history" or "What changes have been made?"
+
+Display format:
+```
+Sequence: "Brand Campaign - 30s"
+Branch: main (active)
+
+ #52  [now]       Agent    Added B-roll overlay on V2 (3 clips)
+ #51  [2 min ago] Agent    Adjusted timing on intro clips (-0.5s)
+ #50  [5 min ago] Agent    Added background music on A2
+ #49  [8 min ago] User     Checkpoint: "rough cut approved by client"    *
+ #48  [12 min]    Agent    Removed duplicate take from V1
+ #47  [15 min]    Agent    Added captions (32 subtitles)
+ #46  [20 min]    Agent    Built initial rough cut (18 clips)
+ ...
+
+Branches:
+  * main          (#52, active)
+    client_v2     (#38, forked from main #35)
+    fast_pacing   (#29, forked from main #28, merged into main #40)
+
+* = manual checkpoint
+```
+
+#### Branching
+
+User says: "Create a branch called 'client_v2'" or "Let's try an alternative version"
+
+1. Agent creates a new Branch from the current HEAD checkpoint
+2. The new branch becomes active (subsequent edits go to this branch)
+3. The original branch is preserved at its current state
+
+```
+main:       1 -- 2 -- 3 -- 4 -- 5 (head)
+                            \
+client_v2:                   4 -- 6 -- 7 (head, active)
+```
+
+Switching branches:
+- User says "Switch to main" or "Go back to the main version"
+- Agent loads the HEAD snapshot of the target branch
+- Writes it to the sequence JSON file
+- Updates the active branch pointer
+- Confirms: "Switched to branch 'main' (checkpoint #52, 'Added B-roll overlay')"
+
+#### Diff
+
+User says: "What changed since the rough cut?" or "Compare this to the client_v2 branch"
+
+The diff system operates on sequence JSON structure, producing both machine-readable and human-readable output.
+
+**Structural diff algorithm:**
+
+1. Reconstruct full sequence JSON at both checkpoint states
+2. Compare clip lists: identify added, removed, and modified clips by clip ID
+3. For modified clips, compare each property and report changes
+4. Compare track lists, caption lists, marker lists, transition lists similarly
+5. Compute aggregate statistics (duration change, clip count change)
+
+**Textual diff output:**
+
+```
+Diff: #49 ("rough cut approved") -> #52 (current)
+Branch: main
+
+Timeline duration: 28.5s -> 34.2s (+5.7s)
+Clip count: 18 -> 22 (+4)
+Track count: 4 -> 4 (unchanged)
+
+CLIPS:
+  + V2 @ 12.0s:  sunset.mp4 [2.0s - 8.5s] (6.5s)         -- added
+  + V2 @ 18.5s:  cityscape.mp4 [0.0s - 4.0s] (4.0s)       -- added
+  + V2 @ 22.5s:  crowd.mp4 [1.0s - 3.5s] (2.5s)            -- added
+  ~ V1 clip_007: trim_end 15.0s -> 14.5s (-0.5s)            -- modified
+  ~ V1 clip_012: start_time 22.0s -> 21.5s (-0.5s)          -- modified
+  - V1 @ 8.0s:   duplicate_take.mp4 [0.0s - 5.0s]           -- removed
+
+AUDIO:
+  + A2 @ 0.0s:   background_music.mp3 [0.0s - 34.2s] (34.2s)  -- added
+    volume: -12.0 dB
+
+TRANSITIONS:
+  + V1 clip_003 -> clip_004: cross-dissolve (0.5s)
+  + V1 clip_008 -> clip_009: cross-dissolve (0.5s)
+
+CAPTIONS:
+  + 32 captions added (subtitle track)
+
+MARKERS:
+  no changes
+```
+
+**Visual diff output (for the UI):**
+
+The system generates comparison data that the UI renders as a visual timeline diff:
+- Two timeline strips (before/after) aligned vertically
+- Color-coded regions: green = added, red = removed, yellow = modified, gray = unchanged
+- Connecting lines between clips that exist in both versions but moved
+- Duration indicators showing extension/contraction of clips
+
+The data format for the UI:
+```json
+{
+  "diff_type": "visual",
+  "before_checkpoint": "#49",
+  "after_checkpoint": "#52",
+  "before_duration": 28.5,
+  "after_duration": 34.2,
+  "regions": [
+    {"track": "V1", "type": "unchanged", "start": 0, "end": 8.0},
+    {"track": "V1", "type": "removed", "start": 8.0, "end": 13.0, "clip": "duplicate_take.mp4"},
+    {"track": "V1", "type": "modified", "start": 13.0, "end": 14.5, "change": "trim shortened by 0.5s"},
+    {"track": "V2", "type": "added", "start": 12.0, "end": 18.5, "clip": "sunset.mp4"},
+    {"track": "V2", "type": "added", "start": 18.5, "end": 22.5, "clip": "cityscape.mp4"},
+    {"track": "V2", "type": "added", "start": 22.5, "end": 25.0, "clip": "crowd.mp4"},
+    {"track": "A2", "type": "added", "start": 0, "end": 34.2, "clip": "background_music.mp3"}
+  ]
+}
+```
+
+#### Rollback
+
+User says: "Go back to the rough cut version" or "Undo the last 3 changes" or "Restore checkpoint #49"
+
+Rollback is non-destructive -- it creates a new checkpoint that contains the old state, rather than deleting the intermediate history.
+
+Implementation:
+1. Identify the target checkpoint (by ID, description search, or relative position)
+2. Reconstruct the full sequence state at that checkpoint
+3. Confirm with user: "Roll back to #49 ('rough cut approved')? This will undo 3 changes (B-roll additions, timing adjustments, music addition). Your current version will be preserved in history."
+4. Create a new checkpoint: "Rolled back to #49 ('rough cut approved')"
+5. Write the restored state to the sequence JSON file
+6. Update branch head
+
+The history now looks like:
+```
+#49  rough cut approved
+#50  Added background music
+#51  Adjusted timing
+#52  Added B-roll overlay
+#53  Rolled back to #49 ('rough cut approved')  <-- new HEAD
+```
+
+The user can still access #50, #51, #52 by browsing history. Nothing is deleted.
+
+#### Merge
+
+Merging combines changes from two branches. This is the most complex operation.
+
+**Merge algorithm:**
+
+1. Find the common ancestor (the checkpoint where the branches diverged)
+2. Compute the diff from ancestor to branch A (the target/receiving branch)
+3. Compute the diff from ancestor to branch B (the source/incoming branch)
+4. Classify each change:
+   - **Non-conflicting**: Changes touch different clips, tracks, or properties. Apply both.
+   - **Conflicting**: Both branches modified the same clip property, or one branch deleted a clip the other modified.
+5. Apply non-conflicting changes automatically
+6. Present conflicts to user for resolution
+
+**Conflict detection matrix:**
+
+| Branch A action | Branch B action | Result |
+|-----------------|-----------------|--------|
+| Add clip X | Add clip Y | No conflict -- add both (adjust positions if overlapping) |
+| Add clip X | (no change) | No conflict -- add clip X |
+| Remove clip Z | (no change) | No conflict -- remove clip Z |
+| Remove clip Z | Modify clip Z | CONFLICT -- one branch deleted what the other edited |
+| Modify clip Z property P | (no change to Z) | No conflict -- apply modification |
+| Modify clip Z property P | Modify clip Z property P | CONFLICT -- both changed same property |
+| Modify clip Z property P | Modify clip Z property Q | No conflict -- different properties, apply both |
+| Add transition A-B | Remove clip A | CONFLICT -- transition references deleted clip |
+| Add caption at T | Add different caption at T | CONFLICT -- overlapping captions |
+
+**Conflict resolution UI:**
+
+For each conflict, present both versions and ask the user to choose:
+
+```
+CONFLICT 1: clip_007 (interview.mp4) trim_end_seconds
+  Branch 'main':     14.5s  (shortened by 0.5s from original 15.0s)
+  Branch 'client_v2': 16.0s (extended by 1.0s from original 15.0s)
+
+  Options:
+  1. Keep 'main' version (14.5s)
+  2. Keep 'client_v2' version (16.0s)
+  3. Use a custom value
+
+CONFLICT 2: clip_012 (b-roll.mp4) was removed in 'main' but modified in 'client_v2'
+  Branch 'main':     clip removed
+  Branch 'client_v2': clip moved to 18.0s, trim changed
+
+  Options:
+  1. Keep removed (follow 'main')
+  2. Keep modified clip (follow 'client_v2')
+```
+
+After resolving all conflicts, create a merge checkpoint that records:
+- Which branches were merged
+- How each conflict was resolved
+- The complete post-merge sequence state
+
+### Per-NLE Implementation
+
+Version control operates entirely at the abstract model layer -- it is NLE-agnostic by design. The sequence JSON is the versioned artifact, not the NLE project file.
+
+**When the user rolls back or switches branches:**
+1. The system restores the sequence JSON to the target state
+2. If the user needs the change reflected in their NLE project:
+   - **Premiere**: Re-export via `sequence-export-premiere` to regenerate the .prproj from the restored sequence
+   - **Resolve**: Re-export via FCPXML and reimport
+   - **FCP**: Re-export via FCPXML and reimport
+3. The NLE-specific export is always a derived artifact from the canonical sequence JSON
+
+**Why not version the .prproj directly?**
+- .prproj files are compressed XML, 10-100MB each -- too large for per-checkpoint snapshots
+- .prproj internal structure doesn't support meaningful structural diffs (object IDs change on re-export)
+- The abstract model captures editorial intent; the .prproj is a serialization detail
+- Regenerating .prproj from sequence JSON is fast and deterministic
+
+### Garbage Collection and Retention
+
+Over long editing sessions, checkpoint history can grow large. The system supports configurable retention policies:
+
+**Retention policies:**
+- `keep_all` (default): Never delete checkpoints. Storage is cheap; history is valuable.
+- `keep_30_days`: Delete checkpoints older than 30 days, except manual checkpoints (those are always kept)
+- `keep_100`: Keep the most recent 100 checkpoints per branch, plus all manual checkpoints
+- `keep_branches`: Keep all branch heads and fork points; compact intermediate auto-checkpoints on merged branches
+
+**Garbage collection process:**
+1. Acquire GC lock (`.wideframe/history/gc.lock`)
+2. Identify checkpoints eligible for deletion per retention policy
+3. Ensure no full-snapshot dependency chains are broken (if deleting a full snapshot, reconstruct and store a new full snapshot for the nearest dependent)
+4. Delete eligible checkpoints
+5. Compact delta chains (if a chain of patches exceeds 10 without a full snapshot, create a new full snapshot)
+6. Release GC lock
+
+GC runs automatically when checkpoint count exceeds 200 per sequence, or can be triggered manually.
+
+### Storage and Performance Analysis
+
+**Checkpoint sizes (measured from real sequence data):**
+
+| Checkpoint Type | Typical Size | Notes |
+|----------------|-------------|-------|
+| Full snapshot (simple sequence, 10 clips) | 5-10 KB | Base JSON with clip properties |
+| Full snapshot (complex sequence, 100 clips, captions) | 30-80 KB | Larger clips array, caption data |
+| Delta patch (add 1-3 clips) | 500 B - 2 KB | Small JSON Patch array |
+| Delta patch (modify trim on 5 clips) | 300 B - 1 KB | Replace operations only |
+| Delta patch (add 50 captions) | 5-15 KB | Large add operations for caption data |
+| Delta patch (structural change, reorder tracks) | 2-5 KB | Multiple replace operations |
+
+**Storage projections:**
+
+| Editing intensity | Checkpoints/hour | Storage/hour | Storage/day (8h) |
+|-------------------|-------------------|-------------|-------------------|
+| Light (occasional tweaks) | 5-10 | 15-30 KB | 120-240 KB |
+| Normal (active editing) | 20-40 | 50-100 KB | 400-800 KB |
+| Heavy (rapid iteration) | 60-100 | 100-200 KB | 800 KB - 1.6 MB |
+| Extreme (batch operations) | 100+ | 200-500 KB | 1.6-4 MB |
+
+With delta compression, even months of intensive editing stay under 100 MB per sequence. Storage is not a practical concern.
+
+**Performance targets:**
+
+| Operation | Target Latency | Implementation |
+|-----------|---------------|----------------|
+| Auto-checkpoint (during mutation) | < 50ms | Write current state to checkpoint file before mutation |
+| Browse history (list checkpoints) | < 10ms | Read from in-memory index (loaded on workspace open) |
+| Reconstruct state at checkpoint | < 200ms | Apply up to 9 patches from nearest full snapshot |
+| Switch branch | < 300ms | Reconstruct HEAD state + write to sequence file |
+| Diff two checkpoints | < 500ms | Reconstruct both states + structural comparison |
+| Rollback | < 300ms | Reconstruct target state + write + create new checkpoint |
+| Merge (no conflicts) | < 1s | Three-way diff + merge + write + create checkpoint |
+| Merge (with conflicts) | User-paced | Conflict resolution is interactive |
+
+**Reconstruction algorithm (for delta checkpoints):**
+
+```
+function reconstruct(checkpoint_id):
+    chain = []
+    current = get_checkpoint(checkpoint_id)
+
+    # Walk back to the nearest full snapshot
+    while current.snapshot is None:
+        chain.append(current.patch)
+        current = get_checkpoint(current.parent_id)
+
+    # Start from the full snapshot
+    state = deep_copy(current.snapshot)
+
+    # Apply patches in forward order
+    for patch in reversed(chain):
+        state = apply_json_patch(state, patch)
+
+    # Verify integrity
+    assert sha256(state) == get_checkpoint(checkpoint_id).content_hash
+
+    return state
+```
+
+Worst case: 9 patch applications (since full snapshots are stored every 10th checkpoint). Each patch application is O(n) where n is the number of operations in the patch. In practice, most patches have 1-10 operations, making reconstruction near-instant.
+
+### Edge Cases
+
+#### Concurrent Sessions
+
+If two sessions (e.g., two browser tabs, or agent + manual edit) modify the same sequence simultaneously:
+
+- Each session works from its own read of the current state
+- The second write detects that the sequence file changed since it was read (compare content_hash)
+- It creates a divergent checkpoint (effectively an automatic branch)
+- The user is notified: "Another session modified this sequence while you were editing. I've preserved both versions. Would you like to merge them?"
+
+#### Very Large Sequences
+
+For sequences with 500+ clips and extensive caption tracks:
+- Full snapshots can reach 200-500 KB
+- Delta compression becomes critical -- patches are typically 100x smaller than full snapshots
+- The full-snapshot interval (every 10th) can be increased to every 20th for large sequences
+- Reconstruction time remains sub-second even with 19 patches to apply
+
+#### Checkpoint During Batch Operations
+
+When the agent performs a multi-step operation (e.g., "build a 2-minute sequence from 15 clips" requires 15 `sequence-clips-add` calls):
+- Each individual call creates its own auto-checkpoint
+- This produces a burst of 15 checkpoints that the user doesn't need to see individually
+- The system groups these into a "compound operation" with a single user-facing description: "Built 2-minute sequence (15 clips added to V1)"
+- Individual checkpoints within the compound are still accessible but collapsed in the history view
+
+Implementation: The agent opens a "compound checkpoint" context before the batch, which suppresses per-operation checkpoints and creates a single compound checkpoint when the context closes.
+
+```python
+# Pseudo-code for compound checkpointing
+with compound_checkpoint("Built 2-minute rough cut"):
+    sequence_clips_add(clip_1)   # no individual checkpoint
+    sequence_clips_add(clip_2)   # no individual checkpoint
+    ...
+    sequence_clips_add(clip_15)  # no individual checkpoint
+# Single checkpoint created here with full before/after diff
+```
+
+#### Orphaned Branches
+
+Branches that were created for experimentation and never merged:
+- Remain in the history until explicitly deleted or GC'd
+- Branch list UI shows "stale" branches (no activity for 7+ days) with option to archive or delete
+- Deleting a branch removes its checkpoints but preserves any that are ancestors of other branches
+
+#### Workspace Migration
+
+When a workspace is moved, copied, or shared:
+- History travels with the workspace (it's stored inside `.caldata/`)
+- Checkpoint content hashes allow integrity verification after migration
+- If sequence files are modified outside the version control system (e.g., manual JSON edit), the next checkpoint detects the discrepancy and creates a "manual edit detected" checkpoint with the modified state
+
+#### Sequence Deletion and Recreation
+
+If a sequence is deleted and a new sequence is created with the same name:
+- The old sequence's history is preserved (keyed by sequence_id, not name)
+- The new sequence starts fresh history
+- The user can still browse the old sequence's history by ID
+- A "deleted sequences" view shows sequences with history but no current file
+## Feature: Client Review Portal
+
+Generate a shareable review link from any sequence. Clients watch a watermarked preview, leave timestamped comments, draw annotations on frames, and approve or reject the cut. All feedback syncs back to the editor's NLE timeline as colored markers. No client account or login is required — the link is the access credential.
+
+### Why This Matters
+
+Client review is one of the most friction-heavy parts of post-production. Editors render an MP4 or ProRes file, upload it to a file sharing service, write an email asking for feedback, and then receive an unstructured response like "the part around the middle where the guy walks in — can you change that?" The editor spends time decoding the note, scrubbing through the timeline to find the referenced moment, and manually creating markers. This happens for every revision round, across every client, for every project.
+
+The review portal collapses this loop into a single interaction: the editor says "send for review," the client comments at specific timestamps, and those comments appear as markers on the editor's timeline. No file sharing, no email chains, no timestamp guesswork.
+
+---
+
+### Core Capabilities
+
+1. **One-click review link generation**: From any sequence in any NLE, generate a shareable URL with a single command or button click. The agent handles rendering, uploading, and link creation automatically.
+2. **Watermarked preview rendering**: A lower-resolution, watermarked version of the sequence is rendered for review. The watermark protects unreleased content while remaining unobtrusive enough for meaningful creative review.
+3. **Timestamped comments**: Clients click anywhere on the video timeline and type a comment. The comment is anchored to that exact timecode and displayed as a pin on the scrub bar.
+4. **Drawing annotations**: Clients can draw directly on any frame — circles, arrows, rectangles, freehand strokes, and text labels — to indicate specific areas of the frame that need attention (e.g., "crop tighter here," "logo is cut off," "color looks off in this region").
+5. **Approval workflow**: After reviewing, the client submits an overall decision: Approved, Needs Changes, or Rejected. Each decision includes an optional text note explaining the rationale.
+6. **Comment-to-marker sync**: Every client comment syncs back to the editor's backend, which creates timeline markers at the corresponding timecodes in the active NLE. The editor sees all feedback directly on their timeline without switching applications.
+7. **Version threading**: Multiple review rounds are tracked as versions. Clients can compare the current version against previous versions side-by-side. The editor sees which comments were addressed and which are new.
+8. **Multi-reviewer support**: A single review link can be shared with multiple stakeholders. Each reviewer's comments are attributed separately. The editor sees who said what.
+
+---
+
+### Architecture
+
+The review portal introduces three new components into the existing architecture:
+
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│                        Local Backend Server                          │
+│                                                                      │
+│  ┌──────────────┐ ┌──────────────┐ ┌───────────────┐               │
+│  │  Review       │ │  Watermark   │ │  Upload       │               │
+│  │  Manager      │ │  Renderer    │ │  Manager      │               │
+│  │  (link gen,   │ │  (ffmpeg     │ │  (S3, B2, or  │               │
+│  │   comment     │ │   overlay    │ │   configurable │               │
+│  │   sync,       │ │   pipeline)  │ │   provider)   │               │
+│  │   webhook     │ │              │ │               │               │
+│  │   receiver)   │ │              │ │               │               │
+│  └──────────────┘ └──────────────┘ └───────────────┘               │
+│                                                                      │
+│  REST API: POST /review/create, GET /review/{id}/comments,          │
+│            POST /review/{id}/sync-markers                            │
+│  WebSocket: review.comment.new, review.decision.submitted            │
+└───────────────────────┬──────────────────────────────────────────────┘
+                        │
+        ┌───────────────┼───────────────┐
+        │               │               │
+   ┌────▼──────┐   ┌───▼──────┐   ┌───▼──────────┐
+   │ Premiere  │   │ Resolve  │   │ FCP Plugin   │
+   │ Plugin    │   │ Plugin   │   │              │
+   │           │   │          │   │              │
+   │ "Send for │   │ "Send for│   │ "Send for   │
+   │  Review"  │   │  Review" │   │  Review"    │
+   │  button   │   │  button  │   │  button     │
+   └───────────┘   └──────────┘   └──────────────┘
+
+                        │ (HTTPS)
+                        ▼
+        ┌───────────────────────────────┐
+        │  Review Portal (Cloud)        │
+        │                               │
+        │  Static web app (React/Vue)   │
+        │  hosted on CDN                │
+        │                               │
+        │  Video served from S3/B2      │
+        │  Comments stored in backend   │
+        │  (SQLite on user's machine    │
+        │   or optional cloud DB)       │
+        └───────────────────────────────┘
+```
+
+#### Component Responsibilities
+
+**Review Manager** (backend module `core/review_manager.py`):
+- Generates unique review tokens (UUID v4) for each review link
+- Manages review lifecycle: created → shared → in-review → decided
+- Receives incoming comments via webhook or long-poll from the review page
+- Triggers marker creation in the active NLE via the appropriate adapter
+- Tracks review versions and maps comments to specific render versions
+- Stores all review data locally in `~/.wideframe/reviews.db` (SQLite)
+
+**Watermark Renderer** (backend module `core/watermark_renderer.py`):
+- Wraps the existing `sequence-render-final` pipeline with an additional ffmpeg overlay pass
+- Applies configurable watermark text, position, opacity, and optional burned-in timecode
+- Downscales to review resolution (default: 720p) to reduce upload time and bandwidth
+- Outputs H.264 MP4 optimized for web streaming (faststart, AAC audio, 2-pass encoding for quality)
+
+**Upload Manager** (backend module `core/upload_manager.py`):
+- Uploads rendered review video to a configurable cloud storage provider
+- Supported providers: Backblaze B2 (default, cheapest), AWS S3, Google Cloud Storage
+- Generates a signed URL with configurable expiration (default: 30 days)
+- Handles upload progress reporting over WebSocket to the plugin UI
+- Manages storage cleanup: expired review videos are deleted automatically
+
+**Review Portal** (static web application):
+- Single-page application served from a CDN
+- Video player with custom scrub bar showing comment pins
+- Comment entry: click on timeline → type comment → submit
+- Drawing tool: pause video → click "Annotate" → draw on frozen frame → save
+- Decision buttons: Approve / Needs Changes / Reject
+- No login, no account creation — the review token in the URL is the only credential
+- Optional password protection: if enabled, the page prompts for a password before loading
+
+---
+
+### Review Page Design
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│  "Hollow Socks Q1 — Hero Ad"                                   │
+│  Version 3 of 3  |  Sent by: Maya Chen  |  Jan 15, 2027        │
+│  Status: Awaiting Review                                        │
+├─────────────────────────────────────────────────────────────────┤
+│                                                                  │
+│  ┌────────────────────────────────────────────────────────────┐ │
+│  │                                                            │ │
+│  │                                                            │ │
+│  │                   VIDEO PLAYER                             │ │
+│  │              (watermarked preview)                         │ │
+│  │                                                            │ │
+│  │                                                            │ │
+│  │  [Click anywhere on the video to annotate this frame]      │ │
+│  └────────────────────────────────────────────────────────────┘ │
+│  [Play/Pause] ━━━━━●━━━━━━━━━━━━━━━━━━━ 0:08 / 0:30           │
+│                 ^  ^        ^       ^                            │
+│                 |  |        |       |                            │
+│              comment pins on scrub bar                          │
+│                                                                  │
+│  [+ Add Comment at Current Time]   [Annotate Frame]             │
+│                                                                  │
+├─────────────────────────────────────────────────────────────────┤
+│  COMMENTS (4)                                          [Sort v] │
+│                                                                  │
+│  ┌──────────────────────────────────────────────────────────┐   │
+│  │ [0:03] Sarah M.                               [Reply]   │   │
+│  │ "Love this opening shot — the slow zoom really works."   │   │
+│  └──────────────────────────────────────────────────────────┘   │
+│  ┌──────────────────────────────────────────────────────────┐   │
+│  │ [0:08] James K.                        [Reply] [+Annot] │   │
+│  │ "Can we try different B-roll here? The warehouse shot    │   │
+│  │  feels too industrial for the brand."                    │   │
+│  │  [Drawing annotation attached — click to view]           │   │
+│  └──────────────────────────────────────────────────────────┘   │
+│  ┌──────────────────────────────────────────────────────────┐   │
+│  │ [0:15] Sarah M.                                [Reply]   │   │
+│  │ "Text is too small for mobile — needs to be 2x size."   │   │
+│  └──────────────────────────────────────────────────────────┘   │
+│  ┌──────────────────────────────────────────────────────────┐   │
+│  │ [0:22] James K.                                [Reply]   │   │
+│  │ "Perfect ending. Ship it."                               │   │
+│  └──────────────────────────────────────────────────────────┘   │
+│                                                                  │
+├─────────────────────────────────────────────────────────────────┤
+│  OVERALL FEEDBACK                                               │
+│  ┌──────────────────────────────────────────────────────────┐   │
+│  │ Great progress! Just the B-roll swap at 0:08 and bigger  │   │
+│  │ lower-third text. Everything else is locked.             │   │
+│  └──────────────────────────────────────────────────────────┘   │
+│                                                                  │
+│  Your name: [Sarah M.           ]                               │
+│                                                                  │
+│  [Approve]     [Needs Changes]     [Reject]                     │
+│                                                                  │
+│  [Compare with previous version (v2)]                           │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+The review page is fully responsive. On mobile devices (where many clients actually review), the layout stacks vertically: video player on top, comments below, decision buttons at the bottom as a sticky footer. The video player uses native HLS/DASH streaming for efficient mobile playback.
+
+---
+
+### Data Model
+
+```python
+@dataclass
+class Review:
+    id: str                           # UUID v4
+    token: str                        # URL-safe token for review link (base62, 22 chars)
+    sequence_id: str                  # Reference to the source sequence
+    sequence_name: str                # Human-readable sequence name at time of creation
+    workspace_id: str                 # Workspace containing the sequence
+    nle: str                          # "premiere", "resolve", "fcp" — originating NLE
+    version: int                      # Review version number (1, 2, 3, ...)
+    parent_review_id: str | None      # Previous version's review ID (for version threading)
+    status: ReviewStatus              # created, rendering, uploading, active, decided, expired
+    decision: ReviewDecision | None   # Set when client submits final decision
+    video_url: str                    # Signed URL to the watermarked preview video
+    video_duration_seconds: float     # Duration of the rendered preview
+    video_resolution: tuple[int, int] # Width x height of the rendered preview
+    password_hash: str | None         # bcrypt hash if password protection is enabled
+    expires_at: datetime              # When the review link stops working
+    download_enabled: bool            # Whether the client can download the video (default: False)
+    created_at: datetime
+    created_by: str                   # Editor name/identifier
+    comments: list[ReviewComment]
+    annotations: list[ReviewAnnotation]
+
+class ReviewStatus(Enum):
+    CREATED = "created"               # Review record created, not yet rendered
+    RENDERING = "rendering"           # Watermarked preview is being rendered
+    UPLOADING = "uploading"           # Rendered video is being uploaded to cloud storage
+    ACTIVE = "active"                 # Review link is live, awaiting client feedback
+    DECIDED = "decided"               # Client has submitted a decision
+    EXPIRED = "expired"               # Review link has expired
+
+@dataclass
+class ReviewComment:
+    id: str                           # UUID v4
+    review_id: str                    # Parent review
+    timestamp_seconds: float          # Timecode in the video where the comment was placed
+    text: str                         # Comment text (max 2000 characters)
+    author_name: str                  # Client-entered name (freeform, not authenticated)
+    author_email: str | None          # Optional email for notification
+    has_annotation: bool              # Whether a drawing annotation is attached
+    annotation_id: str | None         # Reference to associated annotation
+    replies: list[ReviewCommentReply] # Threaded replies under this comment
+    synced_marker_id: str | None      # ID of the marker created in the NLE (None if not yet synced)
+    created_at: datetime
+
+@dataclass
+class ReviewCommentReply:
+    id: str
+    comment_id: str                   # Parent comment
+    text: str
+    author_name: str
+    created_at: datetime
+
+@dataclass
+class ReviewAnnotation:
+    id: str                           # UUID v4
+    review_id: str
+    comment_id: str                   # The comment this annotation belongs to
+    timestamp_seconds: float          # Frame timecode where the drawing was made
+    frame_width: int                  # Width of the frame at time of annotation (for coordinate scaling)
+    frame_height: int                 # Height of the frame at time of annotation
+    elements: list[AnnotationElement] # Drawing primitives
+    thumbnail_path: str | None        # Rendered snapshot of the annotated frame (stored locally)
+
+@dataclass
+class AnnotationElement:
+    type: str                         # "circle", "rectangle", "arrow", "freehand", "text"
+    color: str                        # Hex color, e.g., "#FF3B30"
+    stroke_width: float               # Line width in pixels (relative to frame dimensions)
+    points: list[tuple[float, float]] # Normalized coordinates (0.0-1.0 relative to frame)
+                                      # For "circle": [center, edge_point]
+                                      # For "rectangle": [top_left, bottom_right]
+                                      # For "arrow": [start, end]
+                                      # For "freehand": list of path points
+                                      # For "text": [position] + text in `text_content`
+    text_content: str | None          # Only for type="text"
+    font_size: float | None           # Normalized font size (relative to frame height)
+
+@dataclass
+class ReviewDecision:
+    status: str                       # "approved", "needs_changes", "rejected"
+    notes: str                        # Overall feedback text
+    author_name: str
+    decided_at: datetime
+```
+
+---
+
+### Workflow
+
+#### Happy Path: Editor → Client → Editor
+
+1. **Editor initiates review.** The editor finishes a cut and types "send for review" in the agent chat, or clicks a "Send for Review" button in the plugin's sidebar panel. The agent confirms: "I'll render a watermarked 720p preview and generate a review link. Any password?"
+
+2. **Agent renders watermarked preview.** The backend calls the render pipeline (using the same infrastructure as `sequence-render-final`) with the watermark overlay pass. The render is done at review resolution (720p by default, configurable up to source resolution). The agent reports progress: "Rendering preview... 45% complete."
+
+3. **Agent uploads to cloud storage.** The rendered video is uploaded to the configured storage provider (Backblaze B2 by default). A signed URL with the configured expiration is generated. The agent reports: "Uploading... done."
+
+4. **Agent generates review link.** The backend creates a `Review` record, generates a unique token, and constructs the review URL: `https://review.wideframe.app/r/{token}`. If password protection was requested, a password is also generated or accepted from the editor. The agent presents the link: "Review link ready: https://review.wideframe.app/r/abc123. Share this with your client. It expires in 30 days."
+
+5. **Editor shares link.** The editor copies the link and sends it to their client via email, Slack, iMessage, or any other channel. No Wideframe account is needed on the client side.
+
+6. **Client opens review page.** The client clicks the link, optionally enters the password, and sees the review page with the watermarked video player. They can play, pause, scrub, and comment.
+
+7. **Client leaves timestamped comments.** The client clicks on the scrub bar at a specific timecode, types a comment, and submits. The comment appears as a pin on the scrub bar and in the comment list. They can also pause the video and draw annotations on the current frame.
+
+8. **Comments arrive in real-time.** As the client comments, the backend receives each comment via a webhook POST from the review portal. The backend pushes the comment to the plugin via WebSocket (`review.comment.new` event). The plugin displays a notification: "New comment from Sarah at 0:08: 'Can we try different B-roll here?'"
+
+9. **Client submits decision.** After reviewing, the client enters their name, writes overall feedback, and clicks Approve, Needs Changes, or Reject. The decision is POSTed to the backend.
+
+10. **Agent syncs comments as markers.** The backend calls the NLE adapter to create markers at each comment timecode. Markers are color-coded: green for positive ("Love this!"), yellow for notes ("Can we try..."), red for issues ("Text is too small"). The marker text includes the comment text and author name.
+
+11. **Agent notifies editor.** The agent posts a summary in the chat: "Client review complete: Needs Changes. 4 comments synced as markers. Key notes: B-roll swap at 0:08, larger text at 0:15."
+
+12. **Editor addresses feedback.** The editor scrubs through the timeline, sees the colored markers, addresses each note, and sends a new version for review when ready.
+
+#### Version Threading
+
+When the editor sends a subsequent review for the same sequence, the agent creates a new `Review` record with `parent_review_id` pointing to the previous version. The review page shows a "Compare with previous version" link. On the portal, the client can toggle between versions to see what changed. Comments from previous versions are shown as "resolved" or "carried forward" based on whether the editor addressed them.
+
+---
+
+### Watermark Specification
+
+The watermark is applied as an ffmpeg overlay pass after the sequence render completes.
+
+**Text watermark:**
+- Content: `"{Editor Name} | {Date} | REVIEW COPY"` (configurable)
+- Position: center of frame, offset 10% above vertical center
+- Font: system sans-serif (San Francisco on macOS), sized to 4% of frame height
+- Color: white with 25% opacity
+- Stroke: 1px dark gray outline for readability against both light and dark backgrounds
+- Rotation: 30-degree diagonal tilt to make screenshot extraction harder
+
+**Burned-in timecode (optional, enabled by default):**
+- Position: top-right corner, 2% padding from edges
+- Font: monospace, sized to 2.5% of frame height
+- Format: `HH:MM:SS:FF` (matching the sequence frame rate)
+- Color: white with 50% opacity, black drop shadow
+
+**ffmpeg implementation:**
+```bash
+ffmpeg -i rendered_sequence.mp4 \
+  -vf "drawtext=text='Maya Chen | Jan 15 2027 | REVIEW COPY':fontsize=h*0.04:fontcolor=white@0.25:x=(w-tw)/2:y=(h-th)/2-h*0.1:borderw=1:bordercolor=gray@0.5:angle=-30*PI/180, \
+       drawtext=text='%{pts\:hms}':fontsize=h*0.025:fontcolor=white@0.5:x=w-tw-w*0.02:y=h*0.02:shadowcolor=black@0.5:shadowx=1:shadowy=1" \
+  -c:v libx264 -crf 23 -preset medium -movflags +faststart \
+  -c:a aac -b:a 128k \
+  -s 1280x720 \
+  review_output.mp4
+```
+
+**Resolution downscaling:**
+- Default review resolution: 720p (1280x720 or 720x1280 for portrait)
+- Maintains source aspect ratio; adds letterboxing/pillarboxing if needed
+- Configurable: editor can request 1080p review renders for detail-sensitive reviews
+- 2-pass encoding with CRF 23 provides a good quality-to-filesize ratio for web streaming
+
+---
+
+### Per-NLE Implementation
+
+The review workflow is largely NLE-agnostic because the heavy lifting (rendering, uploading, link generation, comment receipt) happens in the backend. The NLE-specific parts are limited to two operations: reading the current sequence state for rendering, and creating markers from synced comments.
+
+#### Premiere Pro
+
+**Triggering a review:**
+- Chat command: "send for review" → agent identifies the active sequence via UXP (`app.project.activeSequence`)
+- Button: "Send for Review" button in the plugin sidebar panel
+
+**Rendering the preview:**
+- Option A: Use `app.encoder.encodeSequence()` to render via AME, then apply watermark overlay with ffmpeg. This path preserves all Premiere effects, color grades, and plugins. Preferred when fidelity matters.
+- Option B: Export sequence as abstract timeline → render via backend's CalAV pipeline → apply watermark. This path is faster but does not include Premiere-specific effects.
+- The agent defaults to Option A when AME is available, Option B otherwise.
+
+**Syncing comments as markers:**
+- UXP marker API: `sequence.markers.createMarker(timeInSeconds)`. Set marker name to comment author, marker comment to the comment text, marker color based on sentiment.
+- Marker color mapping: Green = positive feedback, Yellow = revision note, Red = issue/rejection.
+- If the UXP marker API is unavailable (Premiere version too old), fall back to .prproj marker injection + project reimport.
+
+#### DaVinci Resolve
+
+**Triggering a review:**
+- Chat command: "send for review" → agent reads the current timeline via `resolve.GetCurrentTimeline()`
+- Button: "Send for Review" in the Python script UI
+
+**Rendering the preview:**
+- Resolve has a powerful built-in render pipeline. The plugin calls `project.AddRenderJob()` with review-appropriate settings (H.264, 720p, high quality) and `project.StartRendering()`. After the render completes, the watermark is applied via ffmpeg.
+- Fallback: abstract timeline export → CalAV render → watermark. Used when Resolve's render queue is occupied or the user is on the Free version (which restricts H.264 output).
+
+**Syncing comments as markers:**
+- `timeline.AddMarker(frameNumber, color, name, notes, duration)` in the Resolve scripting API.
+- Resolve markers use named colors: "Blue", "Cyan", "Green", "Yellow", "Red", "Pink", "Purple", "Fuchsia", "Rose", "Lavender", "Sky", "Mint", "Lemon", "Sand", "Cocoa", "Cream". Map review sentiment to: "Green" (positive), "Yellow" (note), "Red" (issue).
+- Resolve markers require frame numbers, not seconds. Convert using `int(timestamp_seconds * timeline_fps)`.
+
+#### Final Cut Pro
+
+**Triggering a review:**
+- Chat command: "send for review" → agent identifies the active project via the FCP Workflow Extension API
+- Button: "Send for Review" in the Workflow Extension panel
+
+**Rendering the preview:**
+- FCP does not expose a scriptable render/export API. The plugin cannot programmatically trigger a Share/Export operation.
+- Primary path: Export the sequence as FCPXML → render via CalAV pipeline → apply watermark. This path works for all clip types, transitions, and basic effects but does not include FCP-specific effects (Motion templates, etc.).
+- Fallback: Prompt the editor to manually export from FCP, then select the exported file for watermark application and upload.
+
+**Syncing comments as markers:**
+- FCP has no live scripting API for adding markers. The plugin generates an FCPXML with markers at the comment timecodes and imports it into FCP.
+- FCPXML marker format: `<marker start="timecode" duration="timecode" value="Comment text" />` as children of the relevant clip or spine element.
+- The user may need to merge the markers manually if FCP does not support non-destructive FCPXML marker import into an existing project.
+
+---
+
+### Security
+
+**Access control:**
+- Review links use a 132-bit random token (22-character base62 string). The entropy is sufficient to prevent brute-force guessing (10^39 possible tokens).
+- Optional password protection adds a second factor. Passwords are hashed with bcrypt (cost factor 12) before storage. The review portal sends the password to the backend for verification; the backend returns a short-lived session token (JWT, 24-hour expiry).
+- Review links expire after a configurable period (default: 30 days). Expired links return a "This review has expired" page. The editor can extend or regenerate links.
+
+**Content protection:**
+- Video download is disabled by default. The video player uses a custom player implementation (not a bare `<video>` tag) that prevents right-click download. The video source URL is a signed URL that expires after 4 hours (auto-refreshed while the page is open).
+- The watermark (text overlay + optional timecode) discourages unauthorized redistribution. If a watermarked screenshot or screen recording leaks, the editor name and date identify the source.
+- IP logging: every access to the review page logs the client IP, user agent, and timestamp. The editor can view access logs from the plugin: "Who accessed the review link?"
+
+**Data privacy:**
+- All review data (comments, decisions, annotations) is stored locally on the editor's machine in `~/.wideframe/reviews.db`. Nothing is stored on Wideframe servers.
+- The review portal is a static web application — it does not have its own database. Comments are POSTed directly to the editor's backend via a webhook URL embedded in the review page. This means the editor's backend must be reachable from the internet for real-time comment sync (see "Offline Considerations" below).
+- If the editor's backend is not reachable (e.g., laptop is asleep, behind a firewall), comments are queued in the browser's local storage and synced when the backend becomes available. The review portal periodically retries the webhook.
+
+**Offline considerations:**
+- For editors who cannot expose their backend to the internet (corporate firewalls, security policies), the review portal supports a polling mode: the portal stores comments in a lightweight cloud queue (encrypted, ephemeral, auto-deleted after sync), and the editor's backend polls for new comments when it comes online.
+- Alternative: the editor can configure a relay service (e.g., ngrok, Cloudflare Tunnel) to expose their backend temporarily during review periods.
+
+---
+
+### Pricing and Tiers
+
+| Feature | Free Tier | Pro Tier | Team Tier |
+|---------|-----------|----------|-----------|
+| Active review links | 2 concurrent | Unlimited | Unlimited |
+| Review resolution | 720p max | Up to source resolution | Up to source resolution |
+| Password protection | Not available | Available | Available |
+| Custom watermark text | Default only | Customizable | Customizable + logo overlay |
+| Version comparison | Not available | Side-by-side comparison | Side-by-side + diff overlay |
+| Reviewer roles | Single reviewer | Multi-reviewer with attribution | Multi-reviewer + approval chains |
+| Access logs | Not available | Basic (IP + timestamp) | Detailed (IP, location, duration, device) |
+| Review link expiration | 7 days | Configurable (up to 90 days) | Configurable (up to 365 days) |
+| Drawing annotations | Available | Available | Available |
+| Comment-to-marker sync | Available | Available | Available + priority routing |
+| Cloud storage for reviews | 5 GB | 50 GB | 500 GB |
+| API access | Not available | Not available | Webhook API for integration |
+
+---
+
+### Edge Cases and Error Handling
+
+- **Large sequences (>10 minutes)**: Review renders for long-form content (documentaries, corporate videos) can take significant time. The agent estimates render time before starting and warns the editor. For sequences over 30 minutes, the agent suggests rendering only the section under review using in/out markers.
+- **Portrait/vertical video**: The review page video player adapts to the video's aspect ratio. Portrait videos are displayed in a centered vertical player on desktop, full-width on mobile.
+- **Multiple active reviews for the same sequence**: Each review is independent with its own token and version number. The agent tracks all active reviews and warns the editor if they are about to create a review for a sequence that already has an active review with pending feedback.
+- **Client comments after editor has moved on**: If the editor has significantly changed the sequence since the review was sent, comment timecodes may no longer align with the current timeline. The agent warns: "This review was based on v3. You are now on v5. Some marker positions may not match the current edit."
+- **Backend unreachable during review**: Comments queue in the client's browser and sync when the backend comes online. The review portal shows "Comments will sync when the editor is online" to set expectations.
+- **Storage quota exceeded**: If the cloud storage quota for review videos is full, the agent warns the editor and suggests deleting expired review videos or upgrading their tier.
+
+---
+
+
+## Feature: Automated QC and Delivery Specs
+
+Pre-flight quality control checks before export. Verify that the sequence meets technical delivery requirements — audio levels, safe zones, resolution, format compliance, and accessibility standards — before the editor discovers problems after rendering a full-resolution deliverable. The QC system catches errors in seconds that would otherwise cost hours of re-rendering and re-uploading.
+
+### Why This Matters
+
+Delivery specification failures are one of the most expensive mistakes in post-production. An editor renders a 4K ProRes file for Netflix delivery (which can take 30-60 minutes), uploads it to the delivery portal (another 20-30 minutes on a fast connection), and then receives a rejection: "Integrated loudness is -21 LKFS, spec requires -27 LKFS +/- 2." The editor adjusts the audio, re-renders, re-uploads, and waits again. Each round-trip costs an hour or more.
+
+Platform-specific requirements make this worse. YouTube recommends -14 LUFS but does not reject non-compliant content. Instagram Reels requires 9:16 aspect ratio and silently crops 16:9 content. TikTok has different duration limits than Reels. Broadcast delivery specs (EBU R128, ATSC A/85) have strict loudness tolerances that consumer tools do not enforce. An editor working across multiple platforms must mentally track dozens of requirements.
+
+The QC system eliminates this guesswork by validating the sequence against the target delivery spec before the editor commits to a render.
+
+---
+
+### Core Capabilities
+
+1. **Audio loudness check**: Measure integrated loudness (LUFS/LKFS), true peak (dBTP), and loudness range (LRA) against the delivery spec's requirements. Flag violations with specific dB values and recommended corrections.
+2. **Safe zone verification**: Check that all text overlays, captions, and critical visual elements fall within title-safe (80% of frame) and action-safe (90% of frame) areas. Account for platform-specific safe zones (e.g., TikTok's UI overlays that obscure the bottom 15% and right 10% of the frame).
+3. **Resolution and format validation**: Verify that the sequence resolution, frame rate, pixel aspect ratio, codec, and container format match the delivery spec. Flag mismatches with specific values.
+4. **Black frame detection**: Scan for unintentional black frames (single frames or short runs) that indicate missing media, accidental gaps, or rendering errors. Distinguish intentional fade-to-black transitions from accidental black frames using context analysis.
+5. **Flash frame detection**: Identify single bright frames surrounded by different content — typically caused by accidentally leaving a 1-frame clip on the timeline. Flash frames can trigger photosensitive epilepsy warnings on some platforms.
+6. **Caption accessibility check**: Verify that captions meet accessibility guidelines: minimum display duration (1.5 seconds), maximum reading speed (20 characters/second), maximum line length (42 characters for broadcast, 32 for mobile), minimum font size, and adequate contrast ratio between caption text and background.
+7. **Duration validation**: Check that the sequence duration falls within the platform's limits (e.g., Instagram Reels <= 90s, TikTok <= 10m, Twitter/X <= 140s).
+8. **Aspect ratio validation**: Verify the sequence aspect ratio matches the delivery spec and flag potential cropping issues.
+9. **Audio channel configuration**: Verify the correct number of audio channels (mono, stereo, 5.1, 7.1) for the delivery target.
+10. **Platform-specific UI overlay check**: For social media platforms, verify that critical content does not fall under the platform's persistent UI elements (like/comment buttons, username overlay, caption area).
+
+---
+
+### Delivery Spec Presets
+
+The system ships with built-in presets for major delivery targets. Each preset defines the full set of technical requirements that the QC system validates against.
+
+```python
+@dataclass
+class DeliverySpec:
+    name: str                              # "YouTube", "Instagram Reels", "Netflix", etc.
+    category: str                          # "social", "broadcast", "streaming", "podcast"
+
+    # Video specifications
+    resolution_min: tuple[int, int] | None # Minimum resolution (width, height)
+    resolution_max: tuple[int, int] | None # Maximum resolution
+    resolution_exact: tuple[int, int] | None # Exact required resolution (overrides min/max)
+    aspect_ratio: Fraction | None          # Required aspect ratio (e.g., Fraction(9, 16))
+    aspect_ratio_tolerance: float          # Allowed deviation from aspect ratio (default: 0.01)
+    fps_allowed: list[float]               # Allowed frame rates
+    fps_preferred: float | None            # Preferred frame rate (for "recommended" vs "required")
+    codec_allowed: list[str]               # Allowed video codecs ("h264", "h265", "prores", etc.)
+    container_allowed: list[str]           # Allowed containers ("mp4", "mov", "mxf")
+    max_bitrate_mbps: float | None         # Maximum video bitrate
+    color_space: str | None                # Required color space ("rec709", "rec2020", "p3")
+    hdr_required: bool                     # Whether HDR is required
+    pixel_aspect_ratio: Fraction           # Usually 1:1 for digital, varies for broadcast
+
+    # Audio specifications
+    loudness_target_lufs: float            # Target integrated loudness (e.g., -14.0)
+    loudness_tolerance_lu: float           # Allowed deviation (e.g., 1.0 means +/- 1 LU)
+    true_peak_max_dbtp: float              # Maximum true peak (e.g., -1.0)
+    loudness_range_max_lu: float | None    # Maximum loudness range (LRA)
+    audio_channels: list[int]              # Allowed channel counts [1, 2, 6, 8]
+    audio_sample_rate: int                 # Required sample rate (48000 for broadcast)
+    audio_codec: list[str]                 # Allowed audio codecs ("aac", "pcm", "ac3")
+
+    # Duration constraints
+    duration_min_seconds: float | None     # Minimum duration
+    duration_max_seconds: float | None     # Maximum duration
+
+    # Safe zones (normalized 0.0-1.0 from each edge)
+    title_safe_inset: float                # Title-safe area inset (default: 0.1 = 10% from each edge)
+    action_safe_inset: float               # Action-safe area inset (default: 0.05 = 5%)
+    platform_ui_zones: list[UIOverlayZone] # Platform-specific UI overlay zones
+
+    # Accessibility
+    caption_required: bool                 # Whether captions are required
+    caption_min_duration_seconds: float    # Minimum caption display time
+    caption_max_chars_per_line: int        # Maximum characters per line
+    caption_max_reading_speed_cps: float   # Maximum characters per second
+    caption_min_contrast_ratio: float      # WCAG contrast ratio (4.5:1 for AA)
+
+@dataclass
+class UIOverlayZone:
+    """Defines a region of the frame that a platform's UI overlays."""
+    name: str                              # "like_button", "caption_area", "username", etc.
+    rect: tuple[float, float, float, float] # (x, y, width, height) normalized 0.0-1.0
+    description: str                       # Human-readable description
+```
+
+#### Built-In Presets
+
+| Platform | Resolution | FPS | Audio | Loudness | True Peak | Duration | Aspect | Safe Zones |
+|----------|-----------|-----|-------|----------|-----------|----------|--------|------------|
+| YouTube | 1920x1080 min | 24-60 | Stereo/5.1 | -14 LUFS (rec.) | -1.0 dBTP | No limit | 16:9 (rec.) | Standard title/action safe |
+| YouTube Shorts | 1080x1920 | 30/60 | Stereo | -14 LUFS | -1.0 dBTP | <= 60s | 9:16 | Bottom 20% UI overlay |
+| Instagram Reels | 1080x1920 | 30 | Stereo | -14 LUFS | -1.0 dBTP | <= 90s | 9:16 | Bottom 25% caption area, right 10% buttons |
+| Instagram Feed | 1080x1080 min | 30 | Stereo | -14 LUFS | -1.0 dBTP | <= 60s | 1:1/4:5/16:9 | Standard |
+| TikTok | 1080x1920 | 30 | Stereo | -14 LUFS | -1.0 dBTP | <= 10m | 9:16 | Bottom 15% UI, right 10% buttons |
+| Twitter/X | 1280x720 min | 30-60 | Stereo | -14 LUFS | -1.0 dBTP | <= 140s | 16:9/1:1 | Standard |
+| LinkedIn | 1920x1080 | 30 | Stereo | -14 LUFS | -1.0 dBTP | <= 10m | 16:9/1:1/9:16 | Standard |
+| Facebook Reels | 1080x1920 | 30 | Stereo | -14 LUFS | -1.0 dBTP | <= 90s | 9:16 | Bottom 20% UI overlay |
+| Broadcast EBU | 1920x1080 | 25 | Stereo | -23 LUFS +/-1 | -1.0 dBTP | Per program | 16:9 | EBU R95 title/action safe |
+| Broadcast US (ATSC) | 1920x1080 | 29.97 | 5.1 | -24 LKFS +/-2 | -2.0 dBTP | Per program | 16:9 | SMPTE RP 218 safe areas |
+| Netflix | 3840x2160 min | 23.976 | 5.1+ | -27 LKFS +/-2 | -2.0 dBTP | Per program | 16:9 | Netflix safe zones (tighter) |
+| Spotify Video Podcast | 1920x1080 | 24-30 | Stereo | -16 LUFS | -1.0 dBTP | No limit | 16:9 | Standard |
+| Podcast (audio only) | N/A | N/A | Mono/Stereo | -16 LUFS +/-1 | -1.0 dBTP | No limit | N/A | N/A |
+
+The editor can also create custom presets for recurring delivery targets (specific clients, internal standards, festival submission requirements).
+
+```python
+@dataclass
+class CustomDeliverySpec(DeliverySpec):
+    created_by: str                        # Editor who created the preset
+    workspace_id: str | None               # If scoped to a workspace (None = global)
+    based_on: str | None                   # Parent preset name if derived from a built-in
+    notes: str                             # Editor notes about when to use this preset
+```
+
+---
+
+### QC Check Implementation
+
+Each QC check is implemented as an independent, composable module. The QC engine runs all applicable checks in parallel and aggregates the results.
+
+```python
+@dataclass
+class QCResult:
+    sequence_id: str
+    sequence_name: str
+    spec_name: str                         # Delivery spec used for validation
+    checked_at: datetime
+    checks: list[QCCheck]
+    summary: QCSummary
+
+@dataclass
+class QCCheck:
+    category: str                          # "audio", "video", "safe_zone", "caption", "duration"
+    name: str                              # "integrated_loudness", "resolution", "black_frames", etc.
+    status: QCStatus                       # pass, fail, warn, skip
+    message: str                           # Human-readable result description
+    details: dict                          # Check-specific data (measured values, locations, etc.)
+    auto_fixable: bool                     # Whether the agent can automatically fix this issue
+    auto_fix_description: str | None       # What the auto-fix would do
+
+class QCStatus(Enum):
+    PASS = "pass"
+    FAIL = "fail"
+    WARN = "warn"                          # Close to threshold but not yet failing
+    SKIP = "skip"                          # Check not applicable (e.g., audio check on silent video)
+
+@dataclass
+class QCSummary:
+    total_checks: int
+    passed: int
+    failed: int
+    warnings: int
+    skipped: int
+    auto_fixable_count: int                # How many failures can be auto-fixed
+    ready_for_delivery: bool               # True if no failures
+```
+
+#### Audio Loudness Check
+
+The audio check measures integrated loudness, true peak, and loudness range using the `media-analyze-lufs-adaptive` tool or direct ffmpeg loudnorm measurement.
+
+**Implementation:**
+1. Render the sequence audio to a temporary WAV file (or use the existing sequence render if available).
+2. Run ffmpeg with the `ebur128` filter to measure integrated loudness (LUFS), true peak (dBTP), and loudness range (LRA):
+   ```bash
+   ffmpeg -i sequence_audio.wav -af ebur128=peak=true:framelog=verbose -f null - 2>&1
+   ```
+3. Parse the output for `I:` (integrated), `TP:` (true peak), and `LRA:` (loudness range) values.
+4. Compare against the delivery spec's `loudness_target_lufs`, `loudness_tolerance_lu`, `true_peak_max_dbtp`, and `loudness_range_max_lu`.
+5. Report results with specific values and the delta from the target.
+
+**Auto-fix:** If integrated loudness is off-target, calculate the gain adjustment needed (`target_lufs - measured_lufs`) and apply it to the master audio track. If true peak is over the limit, apply a limiter at the threshold. The agent reports: "Applied -2.8 dB gain to master audio to bring loudness from -11.2 LUFS to -14.0 LUFS."
+
+#### Safe Zone Verification
+
+**Implementation:**
+1. Read all captions and text overlays from the sequence.
+2. For each text element, calculate its bounding box in normalized coordinates (0.0-1.0).
+3. Check whether the bounding box falls entirely within the title-safe area defined by the delivery spec.
+4. For social media presets, additionally check against platform-specific UI overlay zones (e.g., TikTok's bottom 15%).
+5. For visual verification, use `sequence-render-frames` to render frames at timecodes where text elements appear, then run the rendered frame through content analysis to detect any text that extends beyond safe zones.
+
+**Auto-fix:** Reposition text elements that fall outside safe zones by moving them to the nearest position that is fully within the safe area. Maintain relative positioning (e.g., if the text was bottom-center and extended below action-safe, move it up to the action-safe boundary while keeping it centered).
+
+#### Black Frame and Flash Frame Detection
+
+**Implementation:**
+1. Use `media-analyze-luma-adaptive` on the rendered sequence to detect frames with extreme brightness values.
+2. Black frames: luma value below 2% for a duration shorter than a typical fade (< 0.25 seconds). Distinguish from intentional fades by checking whether adjacent frames show a gradual brightness transition (fade) or an abrupt cut (accidental black).
+3. Flash frames: single frame or 2-frame segment where luma jumps by more than 50% compared to both the preceding and following frames. These often indicate a misplaced 1-frame clip remnant.
+4. Report the timecode, duration, and context (what is on either side of the black/flash frame).
+
+**Auto-fix for flash frames:** Remove the 1-frame clip causing the flash and extend the adjacent clip to fill the gap. Auto-fix for black frames: extend the adjacent clip to fill the gap, or flag for manual review if the gap is longer than 2 frames.
+
+#### Caption Accessibility Check
+
+**Implementation:**
+1. Read all captions from the sequence via `sequence-captions-list`.
+2. For each caption, measure:
+   - **Display duration**: `end_seconds - start_seconds`. Must be >= spec's `caption_min_duration_seconds`.
+   - **Reading speed**: `len(text) / duration_seconds`. Must be <= spec's `caption_max_reading_speed_cps`.
+   - **Line length**: Split text by line breaks, check each line against `caption_max_chars_per_line`.
+   - **Contrast ratio**: Calculate the contrast ratio between the caption's `fill_color` and `background_color` using the WCAG relative luminance formula. Must meet spec's `caption_min_contrast_ratio` (typically 4.5:1 for AA compliance).
+3. Report each violation with the specific caption text, timecode, measured value, and spec threshold.
+
+**Auto-fix:** For captions that are too short, extend the duration to the minimum. For captions that are too long (too many characters), split into two sequential captions at the nearest word boundary. For contrast issues, adjust the background opacity or color to meet the contrast ratio.
+
+---
+
+### QC Report Format
+
+The QC report is presented in the agent chat as a formatted summary. A detailed JSON report is also written to the workspace's `analysis/` directory.
+
+```
+QC Report: "Hollow Socks Q1 — Hero Ad"
+Checked against: Instagram Reels
+Date: 2027-01-15 14:30:22
+
+RESULTS
+=======
+
+Video
+  PASS  Resolution: 1080x1920 matches spec (1080x1920)
+  PASS  Frame rate: 30.0 fps matches spec (30 fps)
+  PASS  Aspect ratio: 9:16 matches spec (9:16)
+  PASS  Codec: H.264 is allowed
+  PASS  Duration: 28.5s within limit (max 90s)
+
+Audio
+  FAIL  Integrated loudness: -11.2 LUFS (spec: -14.0 LUFS +/- 1.0)
+        Measured -11.2 LUFS is 2.8 LU above target.
+        Auto-fix available: Apply -2.8 dB gain to master audio.
+  WARN  True peak: -1.2 dBTP (spec: max -1.0 dBTP)
+        Measured -1.2 dBTP is within 0.5 dB of the limit.
+        Consider applying a -1.0 dBTP limiter for safety margin.
+  PASS  Audio channels: Stereo (2ch) matches spec
+
+Safe Zones
+  FAIL  Caption at 0:12-0:15 ("Shop now at hollosocks.com") extends
+        15px below title-safe area. Bottom edge at y=0.94, title-safe
+        boundary at y=0.90.
+        Auto-fix available: Move caption up by 4% to y=0.86.
+  PASS  Caption at 0:03-0:06 within safe zone
+  PASS  Caption at 0:18-0:22 within safe zone
+  WARN  Text overlay at 0:08 is within safe zone but overlaps
+        TikTok's right-side button area (x=0.88-1.0). Content is
+        safe for Instagram Reels but would be obscured on TikTok.
+
+Frame Quality
+  PASS  No black frames detected
+  PASS  No flash frames detected
+
+Captions
+  PASS  All 3 captions meet minimum duration (>= 1.5s)
+  PASS  Reading speed within limits (max 20 chars/sec)
+  WARN  Caption at 0:12 has 34 characters on one line. Recommended
+        maximum for mobile is 32 characters per line. Consider a
+        line break after "at".
+
+SUMMARY: 2 failures, 3 warnings, 9 passes
+         2 failures are auto-fixable
+
+[Auto-Fix All]  [Fix Individually]  [Dismiss]
+```
+
+---
+
+### Per-NLE Implementation
+
+QC checks run entirely in the backend using the rendered sequence audio/video and the sequence data model. The NLE-specific parts are limited to how results are displayed and how auto-fixes are applied.
+
+#### Premiere Pro
+
+- **Display**: QC results are shown in a dedicated "QC" tab in the plugin sidebar. Each check is expandable, showing details and auto-fix options. Failed checks are highlighted in red, warnings in yellow.
+- **Auto-fix application**: Audio adjustments are applied via ExtendScript (master audio gain). Caption repositioning is applied via .prproj edit (captions have no live API). The plugin reports: "Applied 2 auto-fixes. Your project has been updated."
+- **Pre-export trigger**: The QC check can be configured to run automatically before every export. The plugin hooks into `app.encoder.encodeSequence()` and runs QC first. If failures are found, the editor is prompted to fix them before rendering.
+
+#### DaVinci Resolve
+
+- **Display**: QC results shown in the Python script UI panel. Resolve's Fairlight page has built-in loudness metering, so the QC results complement the editor's own measurements.
+- **Auto-fix application**: Audio adjustments applied via `timeline.SetClipProperty()` on the master audio clip or via Fairlight's Python API for track-level gain. Caption repositioning applied via timeline subtitle track manipulation.
+- **Resolve-specific checks**: Additional checks for Resolve users include color space consistency (are all clips in the same color space?), DRT/ACES configuration validation, and Fairlight loudness compliance mode verification.
+
+#### Final Cut Pro
+
+- **Display**: QC results shown in the Workflow Extension panel. FCP has built-in loudness correction (Audio > Loudness) that the QC results can guide.
+- **Auto-fix application**: Limited by FCP's lack of a scripting API. The agent generates an FCPXML with the corrected values and suggests reimporting. For audio fixes, the agent can suggest using FCP's built-in "Auto Enhance Audio" or manual gain adjustment.
+- **FCP-specific checks**: Validate that audio roles are correctly assigned (Dialogue, Music, Effects), which affects FCP's built-in loudness analysis.
+
+---
+
+### Custom Presets
+
+Editors can create, save, and share custom delivery spec presets:
+
+1. **Create from scratch**: "Create a QC preset for our client Acme Corp: 1920x1080, 24fps, -14 LUFS, 30-second max duration."
+2. **Derive from built-in**: "Create a preset based on Instagram Reels but with -16 LUFS loudness target and 60-second max."
+3. **Save to workspace**: Custom presets can be scoped to a workspace (useful for client-specific requirements) or saved globally (useful for studio-wide standards).
+4. **Share presets**: Export a preset as a JSON file that other editors can import. Useful for teams with shared delivery standards.
+
+---
+
+### Edge Cases
+
+- **Variable frame rate (VFR) sources**: Some screen recordings and phone videos use VFR. The QC system detects VFR sources and warns that frame rate compliance cannot be guaranteed until the sequence is rendered to CFR.
+- **Mixed aspect ratios on timeline**: A 16:9 sequence containing 9:16 clips (or vice versa) will show letterboxing/pillarboxing. The QC system checks whether the effective visible area meets the delivery spec, not just the sequence settings.
+- **Silent sequences**: Audio checks are skipped for sequences with no audio tracks or all-silent audio. The QC system reports SKIP rather than FAIL.
+- **HDR content**: For Netflix and other HDR delivery targets, the QC system checks for HDR metadata (MaxCLL, MaxFALL) and color space compliance. If the sequence is SDR but the delivery spec requires HDR, this is flagged as a failure.
+- **Multi-language deliverables**: For projects delivering the same content in multiple languages, the QC system supports running checks against multiple presets simultaneously and generating a combined report.
+- **Loudness across sections**: For long-form content, integrated loudness may be compliant overall but have individual sections that are too loud or too quiet. The QC system uses `media-analyze-lufs-adaptive` to identify loudness anomalies by segment and reports them as warnings.
+
+---
+
+
+## Feature: AI Scene Detection and Smart Logging
+
+Automatically detect scene boundaries, identify recurring subjects (people, products, locations), and build a searchable tagged media database. This turns hours of unorganized footage into a structured, searchable asset library that works across workspaces and across NLEs.
+
+### Why This Matters
+
+A typical commercial shoot produces 50-200 clips across multiple camera cards, spanning 2-8 hours of raw footage. The editor's first task — before any creative work begins — is to watch all of it, understand what they have, and mentally catalog where the good takes are. This "logging" phase takes 2-4 hours for an experienced editor and is entirely mechanical work: scrubbing through footage, writing notes, flagging selects, tagging shots.
+
+The scene detection and smart logging system automates this phase. It watches the footage (via Gemini content analysis), detects scene boundaries, identifies recurring subjects, generates descriptive tags, and builds a searchable database. The editor can then query: "show me every close-up of the red shoes" or "find all takes where Sarah talks about pricing" and get instant results with thumbnails and timecodes.
+
+This is not a replacement for editorial judgment — it is a replacement for the mechanical work that precedes editorial judgment.
+
+---
+
+### Core Capabilities
+
+1. **Scene boundary detection**: Identify hard cuts, dissolves, whip pans, and content changes within source files. Each detected scene is a discrete segment with start/end timecodes, a thumbnail, and descriptive metadata.
+2. **Subject recognition and tracking**: Identify recurring visual subjects across all footage in a workspace. Track subjects by visual similarity (not facial recognition): "the person in the blue jacket," "the red product box," "the kitchen set." The editor can assign names to subjects ("Sarah," "Hollow Socks V2," "Studio B").
+3. **Automatic scene tagging**: Generate descriptive tags for each detected scene across multiple dimensions: shot type (wide, medium, close-up, extreme close-up), camera movement (static, pan, tilt, dolly, handheld), lighting (natural, studio, high-key, low-key), mood (energetic, calm, dramatic, playful), setting (indoor, outdoor, studio, location), and content type (interview, B-roll, product shot, establishing shot).
+4. **Searchable media database**: Full-text search across all tags, AI-generated descriptions, and transcripts. Support for natural language queries that combine multiple criteria.
+5. **Smart collections**: Automatically generated groupings based on detected patterns. Per-subject collections, per-location collections, per-shot-type collections, and per-mood collections are created without editor input.
+6. **Cross-workspace search**: Search across all workspaces, not just the current one. An editor working on a Q2 ad can find footage from the Q1 shoot without switching workspaces.
+7. **Temporal clustering**: Identify groups of shots that were captured in the same session (same lighting, same subjects, continuous timecode). Useful for reconstructing shoot order and identifying coverage gaps.
+8. **Duplicate detection**: Identify near-duplicate shots (multiple takes of the same setup) and group them. Flag the best take based on technical quality (sharpness, exposure, audio levels) and content quality (complete performance, no errors).
+
+---
+
+### Scene Detection Algorithm
+
+Scene detection uses a two-phase approach: fast boundary detection using local analysis tools, followed by content understanding via AI analysis.
+
+#### Phase 1: Boundary Detection (Fast, No API Cost)
+
+Use `media-analyze-luma-adaptive` and `media-analyze-rgb-adaptive` to detect visual discontinuities within source files. These tools return keyframes where significant changes in brightness or color occur.
+
+```python
+@dataclass
+class SceneBoundary:
+    source_path: str
+    timestamp_seconds: float
+    boundary_type: str              # "hard_cut", "dissolve", "fade_in", "fade_out", "whip"
+    confidence: float               # 0.0-1.0
+    luma_delta: float               # Change in brightness at boundary
+    color_delta: float              # Delta E color change at boundary
+    preceding_luma: float           # Average luma of preceding segment
+    following_luma: float           # Average luma of following segment
+```
+
+**Detection logic:**
+- **Hard cut**: RGB delta > threshold (default: 15.0 Delta E) within a 1-2 frame window. High confidence.
+- **Dissolve**: RGB delta spread over 10-30 frames with a smooth transition curve. Medium confidence (may confuse with camera movement).
+- **Fade to/from black**: Luma drops below 5% (fade out) or rises above 5% from black (fade in) over 10-60 frames.
+- **Whip pan**: Luma variance spikes (motion blur) followed by a significant RGB change. Detected by high inter-frame difference combined with low sharpness.
+- **Content change without cut**: Same shot but different content (e.g., a new person enters frame). Detected by the content analysis phase, not boundary detection.
+
+**Threshold tuning:** Default thresholds work well for professionally shot footage. For screen recordings, vlogs, or footage with minimal visual variation, the agent adjusts thresholds dynamically based on the footage's overall variance. Low-contrast footage gets lower thresholds; high-contrast footage gets higher thresholds.
+
+#### Phase 2: Content Analysis (Slower, Uses Gemini)
+
+After boundary detection identifies scene segments, each segment is analyzed via `media-analyze-content-batch` with a custom prompt focused on scene classification:
+
+```
+Analyze this video segment and provide:
+1. Shot type (extreme wide, wide, medium wide, medium, medium close-up, close-up, extreme close-up, insert)
+2. Camera movement (static, pan left/right, tilt up/down, dolly in/out, crane, handheld, steadicam, drone)
+3. Subjects present (describe each person, product, or significant object)
+4. Setting/location description
+5. Lighting type (natural daylight, golden hour, overcast, studio key+fill, practical, mixed)
+6. Mood/energy (calm, energetic, dramatic, intimate, playful, professional, tense)
+7. Content type (interview/talking head, B-roll, product shot, establishing, action, reaction, cutaway)
+8. Audio content (dialogue, music, ambient, silence, sound effects)
+9. Technical quality (focus, exposure, stability, audio clarity) rated 1-5
+10. Notable moments or actions (brief description of what happens)
+```
+
+The analysis results are parsed into structured `Scene` objects and indexed for search.
+
+---
+
+### Data Model
+
+```python
+@dataclass
+class Scene:
+    id: str                             # UUID v4
+    source_path: str                    # Absolute path to source media file
+    workspace_id: str                   # Workspace containing this source
+    start_seconds: float                # Scene start timecode in source
+    end_seconds: float                  # Scene end timecode in source
+    duration_seconds: float             # end - start
+    boundary_type_start: str            # How this scene begins ("hard_cut", "dissolve", "file_start")
+    boundary_type_end: str              # How this scene ends
+    thumbnail_path: str                 # Path to extracted thumbnail frame
+    thumbnail_timecode: float           # Timecode of the thumbnail frame within the scene
+
+    # Shot classification
+    shot_type: str                      # "wide", "medium", "close-up", etc.
+    camera_movement: str                # "static", "pan", "tilt", etc.
+    content_type: str                   # "interview", "b-roll", "product_shot", etc.
+
+    # Environment
+    setting: str                        # "indoor", "outdoor", "studio", etc.
+    location_description: str           # AI-generated location description
+    lighting: str                       # "natural", "studio", "mixed", etc.
+    mood: str                           # "calm", "energetic", "dramatic", etc.
+
+    # Audio
+    audio_type: str                     # "dialogue", "music", "ambient", "silence"
+    has_dialogue: bool
+    transcript_segment: str | None      # Transcript text for this scene's time range
+
+    # Quality
+    technical_quality: int              # 1-5 rating
+    quality_notes: str                  # Specific quality observations
+
+    # Tags
+    auto_tags: list[str]                # AI-generated tags
+    manual_tags: list[str]              # Editor-added tags
+    description: str                    # AI-generated scene description (1-2 sentences)
+
+    # Subjects
+    subjects: list[SubjectAppearance]   # Subjects detected in this scene
+
+    # Grouping
+    cluster_id: str | None              # Temporal cluster ID (shots from the same session)
+    duplicate_group_id: str | None      # Near-duplicate group (multiple takes)
+    is_best_take: bool | None           # Whether this is the best take in its duplicate group
+
+    # Metadata
+    analyzed_at: datetime
+    analysis_version: str               # Version of the analysis pipeline
+
+@dataclass
+class Subject:
+    id: str                             # UUID v4
+    type: str                           # "person", "product", "location", "object", "animal"
+    name: str | None                    # User-assigned name, or auto-generated placeholder
+    auto_name: str                      # AI-generated descriptor ("man in blue jacket, mid-30s")
+    visual_descriptor: str              # Detailed AI-generated visual description for matching
+    representative_frame_path: str      # Best thumbnail representing this subject
+    first_seen_workspace: str           # Workspace where this subject was first detected
+    first_seen_source: str              # Source file where first detected
+    first_seen_timecode: float          # Timecode of first appearance
+    appearance_count: int               # Total number of scenes this subject appears in
+    total_screen_time_seconds: float    # Total duration across all appearances
+    tags: list[str]                     # Tags associated with this subject
+    created_at: datetime
+    updated_at: datetime
+
+@dataclass
+class SubjectAppearance:
+    subject_id: str                     # Reference to Subject
+    scene_id: str                       # Reference to Scene
+    source_path: str
+    start_seconds: float
+    end_seconds: float
+    confidence: float                   # How confident the match is (0.0-1.0)
+    prominence: str                     # "primary" (main focus), "secondary" (visible), "background"
+    framing: str                        # How the subject is framed in this appearance
+    action_description: str | None      # What the subject is doing in this scene
+    workspace_id: str
+
+@dataclass
+class TemporalCluster:
+    id: str                             # UUID v4
+    workspace_id: str
+    source_paths: list[str]             # Source files in this cluster
+    scene_ids: list[str]                # Scenes belonging to this cluster
+    estimated_shoot_date: datetime | None
+    location: str | None                # Common location across scenes
+    subjects: list[str]                 # Subject IDs present across the cluster
+    notes: str | None                   # Auto-generated cluster description
+
+@dataclass
+class DuplicateGroup:
+    id: str
+    scene_ids: list[str]                # Scenes that are near-duplicates
+    best_take_id: str | None            # The scene with the highest quality score
+    similarity_score: float             # Average pairwise similarity (0.0-1.0)
+    distinguishing_factors: str         # What makes the takes different
+```
+
+---
+
+### Search System
+
+#### Search Index Architecture
+
+Each workspace maintains a search index in `analysis/search_index.db` (SQLite with FTS5 — Full Text Search extension). The index contains:
+
+- **FTS5 virtual table**: Full-text index over scene descriptions, tags, transcript segments, subject names, and location descriptions.
+- **Metadata tables**: Structured data (shot type, camera movement, duration, quality rating) for faceted filtering.
+- **Subject-scene junction table**: Many-to-many relationship between subjects and scenes for subject-based queries.
+
+```sql
+-- FTS5 full-text search table
+CREATE VIRTUAL TABLE scene_search USING fts5(
+    scene_id,
+    description,
+    auto_tags,
+    manual_tags,
+    transcript_segment,
+    subject_names,
+    location_description,
+    content_type,
+    shot_type,
+    mood
+);
+
+-- Structured metadata for faceted search
+CREATE TABLE scene_metadata (
+    scene_id TEXT PRIMARY KEY,
+    source_path TEXT,
+    workspace_id TEXT,
+    start_seconds REAL,
+    end_seconds REAL,
+    duration_seconds REAL,
+    shot_type TEXT,
+    camera_movement TEXT,
+    content_type TEXT,
+    lighting TEXT,
+    mood TEXT,
+    audio_type TEXT,
+    has_dialogue INTEGER,
+    technical_quality INTEGER,
+    is_best_take INTEGER,
+    cluster_id TEXT,
+    duplicate_group_id TEXT
+);
+
+-- Subject appearances for subject-based queries
+CREATE TABLE subject_appearances (
+    subject_id TEXT,
+    scene_id TEXT,
+    confidence REAL,
+    prominence TEXT,
+    PRIMARY KEY (subject_id, scene_id)
+);
+```
+
+#### Natural Language Query Translation
+
+The search engine translates natural language queries into a combination of FTS5 full-text search and structured SQL filters. The translation is handled by the LLM, which generates a structured query plan:
+
+```python
+@dataclass
+class SearchQuery:
+    text_search: str | None              # FTS5 query string
+    filters: list[SearchFilter]          # Structured filters
+    subject_ids: list[str] | None        # Filter by specific subjects
+    workspace_ids: list[str] | None      # Limit to specific workspaces (None = all)
+    min_duration: float | None           # Minimum scene duration
+    max_duration: float | None
+    min_quality: int | None              # Minimum technical quality (1-5)
+    sort_by: str                         # "relevance", "duration", "quality", "chronological"
+    limit: int                           # Max results (default: 50)
+
+@dataclass
+class SearchFilter:
+    field: str                           # "shot_type", "camera_movement", "mood", etc.
+    operator: str                        # "eq", "in", "not_in", "contains"
+    value: str | list[str]
+```
+
+**Example query translations:**
+
+| Natural Language | Search Query |
+|-----------------|--------------|
+| "all shots of the product" | `subject.type = "product"` |
+| "close-ups" | `shot_type IN ("close-up", "extreme_close-up")` |
+| "outdoor scenes at sunset" | `FTS: "outdoor sunset" AND setting = "outdoor" AND lighting CONTAINS "golden"` |
+| "Sarah talking about pricing" | `subject.name = "Sarah" AND has_dialogue = true AND FTS: "pricing"` |
+| "B-roll longer than 5 seconds" | `content_type = "b-roll" AND duration > 5.0` |
+| "best takes of the product demo" | `FTS: "product demo" AND is_best_take = true` |
+| "handheld shots in the kitchen" | `camera_movement = "handheld" AND FTS: "kitchen"` |
+| "all footage from the January shoot" | `cluster.estimated_shoot_date BETWEEN Jan 1 AND Jan 31` |
+
+#### Search Results
+
+```python
+@dataclass
+class SearchResult:
+    scene: Scene
+    relevance_score: float               # FTS5 rank or combined score
+    matched_fields: list[str]            # Which fields matched ("description", "tags", "transcript")
+    thumbnail_path: str                  # Scene thumbnail for visual preview
+    highlight_text: str                  # Snippet with matched terms highlighted
+```
+
+---
+
+### Smart Collections
+
+Smart collections are auto-generated groupings that the editor never explicitly creates. They update automatically as new footage is analyzed.
+
+#### Collection Types
+
+1. **Per-subject collections**: One collection per detected subject. "All shots of [Subject]" with subcollections by prominence (primary focus vs. background).
+2. **Per-location collections**: Grouped by detected location. "Kitchen scenes," "Office scenes," "Outdoor — Park," "Studio A."
+3. **Per-shot-type collections**: "Wide shots," "Medium shots," "Close-ups," "Inserts," "Establishing shots."
+4. **Per-content-type collections**: "Interviews," "B-Roll," "Product shots," "Reactions," "Cutaways."
+5. **Per-mood collections**: "High energy," "Calm/reflective," "Dramatic," "Playful."
+6. **Quality tiers**: "A-tier (quality 5)," "B-tier (quality 4)," "C-tier (quality 3)," "Needs review (quality <= 2)."
+7. **Best takes**: Across all duplicate groups, the best take from each group.
+8. **Unused footage**: Scenes that have not been placed on any timeline in the workspace. Useful for finding footage the editor may have missed.
+
+```python
+@dataclass
+class SmartCollection:
+    id: str
+    name: str                            # "Close-ups of Sarah", "Kitchen B-Roll", etc.
+    collection_type: str                 # "subject", "location", "shot_type", "content_type", "mood", "quality"
+    filter_criteria: SearchQuery         # The query that defines this collection
+    scene_count: int                     # Number of scenes matching
+    total_duration_seconds: float        # Combined duration of all matching scenes
+    representative_thumbnails: list[str] # 3-5 thumbnails for visual preview
+    workspace_id: str | None             # Scoped to workspace, or None for cross-workspace
+    auto_generated: bool                 # True for system-generated, False for user-created
+    pinned: bool                         # Whether the editor has pinned this collection
+```
+
+---
+
+### Per-NLE Implementation
+
+#### Search UI (All NLEs)
+
+The search interface lives in the plugin's sidebar as a new "Search" tab (alongside Chat, Workspace, and Settings). The layout is consistent across all three NLEs, rendered via the plugin's web-based UI (UXP in Premiere, HTML in Resolve's script panel, SwiftUI in FCP's Workflow Extension).
+
+```
+┌────────────────────────────────────────┐
+│ [Search]  [Chat]  [Workspace]  [QC]   │
+├────────────────────────────────────────┤
+│ Search footage...            [Filter]  │
+│ ┌────────────────────────────────────┐ │
+│ │ "product close-up"                 │ │
+│ └────────────────────────────────────┘ │
+│                                        │
+│ SMART COLLECTIONS                      │
+│ ┌──────────┐ ┌──────────┐             │
+│ │ Sarah    │ │ Product  │             │
+│ │ (24 shots│ │ (18 shots│             │
+│ │  12:30)  │ │  8:45)   │             │
+│ └──────────┘ └──────────┘             │
+│ ┌──────────┐ ┌──────────┐             │
+│ │Close-ups │ │ B-Roll   │             │
+│ │ (31 shots│ │ (42 shots│             │
+│ │  9:15)   │ │  18:30)  │             │
+│ └──────────┘ └──────────┘             │
+│                                        │
+│ SEARCH RESULTS (7)                     │
+│ ┌──────┬───────────────────────────┐  │
+│ │[thumb]│ Product close-up, studio │  │
+│ │      │ 0:05-0:12 | Quality: 5   │  │
+│ │      │ Tags: close-up, product,  │  │
+│ │      │ static, studio lighting   │  │
+│ │      │ [Add to V1] [Preview]     │  │
+│ └──────┴───────────────────────────┘  │
+│ ┌──────┬───────────────────────────┐  │
+│ │[thumb]│ Product in hand, outdoor │  │
+│ │      │ 0:22-0:28 | Quality: 4   │  │
+│ │      │ Tags: close-up, product,  │  │
+│ │      │ handheld, natural light   │  │
+│ │      │ [Add to V1] [Preview]     │  │
+│ └──────┴───────────────────────────┘  │
+│ ... more results ...                   │
+└────────────────────────────────────────┘
+```
+
+#### Premiere Pro
+
+- Search results can be dragged from the search panel to the Premiere timeline (via UXP drag-and-drop API if available, or via ExtendScript `insertClip()` fallback).
+- "Add to V1" button uses the standard clip insertion pipeline (CapabilityRouter → ExtendScript → .prproj).
+- Smart collections appear as virtual bins in the search panel. They do not create actual Premiere bins (to avoid cluttering the project panel), but the editor can optionally "materialize" a collection as a Premiere bin containing subclipped project items.
+
+#### DaVinci Resolve
+
+- Search results can be added to the current timeline via `timeline.InsertClipAtPosition()` or the Media Pool → Timeline drag equivalent.
+- Smart collections can be materialized as Smart Bins in Resolve's Media Pool, using Resolve's built-in Smart Bin feature with metadata-based filters.
+- Resolve's built-in Scene Cut Detection (in the Cut page) can be used as an additional signal alongside the plugin's own boundary detection.
+
+#### Final Cut Pro
+
+- Search results are added to the timeline via FCPXML import (generate a small FCPXML with the selected clips and import).
+- Smart collections map to FCP's Keyword Collections. The plugin can generate FCPXML with keyword ranges applied to clips, which FCP imports as keyworded media in the Browser.
+- FCP's built-in content analysis (people detection, dominant motion, shot type) can supplement the plugin's own analysis when available.
+
+---
+
+### Cross-Workspace Search
+
+Cross-workspace search queries all workspace search indices simultaneously and returns merged, deduplicated results.
+
+**Implementation:**
+1. Enumerate all workspace directories under `~/Documents/Wideframe/`.
+2. For each workspace with a `analysis/search_index.db`, open a read-only SQLite connection.
+3. Execute the search query against each index.
+4. Merge results, sort by relevance, and deduplicate (same source file + same time range = same result, even if indexed in multiple workspaces).
+5. Group results by workspace in the UI, with an option to see a flat list sorted by relevance.
+
+**Performance:** SQLite FTS5 queries are fast (sub-millisecond for typical queries). Even with 50 workspaces each containing 500 scenes, cross-workspace search completes in under 100ms.
+
+---
+
+### Edge Cases
+
+- **Footage with no visual cuts (single continuous shot)**: The scene detection phase finds no boundaries. The content analysis phase still runs on the full clip, generating tags and subject detection for the entire duration. The agent treats the full clip as a single scene.
+- **Screen recordings and slideshows**: These have many visual transitions that are not traditional "cuts." The detection threshold is adjusted based on the footage type (detected from metadata or content analysis). Slide transitions are treated as scene boundaries; small UI changes are not.
+- **Footage in non-English languages**: Subject detection and tagging work regardless of language (visual analysis is language-agnostic). Transcript-based search requires the footage to be transcribed, which supports 90+ languages via AssemblyAI and Gemini.
+- **Very large media libraries (1000+ clips)**: The analysis pipeline processes clips in parallel batches (respecting the job concurrency limits). The search index handles millions of rows efficiently via SQLite FTS5. Initial analysis of a large library takes time, but subsequent searches are instant.
+- **Subject disambiguation**: Two different people wearing similar clothing may be initially identified as the same subject. The editor can correct this by splitting a subject into two, or merging two subjects that are the same person. The system learns from these corrections for future analysis.
+- **Footage analyzed before the search feature existed**: When the search feature is first installed, it builds the search index from existing analysis files in all workspaces. No re-analysis is needed if the footage was previously analyzed with sufficient detail.
+
+---
+
+
+## Feature: Cross-NLE Project Translation
+
+Open a Premiere project in Resolve, or an FCP library in Premiere, with full fidelity. Not lowest-common-denominator EDL/AAF/OTIO translation — intelligent mapping of NLE-specific features to their closest equivalents in the target NLE, with a detailed fidelity report documenting what translated perfectly, what was approximated, and what could not be translated.
+
+### Why This Matters
+
+Editors regularly move between NLEs. A colorist works in Resolve while the editor works in Premiere. A motion graphics artist builds in After Effects and delivers to an editor in FCP. A freelancer receives a Premiere project from a client but works in Resolve. A studio acquires a production company that standardized on a different NLE.
+
+Existing interchange formats (EDL, AAF, XML/FCPXML, OTIO) handle basic timeline structure but lose most of what makes a project a project: effects, color grades, audio processing, clip metadata, bin organization, markers, captions, multicam configurations, and speed ramps. The editor who receives a "translated" project spends hours rebuilding what was lost.
+
+Cross-NLE translation aims to preserve everything that can be preserved, intelligently approximate what cannot be directly mapped, and clearly report what needs manual attention. The goal is not 100% fidelity (that is physically impossible given the architectural differences between NLEs) — it is maximum fidelity with full transparency.
+
+---
+
+### Core Capabilities
+
+1. **Premiere to Resolve**: Read `.prproj`, translate timeline structure, clips, transitions, markers, captions, speed effects, and color correction to Resolve-compatible format. Import via Resolve's FCPXML import, Python API, or `.drp` manipulation.
+2. **Premiere to FCP**: Read `.prproj`, translate to FCPXML 1.11+ for FCP import. Map tracks to FCP's spine-and-connected-clips model, translate audio tracks to FCP roles, convert transitions and captions.
+3. **Resolve to Premiere**: Read `.drp` project file or accept FCPXML/OTIO export from Resolve. Translate to `.prproj` via the existing prproj creation infrastructure.
+4. **Resolve to FCP**: Read `.drp` or accept FCPXML export. Translate to FCP-compatible FCPXML (Resolve's FCPXML export uses a different dialect than FCP's import expects).
+5. **FCP to Premiere**: Read FCPXML export from FCP. Translate spine/connected clips to track-based timeline. Map roles to audio tracks. Convert to `.prproj`.
+6. **FCP to Resolve**: Read FCPXML export. Translate to Resolve-compatible FCPXML for import, handling the dialect differences.
+
+---
+
+### Translation Architecture
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                     Translation Pipeline                         │
+│                                                                  │
+│  ┌───────────────┐    ┌──────────────────┐    ┌───────────────┐ │
+│  │  Source Reader │    │  Abstract Model  │    │  Target Writer│ │
+│  │               │───>│  (Canonical       │───>│               │ │
+│  │  .prproj      │    │   Timeline)      │    │  .prproj      │ │
+│  │  .drp         │    │                  │    │  FCPXML       │ │
+│  │  FCPXML       │    │  + Translation   │    │  OTIO         │ │
+│  │  OTIO         │    │    Metadata      │    │  .drp (via    │ │
+│  │               │    │                  │    │   FCPXML      │ │
+│  └───────────────┘    │  + Fidelity      │    │   import)     │ │
+│                       │    Tracking       │    │               │ │
+│                       └──────────────────┘    └───────────────┘ │
+│                                                                  │
+│                       ┌──────────────────┐                      │
+│                       │  Fidelity Report │                      │
+│                       │  Generator       │                      │
+│                       │                  │                      │
+│                       │  What translated │                      │
+│                       │  What was approx │                      │
+│                       │  What was lost   │                      │
+│                       └──────────────────┘                      │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+Every translation passes through the Abstract Timeline Model (defined in the Architecture Overview section). The pipeline has three stages:
+
+1. **Read**: Parse the source format into the abstract model. Capture every property, even those the abstract model cannot represent — store them in `translation_metadata` for the fidelity report.
+2. **Transform**: Map source-specific features to abstract model equivalents. Track the fidelity of each mapping (full, approximate, or lost).
+3. **Write**: Generate the target format from the abstract model. Apply target-specific adaptations (e.g., tracks → spine for FCP, seconds → frames for Resolve).
+
+---
+
+### Feature Mapping Intelligence
+
+The core of the translation system is a comprehensive mapping table that defines how every feature in each NLE translates to every other NLE. This is not a simple lookup — it includes transformation logic, approximation strategies, and fallback behaviors.
+
+```python
+@dataclass
+class FeatureMapping:
+    feature_name: str                    # "speed_ramp", "cross_dissolve", "lumetri_color", etc.
+    source_nle: str                      # "premiere", "resolve", "fcp"
+    target_nle: str                      # "premiere", "resolve", "fcp"
+    fidelity: TranslationFidelity        # full, approximate, lossy, impossible
+    source_representation: str           # How the feature is stored in the source format
+    target_representation: str           # How it maps to the target format
+    transform_function: str              # Name of the translation function
+    approximation_notes: str | None      # What is lost in approximation
+    manual_steps: list[str] | None       # Steps the editor must take manually post-translation
+    fallback: str | None                 # What to do if the primary mapping fails
+
+class TranslationFidelity(Enum):
+    FULL = "full"                        # Exact equivalence; no data loss
+    APPROXIMATE = "approximate"          # Close equivalent; minor differences
+    LOSSY = "lossy"                      # Significant information lost; manual rebuild needed
+    IMPOSSIBLE = "impossible"            # No equivalent exists; feature is dropped
+```
+
+#### Comprehensive Feature Mapping Table
+
+| Feature | Premiere Source | Resolve Target | FCP Target | Notes |
+|---------|---------------|----------------|------------|-------|
+| **Track layout** | V1-V99, A1-A99 named tracks | V1-V99, A1-A99 named tracks | Primary storyline (V1) + connected clips (V2+). Audio roles replace audio tracks. | Premiere/Resolve tracks map 1:1. FCP translation requires determining which V1 clips form the primary storyline and which V2+ clips connect to specific V1 clips. Audio track names are mapped to FCP roles (see audio section). |
+| **Clip timing** | InPoint/OutPoint in ticks (254016000000 per second) | Start/Duration in frames | offset/duration in rational time (e.g., `42/24s`) | Pure unit conversion. Full fidelity in all directions. Tick-to-frame conversion rounds to nearest frame; sub-frame precision is lost (imperceptible). |
+| **Speed effects (uniform)** | `<PlaybackSpeed>` element, rate as float | Speed property on clip, rate as float | `rate` attribute on `<clip>` or `<asset-clip>` | Full fidelity for uniform speed changes (0.1x to 10x). All three NLEs support the same range. Reverse speed (negative rate) supported in all three. |
+| **Speed effects (variable/ramping)** | Time Remapping keyframes in `EffectFiltersBA` blob | Speed curve keyframes (retime controls) | `<timeMap>` with `<timept>` keyframes | Approximate fidelity. All three support speed ramping, but the interpolation curves differ. Premiere uses Bezier curves; Resolve uses Bezier or linear; FCP uses smooth or corner keyframes. The shape of the speed ramp is preserved approximately but may look subtly different at transition points. |
+| **Cross dissolve** | `Cross Dissolve` (MatchName: `AE.ADBE Cross Dissolve`) | Cross Dissolve (built-in) | Cross Dissolve (`<transition name="Cross Dissolve">`) | Full fidelity. Duration and alignment (center/start/end) are preserved exactly. The most common transition, and the best-supported across NLEs. |
+| **Film dissolve** | `Film Dissolve` (MatchName: `FilmDissolve`) | Smooth Cut (closest equivalent) | Cross Dissolve (FCP has no film dissolve equivalent) | Approximate. Film dissolve has a different luminance response than cross dissolve. Resolve's Smooth Cut is a morphing transition, not a direct equivalent. FCP fallback to cross dissolve. Flagged in the fidelity report. |
+| **Dip to black** | `Dip to Black` transition | Dip to Color Dissolve (set to black) | Fade to Color (black) transition | Full fidelity. All three NLEs have a direct equivalent, though the internal names differ. |
+| **Wipe transitions** | Various wipe types (MatchName varies) | Wipe transition (limited types) | Wipe transition (limited types) | Approximate. Premiere has 20+ wipe variants. Resolve and FCP have 5-10. Uncommon wipe types fall back to the closest available wipe in the target NLE. |
+| **3D transitions** | Page Peel, Cube Spin, etc. | Fusion-based (complex) | Not available | Lossy. 3D transitions in Premiere are plugin-based. Resolve can recreate them in Fusion but cannot auto-generate Fusion compositions from Premiere parameters. FCP has no equivalent. Flagged as requiring manual rebuild. |
+| **Audio volume** | Internal scalar: `10^((dB-15)/20)` | Binary `EffectFiltersBA` blob or Fairlight gain | `<adjust-volume amount="XdB"/>` | Full fidelity after unit conversion. The dB value is preserved exactly. |
+| **Audio keyframes** | Volume automation keyframes | Fairlight automation | `<adjust-volume>` with keyframe elements | Approximate. Premiere and Resolve support fine-grained automation curves. FCP's volume keyframes are simpler (linear interpolation only). Bezier curves are approximated as piecewise linear. |
+| **Audio effects (built-in)** | Parametric EQ, Compressor, DeNoise | Fairlight EQ, Compressor, DeNoise | Built-in EQ, Compressor, DeNoise | Approximate. Each NLE has built-in audio effects with similar but not identical parameters. EQ band frequencies, compressor ratios, and threshold values are mapped directly. Attack/release times and knee shapes may differ subtly. |
+| **Audio effects (VST/AU)** | VST/AU plugins by name | VST/AU plugins by name | AU plugins only | Lossy. Plugin availability depends on the user's installed plugins, which may differ between machines and NLEs. If the same plugin is installed on both source and target machines, parameters can be preserved. Otherwise, the effect is flagged as missing. |
+| **Color correction (basic)** | Lumetri Color: exposure, contrast, highlights, shadows, whites, blacks, temperature, tint, saturation | Color Wheels: lift, gamma, gain; Primary adjustments | Color Board: exposure, saturation, color, or Color Wheels | Approximate. The parameter names and ranges differ, but the underlying adjustments are conceptually similar. Exposure maps to gamma/mid-tone gain. Contrast maps to lift/gain separation. Temperature/tint map to color temperature adjustments. The visual result will be close but not pixel-identical. |
+| **Color correction (LUT)** | LUT applied via Lumetri Color panel | LUT applied via Color page | LUT applied via Custom LUT effect | Full fidelity if the same `.cube` LUT file is available on the target machine. The translation includes the LUT file path; the editor must ensure the file exists at that path. |
+| **Color correction (advanced)** | Lumetri curves, color wheels, HSL secondary | Node-based color pipeline, Power Windows, qualifiers | Color Curves, Color Wheels, Hue/Saturation curves | Lossy to impossible. Resolve's node-based color pipeline is fundamentally different from Premiere's layer-based and FCP's adjustment-based models. Complex grades with multiple nodes, serial/parallel configurations, and qualifier-based corrections cannot be automatically translated. The fallback is to export the grade as a `.cube` LUT and apply it in the target NLE. This preserves the visual look but loses editability. |
+| **Motion graphics (MOGRT)** | Essential Graphics template with editable properties | Not available (Fusion compositions are the equivalent) | Not available (Motion templates are the equivalent) | Impossible. MOGRTs are proprietary After Effects compositions. They cannot be translated to other NLEs. The translation generates a placeholder (colored solid with text indicating "MOGRT: [name] — manual rebuild required") at the same timeline position and duration. |
+| **Titles/text** | Essential Graphics text layers | Fusion Text+ or standard titles | Basic Title, Custom Title, or generators | Approximate. Font, size, color, position, and text content are preserved. Animation, effects, and complex layouts are simplified or lost. |
+| **Captions/subtitles** | CEA-708 caption track (`FormattedTextData` blob) | Subtitle track (text + timing) | Caption element in FCPXML | Full fidelity for text and timing. Styling (font, size, position, colors) is approximate — each NLE has a different styling model. |
+| **Markers** | Sequence markers (Comment, Chapter, Segmentation, WebLink) | Timeline markers with colors | Clip markers within storyline/connected clips | Full fidelity for position, name, notes, and color. Premiere's marker types (Chapter, Segmentation, WebLink) are mapped to Resolve/FCP markers with the type stored in the notes field. |
+| **Bin/folder structure** | Project panel bins (nested folders) | Media Pool bins (nested folders) | Events > Keyword Collections | Approximate for Premiere/Resolve (direct bin-to-bin mapping). Lossy for FCP (FCP uses Events and Keyword Collections, not hierarchical bins; the translation flattens to a single Event with keyword tags derived from bin names). |
+| **Nested sequences** | Sequence-in-sequence (compound clip) | Compound clip or nested timeline | Compound clip | Full fidelity for basic nesting. Multi-level nesting (nested within nested) is supported in all three NLEs. Multicam nesting requires special handling (see multicam row). |
+| **Multicam** | Multicam source sequence + multicam clip on timeline | Multicam timeline with angle switching | Multicam clip with angle selection | Approximate. All three NLEs support multicam, but the underlying models differ significantly. Premiere uses a source sequence with tracks-as-angles. Resolve uses a multicam timeline with synced angles. FCP uses a multicam clip created from synced clips. Angle count, sync method, and switching edit data are preserved where possible. |
+| **Clip metadata (custom)** | XMP metadata fields | Clip metadata in Media Pool | Metadata fields in Browser | Approximate. Standard metadata fields (scene, take, description) map across all three. Custom/proprietary metadata fields may not have equivalents. |
+| **Adjustment layers** | Adjustment Layer on V2+ | Adjustment Clip on V2+ | Not directly available (use Compound Clip with effects) | Approximate for Premiere→Resolve (direct equivalent). Lossy for →FCP (FCP has no adjustment layer; the translation applies the effects directly to the underlying clips or wraps the section in a Compound Clip). |
+
+---
+
+### Translation Data Model
+
+```python
+@dataclass
+class TranslationJob:
+    id: str                              # UUID v4
+    source_nle: str                      # "premiere", "resolve", "fcp"
+    target_nle: str                      # "premiere", "resolve", "fcp"
+    source_file_path: str                # Path to the source project file
+    target_file_path: str                # Path to the generated target file
+    source_sequences: list[str]          # Sequence names/IDs selected for translation
+    status: str                          # "pending", "reading", "transforming", "writing", "complete", "failed"
+    fidelity_report: FidelityReport | None
+    media_path_mappings: list[MediaPathMapping]  # Source path → target path remapping
+    created_at: datetime
+    completed_at: datetime | None
+    error: str | None
+
+@dataclass
+class MediaPathMapping:
+    source_path: str                     # Media path as referenced in the source project
+    target_path: str | None              # Remapped path for the target machine (None = same path)
+    exists_on_target: bool | None        # Whether the file exists at the target path
+    needs_transcode: bool                # Whether the media needs transcoding for the target NLE
+
+@dataclass
+class FidelityReport:
+    source_nle: str
+    target_nle: str
+    source_file: str
+    target_file: str
+    generated_at: datetime
+    sequences_translated: int
+
+    # Categorized results
+    fully_translated: list[FidelityItem]     # Exact equivalence
+    approximated: list[FidelityItem]         # Close but not exact
+    not_translatable: list[FidelityItem]     # Lost in translation
+    manual_steps_required: list[str]         # Ordered list of manual steps for the editor
+
+    # Aggregate metrics
+    total_features: int
+    full_fidelity_count: int
+    approximate_count: int
+    lost_count: int
+    fidelity_percentage: float               # (full + 0.5*approximate) / total * 100
+
+@dataclass
+class FidelityItem:
+    feature: str                             # "Cross dissolve at 0:15", "Lumetri grade on clip 3", etc.
+    category: str                            # "transition", "color", "effect", "audio", "structure"
+    source_description: str                  # What it is in the source NLE
+    target_description: str                  # What it becomes in the target NLE (or "dropped")
+    fidelity: TranslationFidelity
+    notes: str                               # Human-readable explanation
+    timecode: float | None                   # Timeline position (for locating in the target NLE)
+    affected_clips: list[str] | None         # Clip names/IDs affected
+    lut_file_path: str | None                # If a LUT was exported as a fallback
+```
+
+---
+
+### Fidelity Report Format
+
+```
+Translation Report: "Hollow Socks — Hero Ad v3"
+Source: Adobe Premiere Pro 2025 (.prproj)
+Target: DaVinci Resolve 20 (via FCPXML import)
+Date: 2027-01-18 09:15:22
+
+OVERVIEW
+========
+Total features analyzed: 47
+Fully translated:        38 (81%)
+Approximated:             6 (13%)
+Not translatable:         3 (6%)
+Overall fidelity score:  87%
+
+FULLY TRANSLATED (38 items)
+===========================
+  Clips: 24 clips across V1, V2, A1, A2 — timing and trim preserved exactly
+  Transitions: 3 Cross Dissolves — duration and alignment preserved
+  Markers: 8 markers — position, name, notes, and colors preserved
+  Captions: 12 caption blocks — text and timing preserved; styling approximated
+  Speed: Uniform 50% slow-motion on clips 7 and 14 — rate preserved
+  Audio: Volume adjustments on A1, A2 — dB values preserved
+  Structure: Bin hierarchy (5 bins, 2 levels deep) → Media Pool bins
+
+APPROXIMATED (6 items)
+======================
+  [0:15] Film Dissolve (V1, clips 3-4)
+    Source: Premiere Film Dissolve (32 frames, center-aligned)
+    Target: Resolve Cross Dissolve (32 frames, center-aligned)
+    Note: Film Dissolve has a non-linear luminance response that Cross
+          Dissolve does not replicate. The dissolve duration and position
+          are exact; the visual character differs subtly.
+
+  [0:03-0:28] Lumetri Color grade (5 clips on V1)
+    Source: Lumetri Basic Correction: Exposure +0.3, Contrast +15,
+            Temperature 6800K, Tint -5, Saturation 1.1
+    Target: Exported as LUT file (renders/luts/hero_ad_lumetri.cube)
+    Note: Lumetri parametric adjustments cannot map directly to Resolve's
+          node-based color pipeline. The exported LUT preserves the visual
+          look but is not editable as parametric controls in Resolve.
+          Load the LUT via Color page > LUT node.
+
+  [Full sequence] Audio track names → DaVinci Fairlight track names
+    Source: A1="Dialogue", A2="Music", A3="SFX"
+    Target: Fairlight tracks A1, A2, A3 with matching names
+    Note: Premiere track names are preserved as Resolve track names.
+          However, Resolve does not have the same "audio role" concept
+          that FCP uses. Track names serve as the organizational equivalent.
+
+  [0:08] Speed ramp on clip 5
+    Source: Premiere Time Remapping with 3 Bezier keyframes (100%→50%→100%)
+    Target: Resolve Retime Controls with 3 keyframes (100%→50%→100%)
+    Note: Keyframe positions and values are preserved. Bezier curve shapes
+          are approximated — the acceleration/deceleration at ramp boundaries
+          may feel slightly different. Manual curve adjustment recommended.
+
+  [0:12, 0:18] Caption styling
+    Source: Premiere captions — Montserrat Bold 48pt, #FFFFFF fill,
+            #000000 background with 80% opacity, 8px corner radius
+    Target: Resolve subtitles — Montserrat Bold 48pt, #FFFFFF fill,
+            black background (opacity and corner radius not supported)
+    Note: Resolve subtitle tracks support font, size, and color. Background
+          styling options are more limited. Corner radius is not available.
+
+  [0:22] Adjustment layer with Gaussian Blur
+    Source: Premiere Adjustment Layer on V2 (0:22-0:25) with Gaussian Blur
+            (radius: 15px)
+    Target: Resolve Adjustment Clip on V2 (0:22-0:25) with Gaussian Blur
+            (radius: 15px)
+    Note: Direct equivalent. Blur radius is mapped 1:1. However, the
+          rendering of Gaussian Blur may differ slightly between
+          Premiere's GPU implementation and Resolve's GPU implementation.
+
+NOT TRANSLATABLE (3 items)
+==========================
+  [0:00-0:03] Essential Graphics template "Animated Lower Third"
+    Source: MOGRT with 4 editable text fields, animated entrance/exit
+    Target: DROPPED — placeholder solid (blue, labeled "MOGRT: Animated
+            Lower Third") placed at 0:00-0:03 on V2
+    Action: Rebuild the lower third in Resolve using Fusion or the
+            built-in title tools. Text content from the MOGRT:
+            Line 1: "Maya Chen"
+            Line 2: "Creative Director"
+
+  [V1, clips 3 and 12] Warp Stabilizer effect
+    Source: Premiere Warp Stabilizer (Smooth Motion, 50%, Subspace Warp)
+    Target: DROPPED — Resolve has a Stabilizer in the Color page but
+            it cannot be auto-applied with Premiere's parameters
+    Action: Apply Resolve's Stabilizer manually on clips 3 and 12.
+            Use "Smooth" mode with ~50% smoothing for a similar result.
+
+  [A1, clip 8] iZotope RX De-noise plugin (VST)
+    Source: iZotope RX 11 Advanced De-noise (threshold: -30dB, reduction: 15dB)
+    Target: DROPPED — VST plugin not available in the target Resolve
+            installation
+    Action: If iZotope RX is installed in Resolve, manually apply it
+            with the same parameters. Otherwise, use Fairlight's built-in
+            noise reduction as an approximation.
+
+MANUAL STEPS AFTER IMPORT
+==========================
+1. Open the Resolve project and verify all media is linked correctly.
+   If media is offline, use Resolve's "Relink Media" to point to the
+   correct paths.
+2. Load the exported LUT file (renders/luts/hero_ad_lumetri.cube)
+   onto the 5 graded clips via Color page > LUT node.
+3. Rebuild the "Animated Lower Third" title at 0:00-0:03 using
+   Fusion Text+ or a Resolve title template.
+4. Apply Stabilizer on clips 3 and 12 (Color page > Stabilizer tab).
+5. Apply noise reduction on A1 clip 8 (Fairlight > Noise Reduction
+   or iZotope RX if installed).
+6. Review the speed ramp at 0:08 and adjust Bezier curves if the
+   acceleration feels different from the Premiere version.
+```
+
+---
+
+### Per-NLE Reading
+
+#### Reading Premiere Pro Projects (.prproj)
+
+Fully supported via the existing `caltools prproj inspect` infrastructure. The `.prproj` file is a gzip-compressed XML document. The reader:
+
+1. Decompresses the gzip container.
+2. Parses the XML using a streaming parser (to handle large projects — 100MB+ uncompressed XML is common for feature-length projects).
+3. Extracts sequence definitions: track layout, clip placement, trim points, speed effects, transitions, markers, captions, and bin structure.
+4. Resolves internal cross-references (object IDs linking clips to project items, project items to media files).
+5. Reads effect parameters from the `EffectFiltersBA` binary blobs where needed (volume, some built-in effects).
+6. Captures Lumetri Color settings as parametric values when possible, or flags them for LUT export.
+
+**Edge cases:**
+- **Team Projects**: Premiere Team Projects store data in Adobe's cloud, not in a local `.prproj`. These cannot be read directly. The editor must first convert to a local project (File > Manage Team Project > Convert to Local Project).
+- **Productions**: Premiere Productions use a `.prproj` per segment. The reader handles individual segments; the translation covers one `.prproj` at a time.
+- **Very large projects**: Projects with 1000+ clips and 50+ sequences may take 10-30 seconds to parse. The reader reports progress.
+
+#### Reading DaVinci Resolve Projects (.drp)
+
+The `.drp` file is a ZIP archive containing XML files and binary blobs. The reader:
+
+1. Extracts the ZIP archive to a temporary directory.
+2. Parses the main XML file (typically `Project.xml` or the file matching the project name).
+3. Handles Resolve's XML conventions: double-colon tag names (`<Timeline::Track>`), mixed units (frames in some contexts, seconds in others), and embedded binary data for effects.
+4. Extracts timeline structure: tracks, clips, timing (in frames), speed effects, markers, and bin organization.
+5. Reads color node data where possible (basic primary corrections). Complex node trees are flagged for LUT export.
+
+**Edge cases:**
+- **PostgreSQL-backed projects**: Resolve can store projects in a PostgreSQL database instead of `.drp` files. Database-backed projects cannot be read directly by the translation system. The editor must export from Resolve as FCPXML, OTIO, or AAF first.
+- **Fusion compositions**: Inline Fusion compositions (effects, titles, transitions built in Fusion) are stored as serialized Fusion comp data. These cannot be translated to other NLEs and are flagged as non-translatable.
+- **Resolve version differences**: The `.drp` format changes between major Resolve versions. The reader detects the version from metadata and adjusts parsing accordingly.
+
+#### Reading Final Cut Pro Projects (FCPXML)
+
+FCP does not use a directly readable project file in the filesystem. The editor exports an FCPXML file (File > Export XML) which the reader parses:
+
+1. Parse the FCPXML document (XML, typically 1-50MB for a complex project).
+2. Navigate the structural model: `<fcpxml>` > `<library>` > `<event>` > `<project>` > `<sequence>` > `<spine>`.
+3. Translate FCP's spine-and-connected-clips model to the abstract track-based model. The `<spine>` becomes V1. Connected clips on the spine become V2, V3, etc. (the translation must determine which track based on clip position and layering order).
+4. Map FCP roles (Dialogue, Music, Effects, custom roles) to audio track assignments.
+5. Extract timing in rational time format (`42/24s`) and convert to seconds.
+6. Read `<timeMap>` elements for speed effects and convert to abstract speed keyframes.
+7. Parse `<transition>` elements within the spine for transitions.
+8. Read `<caption>` elements for captions and `<marker>` elements for markers.
+
+**Edge cases:**
+- **Compound clips**: FCP compound clips are equivalent to nested sequences. The reader recursively parses compound clip definitions and creates nested abstract timelines.
+- **Multicam clips**: FCP multicam clips contain multiple angles as separate `<mc-source>` elements. The reader extracts all angles, determines which angle is active at each point in the timeline (from the `<mc-clip>` switching data), and creates the appropriate abstract multicam representation.
+- **Connected storylines**: FCP supports "connected storylines" — secondary storylines attached to clips in the primary storyline. These behave like V2+ tracks but with attachment semantics. The translation maps them to independent tracks, noting that the attachment relationship is lost.
+- **Auditions**: FCP auditions (multiple versions of a clip at the same timeline position, with one "active") have no direct equivalent in Premiere or Resolve. The active clip is translated; alternates are listed in the fidelity report for reference.
+
+---
+
+### Per-NLE Writing
+
+#### Writing to Premiere Pro (.prproj)
+
+Uses the existing `caltools prproj create` + `caltools prproj edit` infrastructure. This is the most mature writing path:
+
+1. Create a new `.prproj` shell with `prproj create`.
+2. Import media references with `prproj edit import_media`.
+3. Add sequences with `prproj edit add_sequence_from_spec`.
+4. Place clips with `prproj edit add_sequence_clip`.
+5. Link V/A pairs with `prproj edit link_clips`.
+6. Add transitions with `prproj edit add_video_transition`.
+7. Add markers with `prproj edit add_marker`.
+8. Add captions with `prproj edit add_caption`.
+
+The `.prproj` writer handles all unit conversions (seconds → ticks), internal cross-reference generation, and format-specific requirements.
+
+#### Writing to DaVinci Resolve
+
+Resolve does not have a documented `.drp` creation API. The writing path uses FCPXML as an interchange format:
+
+1. Generate an FCPXML 1.10 document from the abstract model using the FCPXML Generator.
+2. The editor imports the FCPXML into Resolve via File > Import > Timeline > FCPXML.
+3. Resolve reads the FCPXML and creates a timeline with the translated clips, transitions, markers, and captions.
+
+**Resolve-specific FCPXML considerations:**
+- Resolve's FCPXML import is more forgiving than FCP's — it accepts some non-standard FCPXML constructs.
+- Resolve ignores FCP-specific elements it does not understand (roles, auditions, connected storylines).
+- Media paths in the FCPXML must be absolute and point to files that exist on the target machine.
+
+Alternatively, if the Resolve Python API is available (Resolve is running with scripting enabled), the writer can use the live API to create the timeline programmatically:
+1. `mediaPool.AddTimeline(name)` to create the timeline.
+2. `mediaPool.ImportMedia(paths)` to add media.
+3. `timeline.InsertClipAtPosition()` for clip placement.
+4. `timeline.AddMarker()` for markers.
+
+The live API path is faster and provides immediate visual feedback in Resolve, but requires Resolve to be running.
+
+#### Writing to Final Cut Pro (FCPXML)
+
+Generate an FCPXML 1.11 document using the FCPXML Generator:
+
+1. Convert the abstract track-based model to FCP's spine-and-connected-clips model.
+   - V1 clips become the `<spine>` (primary storyline).
+   - V2+ clips become `<clip>` elements connected to the appropriate V1 clip (positioned using the `offset` attribute).
+   - Audio-only clips are connected with appropriate roles.
+2. Map audio track assignments to FCP roles. Default mapping: A1 → Dialogue, A2 → Music, A3 → Effects. Custom track names override the default mapping if they match known role names.
+3. Convert transitions to `<transition>` elements within the spine. Transitions between connected clips and spine clips use different FCPXML structures.
+4. Convert captions to `<caption>` elements with timing and basic styling.
+5. Convert markers to `<marker>` elements attached to the appropriate clips.
+6. Write the FCPXML to a file. The editor imports it via File > Import > XML.
+
+**FCP FCPXML import behavior:**
+- FCP creates a new Event for imported FCPXML content.
+- Media is linked by absolute path. If paths are incorrect, FCP shows clips as offline.
+- FCP validates FCPXML strictly — malformed documents are rejected with an error.
+
+---
+
+### Media Path Translation
+
+One of the most common failure modes in cross-NLE translation is broken media links. The source project references media at paths that do not exist on the target machine (different username, different drive letter, different OS).
+
+```python
+@dataclass
+class PathRemappingConfig:
+    rules: list[PathRemappingRule]
+
+@dataclass
+class PathRemappingRule:
+    source_prefix: str               # e.g., "/Users/maya/Media/"
+    target_prefix: str               # e.g., "/Volumes/Shared/Media/"
+    case_sensitive: bool             # macOS is case-insensitive by default
+```
+
+**Automatic path resolution:**
+1. For each media reference in the source project, check if the file exists at the original path.
+2. If it does not exist, attempt common path transformations:
+   - Replace the username in the path (`/Users/maya/` → `/Users/editor/`)
+   - Search known media directories (Desktop, Documents, external drives) for files with the same name and size.
+   - If the workspace has a `source/` directory with symlinks, resolve through the symlinks.
+3. If automatic resolution fails, prompt the editor for a path remapping rule ("Where is your media? Select the root folder.").
+4. Apply the remapping rule to all media references in the project.
+
+**Media transcoding:**
+- Some media formats are not supported by all NLEs. For example, Premiere supports MXF OP1a natively, but FCP's FCPXML import may expect ProRes or H.264.
+- The translation system detects format incompatibilities and offers to transcode media to a compatible format before translation.
+- Transcoding is optional and explicit — the editor must confirm before any media files are modified.
+
+---
+
+### Edge Cases and Error Handling
+
+- **Circular nested sequences**: Premiere allows (and occasionally produces through bugs) circular sequence references (Sequence A contains Sequence B which contains Sequence A). The reader detects cycles and breaks them, flagging the circular reference in the fidelity report.
+- **Missing media in source project**: If the source project has offline clips (media files that were moved or deleted), the translation preserves the clip metadata (name, duration, position) and creates an offline placeholder in the target project. The fidelity report lists all offline clips.
+- **Frame rate mismatches**: If the source project has a 29.97fps timeline but the target NLE defaults to 25fps, the translation preserves the source frame rate. The fidelity report warns if the target NLE might reinterpret the frame rate.
+- **Color space assumptions**: Premiere uses Rec.709 by default. Resolve may be configured for ACES, DaVinci Wide Gamut, or Rec.709. FCP uses Rec.709 or Wide Gamut HDR. The translation flags the source color space and warns if the target NLE's default differs.
+- **Large projects (1000+ clips)**: Translation time scales linearly with clip count. A 100-clip project translates in 2-5 seconds. A 1000-clip project takes 20-50 seconds. Progress is reported incrementally.
+- **Concurrent timelines**: Multi-sequence projects translate each sequence independently. Cross-sequence references (e.g., a nested sequence from one timeline used in another) are resolved by translating the referenced sequence first and maintaining the reference in the target project.
+- **Mixed frame rates in source clips**: Source clips at different frame rates within the same timeline. The translation preserves the interpret-fps setting from the source project so that clips play at the intended speed in the target NLE.
+- **Right-to-left text in captions**: Arabic and Hebrew captions use RTL text direction. The translation preserves the text direction attribute where the target NLE supports it (FCP and Resolve do; Premiere's caption format embeds direction in the text blob).
+
+
+---
+
 
 ## Summary
 
