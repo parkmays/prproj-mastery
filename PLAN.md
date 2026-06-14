@@ -9891,7 +9891,7 @@ If the user activates voice while a previous voice command is still being proces
 | Memory overhead (STT helper process) | < 50 MB | macOS SFSpeechRecognizer |
 | Memory overhead (Whisper base.en) | < 200 MB | whisper.cpp with Metal acceleration |
 | CPU usage during recording | < 5% | Audio capture + STT on a dedicated thread |
-## Feature: Smart Conforming and Auto-Relink
+## Feature 4: Smart Conforming and Auto-Relink
 
 Automatically relink proxy media to full-resolution originals and handle media management across different storage locations. This solves the common post-production problem: footage was edited with proxies (or on a laptop with local copies), and now needs to be relinked to the original camera files on a NAS/SAN/external drive.
 
@@ -10523,7 +10523,7 @@ When originals are on iCloud, Dropbox, or Google Drive and have been evicted (st
 ---
 
 
-## Feature: AI-Powered Color Matching
+## Feature 5: AI-Powered Color Matching
 
 Analyze the color grade of a reference image or clip, then generate color correction parameters or LUT files that match the look across all clips in a sequence. This bridges the gap between the agent's editing capabilities and the colorist's workflow, providing a starting point that gets 70-80% of the way to a final grade.
 
@@ -10936,7 +10936,7 @@ class ColorMatchSession:
 ---
 
 
-## Feature: Revision History and Version Control
+## Feature 6: Revision History and Version Control
 
 Git-like version control for sequences. Every edit creates a checkpoint. Users can branch, diff, and roll back sequences. Visual diff shows what changed between versions. This provides safety (undo any mistake), collaboration context (what changed and why), and creative exploration (branch to try alternatives without destroying the current version).
 
@@ -11496,7 +11496,7 @@ If a sequence is deleted and a new sequence is created with the same name:
 - The new sequence starts fresh history
 - The user can still browse the old sequence's history by ID
 - A "deleted sequences" view shows sequences with history but no current file
-## Feature: Client Review Portal
+## Feature 7: Client Review Portal
 
 Generate a shareable review link from any sequence. Clients watch a watermarked preview, leave timestamped comments, draw annotations on frames, and approve or reject the cut. All feedback syncs back to the editor's NLE timeline as colored markers. No client account or login is required — the link is the access credential.
 
@@ -11939,7 +11939,7 @@ The review workflow is largely NLE-agnostic because the heavy lifting (rendering
 ---
 
 
-## Feature: Automated QC and Delivery Specs
+## Feature 8: Automated QC and Delivery Specs
 
 Pre-flight quality control checks before export. Verify that the sequence meets technical delivery requirements — audio levels, safe zones, resolution, format compliance, and accessibility standards — before the editor discovers problems after rendering a full-resolution deliverable. The QC system catches errors in seconds that would otherwise cost hours of re-rendering and re-uploading.
 
@@ -12255,7 +12255,7 @@ Editors can create, save, and share custom delivery spec presets:
 ---
 
 
-## Feature: AI Scene Detection and Smart Logging
+## Feature 9: AI Scene Detection and Smart Logging
 
 Automatically detect scene boundaries, identify recurring subjects (people, products, locations), and build a searchable tagged media database. This turns hours of unorganized footage into a structured, searchable asset library that works across workspaces and across NLEs.
 
@@ -12671,7 +12671,7 @@ Cross-workspace search queries all workspace search indices simultaneously and r
 ---
 
 
-## Feature: Cross-NLE Project Translation
+## Feature 10: Cross-NLE Project Translation
 
 Open a Premiere project in Resolve, or an FCP library in Premiere, with full fidelity. Not lowest-common-denominator EDL/AAF/OTIO translation — intelligent mapping of NLE-specific features to their closest equivalents in the target NLE, with a detailed fidelity report documenting what translated perfectly, what was approximated, and what could not be translated.
 
@@ -13130,6 +13130,7285 @@ class PathRemappingRule:
 
 ---
 
+
+## Feature 11: AI Storyboard Generator
+
+### Overview
+
+The AI Storyboard Generator transforms a natural language creative brief into a structured, visual storyboard complete with AI-generated reference frames, shot descriptions, camera direction, timing estimates, and audio notes. The storyboard serves as both a pre-production planning document (exportable as PDF or PNG contact sheet) and a machine-readable blueprint that the agent can later fill with real footage, bridging the gap between ideation and edit.
+
+### Input: The Creative Brief
+
+The user provides a free-form text description of what they want to create. The system accepts varying levels of specificity:
+
+- **Minimal brief**: "30-second product ad for a wireless speaker, outdoor lifestyle feel, summer energy"
+- **Structured brief**: includes target platform, aspect ratio, tone, number of shots, specific product features to highlight, music direction
+- **Reference-augmented brief**: text brief plus one or more reference videos or images that the agent analyzes to extract structure, pacing, and visual style before generating
+
+The agent parses the brief into a `StoryboardSpec` that drives generation:
+
+```
+StoryboardSpec:
+  title: str                          # Working title for the storyboard
+  description: str                    # Full brief text, preserved verbatim
+  target_duration_seconds: float      # Total duration (e.g., 30.0)
+  aspect_ratio: str                   # "16:9", "9:16", "1:1", "4:5"
+  resolution: (int, int)             # Canvas resolution (1920x1080, 1080x1920, etc.)
+  platform: str | None               # "youtube", "instagram_reels", "tiktok", "broadcast", etc.
+  tone: str | None                    # "energetic", "cinematic", "authentic/ugc", "corporate"
+  structure: str | None               # "hook-body-cta", "before-after-bridge", "problem-agitate-solution"
+  panel_count: int | None             # User-specified panel count (default: auto from duration)
+  music_direction: str | None         # "upbeat electronic", "acoustic guitar", "orchestral swell"
+  brand_kit: BrandKit | None          # Colors, fonts, logo path if provided
+  reference_analysis: list[dict] | None  # Parsed analysis of reference videos/images
+```
+
+When `panel_count` is not specified, the system auto-calculates based on `target_duration_seconds` and `structure`:
+
+- For 15-second content: 4-6 panels (avg 2.5-3.75s each)
+- For 30-second content: 6-10 panels (avg 3-5s each)
+- For 60-second content: 10-16 panels (avg 3.75-6s each)
+- For 2+ minute content: 16-24 panels with section grouping
+
+### Data Model
+
+```
+@dataclass
+class StoryboardPanel:
+    panel_number: int                  # 1-indexed sequential number
+    section: str                       # "hook", "body", "cta", "intro", "transition", etc.
+    shot_description: str              # "Close-up of speaker sitting on a sunlit picnic blanket..."
+    camera_direction: CameraDirection  # Structured camera notes
+    estimated_duration_seconds: float  # How long this panel should occupy on screen
+    cumulative_start_seconds: float    # Timeline position (sum of all previous durations)
+    reference_image_path: str | None   # Path to AI-generated reference frame
+    reference_image_prompt: str        # The prompt used to generate the reference image
+    audio_notes: AudioNotes           # What should be heard during this panel
+    text_overlay: str | None           # On-screen text, caption, or title card text
+    transition_in: str | None          # "cut", "dissolve", "wipe-left", etc.
+    transition_out: str | None
+    tags: list[str]                    # Semantic tags for footage matching: ["product", "outdoor", "close-up"]
+    footage_match: FootageMatch | None # Populated later when real footage is matched
+
+@dataclass
+class CameraDirection:
+    shot_size: str                     # "extreme-wide", "wide", "medium", "medium-close", "close-up", "extreme-close"
+    camera_movement: str               # "static", "pan-left", "pan-right", "tilt-up", "tilt-down",
+                                       # "tracking", "dolly-in", "dolly-out", "handheld", "drone"
+    angle: str                         # "eye-level", "low-angle", "high-angle", "birds-eye", "dutch"
+    composition_notes: str             # "Rule of thirds, subject left. Negative space right for text overlay."
+    lighting: str | None               # "golden hour backlight", "studio key light", "natural overcast"
+
+@dataclass
+class AudioNotes:
+    music_cue: str | None              # "Beat drops here", "Music swells", "Quiet intro"
+    voiceover_text: str | None         # VO script for this panel
+    sfx: list[str]                     # ["whoosh", "impact", "ambient nature"]
+    audio_source: str                  # "music_only", "vo_over_music", "natural_sound", "silence"
+
+@dataclass
+class FootageMatch:
+    source_path: str                   # Path to matched source clip
+    trim_start_seconds: float          # In-point in the source
+    trim_end_seconds: float            # Out-point in the source
+    match_confidence: float            # 0.0-1.0 how well the footage matches the panel
+    match_notes: str                   # "Good shot size match, slightly different lighting"
+
+@dataclass
+class Storyboard:
+    id: str                            # UUID
+    title: str
+    spec: StoryboardSpec
+    panels: list[StoryboardPanel]
+    created_at: str                    # ISO 8601
+    updated_at: str
+    version: int                       # Incremented on each edit
+    status: str                        # "draft", "approved", "in_production"
+    total_duration_seconds: float      # Sum of all panel durations
+    sequence_id: str | None            # Linked sequence ID once converted
+```
+
+### Generation Pipeline
+
+**Stage 1: Brief Analysis and Structure Planning**
+
+The agent parses the brief and determines the narrative structure. If reference videos are provided, the agent runs `media-analyze-content-batch` on them first, extracting:
+
+- Shot count and average duration
+- Pacing pattern (accelerating cuts, steady rhythm, varied)
+- Visual style (color palette, lighting, shot sizes used)
+- Narrative structure (how the reference maps to hook/body/CTA or other frameworks)
+- Text overlay style and frequency
+
+This analysis seeds the storyboard structure. Without references, the agent uses the `structure` field from the spec (defaulting to hook-body-CTA for ads, linear narrative for other content).
+
+**Stage 2: Panel Script Generation**
+
+The agent generates the full set of `StoryboardPanel` objects with shot descriptions, camera direction, timing, and audio notes. Each panel's description is written as a visual sentence that doubles as an image generation prompt seed. The agent balances:
+
+- Shot variety: avoids consecutive panels with the same shot size or camera movement
+- Pacing arc: timing follows the narrative structure (shorter panels in hooks, longer in body sections)
+- Audio continuity: music cues and VO are distributed realistically across the timeline
+- Platform conventions: TikTok storyboards favor quick cuts and close-ups; YouTube favors wider shots and longer holds
+
+**Stage 3: Reference Image Generation**
+
+For each panel, the agent generates a reference image using `media-generate-image-nanobanana-2` (default) or `media-generate-image-openai` (if user requests higher fidelity). The image prompt is derived from:
+
+1. The panel's `shot_description`
+2. The `camera_direction` (shot size, angle, composition)
+3. Global style context from the brief (tone, lighting, color palette)
+4. Brand kit constraints (if provided): dominant colors, product appearance
+
+Image generation settings:
+- Aspect ratio matches the storyboard's `aspect_ratio` field
+- Resolution: 1024x1024 for square, 1024x576 for landscape, 576x1024 for portrait (reference-quality, not final)
+- Style consistency: the agent prepends a style preamble to every prompt to maintain visual cohesion across panels
+
+Images are saved to the workspace under `source/storyboard/{storyboard_id}/panel_{N}.png`.
+
+**Stage 4: Assembly and Review**
+
+The agent assembles the complete `Storyboard` object and saves it as JSON at `sequences/storyboards/{title_slug}.storyboard.json`. It then presents the storyboard to the user with:
+
+- A summary of the structure (panel count, total duration, section breakdown)
+- Links to each reference image
+- A sequence link if the user wants timeline preview
+
+### Export Formats
+
+**PDF Export**
+
+The agent generates a printable storyboard PDF using a structured layout:
+
+- Header: title, date, aspect ratio, target duration, platform
+- Grid layout: 2-3 panels per row (landscape) or 1-2 per row (portrait storyboards)
+- Each panel cell contains:
+  - Reference image (scaled to fit)
+  - Panel number and section label
+  - Shot description (2-3 lines)
+  - Camera direction shorthand (e.g., "CU / Static / Eye-level")
+  - Duration
+  - Audio notes (VO text in quotes, music/SFX as icons or shorthand)
+- Footer: total duration, page number
+
+Implementation: the agent constructs an HTML template, renders it to PDF using a headless approach (the `web-scrape-page` tool's rendering engine can be repurposed, or a dedicated `storyboard-export-pdf` command is added to caltools).
+
+**PNG Contact Sheet**
+
+A single image with all panels arranged in a grid. Useful for sharing in chat apps or social media. Generated via ffmpeg's tile filter or canvas composition from the individual panel images.
+
+**JSON Export**
+
+The raw `Storyboard` JSON, machine-readable, for import into other tools or for version control.
+
+**Sequence Blueprint**
+
+A Wideframe sequence (`.wfseq.json`) where each panel becomes a placeholder clip:
+
+- Each panel's reference image is placed on V1 with duration matching `estimated_duration_seconds`
+- VO text (if any) is added as captions on the caption track
+- Markers are placed at section boundaries (hook start, body start, CTA start)
+- The sequence can be previewed in the timeline, giving a rough animatic
+
+The blueprint sequence is created via `sequence-create` with resolution and frame rate from the spec, then `sequence-clips-add` for the reference images, `sequence-captions-add` for VO text, and `sequence-markers-add` for section labels.
+
+### Footage Matching Workflow
+
+When real footage arrives, the agent uses the storyboard as a matching template:
+
+1. **Analyze incoming footage** with `media-analyze-content-batch` and `media-transcript-get-batch`
+2. **Match each panel** by comparing:
+   - Panel tags against footage content analysis (semantic matching)
+   - Panel shot size/camera movement against detected shot characteristics
+   - Panel duration against available clip lengths
+   - Panel audio requirements against clip audio content
+3. **Score matches** on a 0-1 confidence scale based on tag overlap, visual similarity, and duration fit
+4. **Present matches to user** for approval, with alternatives ranked by confidence
+5. **Build the real sequence** by replacing reference images with matched footage clips, preserving the storyboard's timing structure (with adjustments for actual clip durations)
+
+The matching process populates each panel's `footage_match` field and creates a new sequence that references real clips instead of reference images. The agent uses `media-track-by-frames` to find precise cut points rather than relying on approximate analysis timestamps.
+
+### Per-NLE Storyboard-to-Sequence Conversion
+
+**Premiere Pro**
+
+The storyboard's sequence blueprint is exported via `sequence-export-premiere`. Each panel's reference image becomes a still clip on V1 with the specified duration. Markers for section boundaries are exported as sequence markers. If real footage has been matched, the agent uses `prproj edit` with `add_clip_with_media` to replace stills with video clips. Bins are created in the project to mirror the storyboard's section structure (e.g., `/Storyboard/Hook`, `/Storyboard/Body`, `/Storyboard/CTA`).
+
+**DaVinci Resolve**
+
+The sequence blueprint is exported as an FCPXML timeline (DaVinci Resolve imports FCPXML natively). Each panel becomes a still generator clip with the appropriate duration. Section markers are exported as timeline markers. The Python scripting API (`resolve.GetProjectManager()...`) can be used to create media pool bins matching the storyboard sections and import reference images.
+
+Fallback: if FCPXML import is unavailable or the Resolve scripting bridge is not connected, the agent exports the storyboard as a flat folder structure with numbered images and a `storyboard_import.txt` guide file that tells the user which clips go where.
+
+**Final Cut Pro**
+
+When FCP support is available (currently on the roadmap), the storyboard blueprint would be exported as FCPXML, which FCP imports natively. Each panel becomes a still clip in a storyline. Roles can be assigned to match storyboard sections (Hook, Body, CTA). Keywords are applied to each clip matching the panel's tags for FCP's keyword-based organization.
+
+Until FCP is officially supported, the Premiere Pro export path is the recommended handoff.
+
+### Iterative Refinement
+
+The agent supports conversational editing of the storyboard:
+
+- **"Make panel 3 more dramatic"**: The agent rewrites panel 3's shot description, camera direction (e.g., switching from eye-level static to low-angle dolly-in), and regenerates the reference image. The storyboard version is incremented.
+- **"Add a testimonial section after panel 5"**: The agent inserts new panels (e.g., 2-3 testimonial panels), renumbers subsequent panels, adjusts cumulative timing, and regenerates reference images for the new panels. Total duration is recalculated.
+- **"Swap panels 4 and 7"**: The agent reorders panels, updates `panel_number` and `cumulative_start_seconds` for all affected panels. Reference images are preserved; only metadata changes.
+- **"Make it 15 seconds instead of 30"**: The agent halves panel durations proportionally, merges panels where necessary to maintain coherence, and may reduce panel count. Reference images may be regenerated if shot descriptions changed.
+- **"Use this style instead" (with reference image/video)**: The agent re-analyzes the reference, extracts the new style direction, and regenerates all reference images with the updated style preamble.
+
+Each edit operation increments the storyboard's `version` field and updates `updated_at`. The previous version is not automatically preserved (the agent relies on the workspace's general file versioning if available, or the user can request explicit version snapshots).
+
+### Template Marketplace Integration
+
+Storyboards can be saved as reusable templates by stripping project-specific content:
+
+- Reference images are removed (or replaced with style-neutral placeholders)
+- Shot descriptions are generalized ("Product hero shot" instead of "Close-up of SoundWave X speaker")
+- Tags are preserved as matching criteria
+- Timing structure is preserved
+
+Templates are saved to a shared template directory and can be loaded by other workspaces. When a template is loaded, the agent re-generates reference images based on the new brief's context while preserving the template's structure, pacing, and camera direction.
+
+### Edge Cases
+
+- **No clear structure in brief**: The agent defaults to a linear 8-panel storyboard with even timing and prompts the user: "I've created a basic structure. Would you like to specify a narrative framework (hook-body-CTA, before-after-bridge, problem-agitate-solution)?"
+- **Duration too short for panel count**: If the user requests 20 panels in a 15-second video, the agent warns that average panel duration would be under 1 second and suggests reducing panel count.
+- **Image generation failure**: If a reference image fails to generate (content policy, service outage), the agent creates a placeholder panel with a text-only description and retries with a modified prompt. The panel is marked with `reference_image_path: None` and a `generation_error` note.
+- **Mixed aspect ratios**: If the brief targets multiple platforms (YouTube + TikTok), the agent creates separate storyboards per aspect ratio, sharing the same narrative structure but adapting framing and composition for each canvas.
+- **Reference video longer than target**: When a reference video is significantly longer than the target duration, the agent extracts the structural pattern from a representative segment rather than trying to compress the entire reference into the target duration.
+- **Brand kit conflicts with AI generation**: Some brand elements (specific product photos, logos with exact colors) are better served by compositing real assets than generating them with AI. The agent identifies panels where brand assets should be used directly and marks them as "use brand asset" rather than generating a reference image.
+
+### UI/UX
+
+In the CalUI interface:
+
+- The storyboard is displayed as a horizontally scrollable strip of panels or a grid view
+- Each panel shows the reference image, shot description, and timing
+- Users can click a panel to see full details (camera direction, audio notes, tags)
+- Drag-and-drop reordering is supported
+- A "Preview as Animatic" button opens the blueprint sequence in the sequence timeline
+- Real footage can be dragged onto panels to create matches
+- Export buttons for PDF, PNG, and Premiere/Resolve are available in the storyboard toolbar
+
+The agent links to the storyboard file in its responses, and the CalUI renders it inline as a visual storyboard rather than raw JSON.
+
+---
+
+## Feature 12: Automatic Music Sync and Beat Matching
+
+### Overview
+
+Automatic Music Sync and Beat Matching analyzes music tracks to detect beats, bars, drops, and energy curves, then auto-aligns clip cuts to the musical structure. This enables music-video-style editing where visual cuts land precisely on musical events, creating a sense of rhythm and energy that would otherwise require painstaking manual frame-matching.
+
+### Music Analysis Pipeline
+
+The music analysis pipeline combines multiple tools to build a complete understanding of a track's musical structure.
+
+**Step 1: Transient Detection**
+
+Using `media-audio-peaks`, the system detects transients (sharp audio onsets) in the music track. Transients correspond to drum hits, percussive events, and other rhythmic markers. Parameters:
+
+- `--start-seconds` / `--end-seconds`: limit analysis to a specific region
+- `--max-peaks`: control density of detected transients (default: auto-scaled to track length)
+
+For music-heavy content, the system expects many peaks (every beat), so `--max-peaks` is set high initially, then filtered to the strongest transients for beat grid construction.
+
+**Step 2: Energy Curve Analysis**
+
+Using `media-analyze-lufs-adaptive`, the system builds an energy profile of the track:
+
+- LUFS keyframes where loudness changes beyond a threshold
+- These keyframes map to structural boundaries: verse-to-chorus transitions, drops, breakdowns, buildups
+
+Using `media-audio-envelope`, the system gets a finer-grained RMS amplitude envelope that reveals the "loudness shape" over time. This is used for energy-matched clip selection.
+
+**Step 3: BPM and Beat Grid Construction**
+
+From the transient timestamps, the system constructs a beat grid:
+
+1. Compute inter-onset intervals (IOIs) between consecutive transients
+2. Cluster IOIs to find the dominant interval (the beat period)
+3. BPM = 60 / beat_period
+4. Quantize transient timestamps to a regular grid at the detected BPM
+5. Identify downbeats (bar boundaries) by analyzing accent patterns in the transient amplitudes
+6. Time signature inference: most common is 4/4; 3/4 and 6/8 are detected by grouping patterns
+
+For tracks with tempo changes (accelerando, ritardando, or tempo map changes), the system segments the track and computes per-segment BPMs. The beat grid is piecewise-linear across segments.
+
+**Step 4: Structural Section Detection**
+
+Combining energy curves with beat grid analysis, the system identifies musical sections:
+
+- **Intro**: low energy, sparse instrumentation, often before the first downbeat emphasis
+- **Verse**: moderate energy, relatively stable dynamics
+- **Pre-chorus/Buildup**: rising energy, often increasing rhythmic density or pitch
+- **Chorus/Drop**: peak energy, full instrumentation, strongest transients
+- **Bridge/Breakdown**: reduced energy, often a key or texture change
+- **Outro**: declining energy, fading or sparse
+
+Section detection uses energy contour analysis: the system looks for sustained energy level changes that last at least 4 bars. Short energy fluctuations within a section are not treated as section boundaries.
+
+Implementation: ffmpeg audio filters provide the raw signal data. The `astats` filter gives RMS levels; `ebur128` gives LUFS. The agent processes these with custom logic to build the beat grid and section map. For complex tracks, `media-analyze-content-batch` can be used on the audio file with a `--custom-prompt` asking specifically about musical structure, BPM, key changes, and section boundaries.
+
+### Beat Grid Data Model
+
+```
+@dataclass
+class Beat:
+    time_seconds: float          # Precise timestamp of the beat
+    beat_number: int             # Position within the bar (1, 2, 3, 4 for 4/4)
+    bar_number: int              # Which bar this beat belongs to
+    strength: float              # 0.0-1.0, amplitude of the transient at this beat
+    is_downbeat: bool            # True if this is beat 1 of the bar
+
+@dataclass
+class Section:
+    name: str                    # "intro", "verse1", "chorus1", "bridge", "drop", "buildup", "outro"
+    start_seconds: float
+    end_seconds: float
+    start_bar: int
+    end_bar: int
+    energy_level: float          # 0.0-1.0, average energy in this section
+    bpm: float                   # BPM for this section (may differ across sections)
+
+@dataclass
+class BeatGrid:
+    track_path: str              # Path to the analyzed music file
+    duration_seconds: float
+    global_bpm: float            # Dominant BPM across the track
+    time_signature: str          # "4/4", "3/4", "6/8"
+    beats: list[Beat]
+    sections: list[Section]
+    energy_keyframes: list[dict] # From LUFS analysis: [{time_seconds, lufs}]
+    key: str | None              # Musical key if detected ("C major", "A minor")
+
+    def beats_in_range(self, start: float, end: float) -> list[Beat]:
+        """Return beats within a time range."""
+        ...
+
+    def bars_in_range(self, start: float, end: float) -> list[list[Beat]]:
+        """Return bars (grouped beats) within a time range."""
+        ...
+
+    def section_at(self, time: float) -> Section | None:
+        """Return the section containing the given time."""
+        ...
+
+    def next_beat(self, time: float) -> Beat:
+        """Return the nearest beat at or after the given time."""
+        ...
+
+    def next_downbeat(self, time: float) -> Beat:
+        """Return the nearest downbeat at or after the given time."""
+        ...
+```
+
+### Cut Modes
+
+The system supports multiple cut modes that determine how clip boundaries align to the beat grid.
+
+**Mode 1: Cut on Every Beat**
+
+Every beat in the beat grid becomes a potential cut point. Clips are trimmed to exactly fill one beat interval. This creates a rapid-fire montage effect.
+
+- Best for: high-energy montages, product showcase reels, action sports
+- Typical clip duration: 0.3-0.5s at 120-150 BPM
+- Caution: at high BPM, every-beat cutting can feel frenetic; the system warns if clips would be shorter than 8 frames
+
+**Mode 2: Cut on Every Other Beat**
+
+Cuts land on beats 1 and 3 (in 4/4 time), creating a half-time feel. Each clip spans two beats.
+
+- Best for: moderate-energy content, lifestyle videos, travel montages
+- Typical clip duration: 0.6-1.0s at 120-150 BPM
+
+**Mode 3: Cut on Bars**
+
+Cuts land only on downbeats (beat 1 of each bar). Each clip spans a full bar.
+
+- Best for: narrative content, interview B-roll, cinematic sequences
+- Typical clip duration: 1.6-2.0s at 120-150 BPM
+
+**Mode 4: Build to Drop**
+
+Cut frequency accelerates toward a musical drop or climax, then holds or slows after it. The pacing curve is:
+
+- Pre-buildup: cuts on bars (every 4 beats)
+- Buildup: cuts accelerate from bars to every-other-beat to every-beat as the drop approaches
+- Drop: cut on the drop itself, then hold the "hero" clip for 2-4 bars
+- Post-drop: resume bar-level cutting or switch to a steady rhythm
+
+This mode uses the `Section` data to identify buildup and drop sections. If no drop is detected, the system falls back to bar-level cutting.
+
+**Mode 5: Match Energy**
+
+Clip selection and pacing correlate with the music's energy level at each point in the timeline:
+
+- High energy sections get faster cuts and higher-motion clips
+- Low energy sections get longer holds and calmer footage
+- The system uses `media-analyze-content-batch` to score each available clip for "motion energy" (movement, brightness variation, subject count) and pairs high-energy clips with high-energy music sections
+
+Implementation: the agent sorts available clips by energy score, then assigns them to sections: highest-energy clips to chorus/drop sections, lower-energy clips to verse/bridge sections. Within each section, clip order is randomized or follows the user's specified order.
+
+**Mode 6: Custom Pattern**
+
+The user specifies a repeating pattern of cut behaviors, for example: "cut, hold, cut, cut, hold" means: cut on beat 1, hold through beat 2 (extending the clip), cut on beat 3, cut on beat 4, hold through beat 1 of the next bar. The pattern repeats for the duration of the music.
+
+Pattern syntax: comma-separated tokens where:
+- `cut` = place a cut at this beat
+- `hold` = extend the current clip through this beat (no cut)
+- `2x` = hold for 2 beats
+- `4x` = hold for 4 beats (one bar in 4/4)
+
+Example: `cut, hold, cut, 2x` produces cuts at beats 1, 3, and then holds for a full bar before repeating.
+
+### Time-Stretching and Speed Ramping
+
+Instead of (or in addition to) cutting clips to match musical phrases, the system can time-stretch clips:
+
+**Speed-ramp to musical phrase**: a clip's playback speed is adjusted so it fills an exact musical phrase without cutting. For example, a 3.2-second clip is speed-ramped to 0.94x to fill a 3.4-second phrase (two bars at 140 BPM).
+
+**Slow-motion on verse, normal speed on chorus**: the system applies per-section speed adjustments:
+- Verse sections: `speed: 0.5` (slow-mo) using `sequence-clips-update` with speed parameter
+- Chorus sections: `speed: 1.0` (normal)
+- Transition sections (pre-chorus): speed ramps from 0.5 to 1.0 linearly
+
+**Speed ramp constraints**:
+- Minimum speed: 0.1x (10% speed, very slow)
+- Maximum speed: 4.0x (for time-lapse effects)
+- Speed changes that would require the source clip to be longer than available footage are flagged
+- For high-frame-rate sources (60fps, 120fps), `interpret_fps` is used instead of `speed` for optical slow motion
+
+Implementation via `sequence-clips-update` with `speed` field. For sources shot at high frame rate, `sequence-media-set --interpret-fps` is used to achieve true slow motion without interpolation artifacts.
+
+### Workflow
+
+1. **Import music**: User provides a music track (mp3, wav, aac, etc.) or generates one via `media-generate-music`
+2. **Analyze**: Agent runs the music analysis pipeline (transients, energy, beat grid, sections)
+3. **Report**: Agent presents the analysis: BPM, time signature, section map, total duration. Asks user to confirm or adjust.
+4. **Select cut mode**: User chooses a cut mode or accepts the agent's recommendation based on content type
+5. **Clip pool**: Agent identifies available clips (from workspace bins, source directory, or user-specified footage)
+6. **Arrange**: Agent arranges clips on the timeline, aligning cuts to the beat grid per the selected mode
+7. **Speed-ramp** (if applicable): Agent applies speed adjustments to fill exact musical phrases
+8. **Review**: Agent presents the sequence link for timeline preview
+9. **Iterate**: User requests adjustments ("make the chorus cuts faster", "hold the hero shot longer on the drop")
+
+### Sequence Construction
+
+The agent builds the music-synced sequence using standard sequence operations:
+
+1. `sequence-create` with resolution and frame rate matching the target platform
+2. Music track placed on A1 via `sequence-clips-add` (full duration)
+3. Video clips placed on V1 via `sequence-clips-add`, with `trim_start_seconds` and `trim_end_seconds` calculated to align clip boundaries with beat grid timestamps
+4. Each clip's timeline position (`position_seconds`) is set to the exact beat timestamp from the `BeatGrid`
+5. Speed adjustments via `sequence-clips-update` with `speed` field
+6. Section markers via `sequence-markers-add` to label intro, verse, chorus, drop, etc.
+
+**Timing precision**: Beat timestamps are calculated to millisecond precision. The sequence system stores times as float seconds, which provides sufficient precision for beat-aligned editing. At 120 BPM, one beat = 0.5s; the system quantizes clip boundaries to the nearest beat with sub-frame accuracy.
+
+**Gap prevention**: After arranging all clips, the agent verifies that no gaps exist between consecutive clips on V1 (unless intentional for the cut mode). If a clip pool is exhausted before the music ends, the agent either: (a) loops back to the beginning of the clip pool, (b) extends the last clip to fill the remaining time, or (c) reports the shortfall to the user.
+
+### Per-NLE Implementation
+
+**Premiere Pro**
+
+The beat-synced sequence is exported via `sequence-export-premiere`. Clip boundaries, speeds, and audio placement are all preserved in the `.prproj`. Section markers are exported as sequence markers with color coding (green for verse, red for chorus, blue for bridge). Speed ramps are exported as `<PlaybackSpeed>` values on each clip.
+
+For users already working in Premiere, the agent can use `prproj edit` to add beat-aligned clips directly into an existing project:
+- `add_clip_with_media` with precise `start_seconds` and `duration_seconds` matching beat intervals
+- `update_clip_speed` for speed-ramped clips
+- `add_marker` for section labels on the sequence
+
+**DaVinci Resolve**
+
+The sequence is exported as FCPXML, which Resolve imports. Clip timing, speed effects, and markers are all supported in FCPXML. Speed ramps in Resolve use the "Retime Controls" feature, which FCPXML supports via the `timeMap` element.
+
+Via the Resolve Python scripting API, the agent can:
+- Create a new timeline from the beat grid
+- Add clips with `AddClip()` at precise frame positions
+- Apply speed effects via `SetClipProperty("Speed", value)`
+- Add markers via `AddMarker()` with section labels
+
+Fallback: if the scripting bridge is unavailable, the agent exports the sequence as FCPXML and provides import instructions.
+
+**Final Cut Pro**
+
+When FCP is supported, FCPXML export handles all beat-synced editing features natively. FCP's `timeMap` element supports variable speed within clips. Markers are exported as FCP keyword ranges. Roles can be assigned to distinguish music audio from other audio sources.
+
+### Integration with B-Roll Selection
+
+When the user has analyzed footage in the workspace, the agent combines beat matching with intelligent B-roll selection:
+
+1. **Energy scoring**: Each clip in the workspace is scored for visual energy (motion, contrast, subject count, camera movement) using content analysis
+2. **Section matching**: High-energy clips are assigned to high-energy music sections (chorus, drop); low-energy clips to low-energy sections (verse, bridge, intro)
+3. **Tag matching**: If the storyboard (Feature 11) exists, panel tags are cross-referenced with clip content analysis to maintain thematic coherence
+4. **Variety enforcement**: The B-roll selection discipline from Video Editing Guidelines applies -- no source clip + time-range is used twice unless editorially justified
+5. **Duration fitting**: Clips are trimmed to fit the musical phrase they're assigned to, using `media-track-by-frames` to find visually clean cut points near the target beat timestamps
+
+### Edge Cases
+
+- **No clear beat**: For ambient, classical, or arrhythmic music, the beat detection may fail to find a stable BPM. The agent falls back to energy-curve-based cutting (cut on significant energy transitions) rather than beat-grid alignment. The user is informed that the track lacks a regular beat and offered energy-based sync instead.
+- **Tempo changes**: Tracks with tempo ramps (common in EDM builds) produce a piecewise beat grid. The agent handles this by segmenting the track at tempo-change boundaries and building separate grids for each segment. Clip durations adjust accordingly.
+- **Very slow BPM (<60)**: At very slow tempos, bar-level cutting produces clips longer than 4 seconds. The agent suggests sub-bar cutting (e.g., every 2 beats) or offers to fill bars with B-roll montage that cuts internally while maintaining the bar-level rhythm at the primary cut points.
+- **Very fast BPM (>180)**: At very fast tempos, every-beat cutting produces clips shorter than 0.33 seconds (under 10 frames at 30fps). The agent warns that this may be too fast for comfortable viewing and suggests every-other-beat or bar-level cutting.
+- **Clip pool too small**: If the available clip pool cannot fill the music duration without repeats, the agent reports the shortfall ("4 more seconds of footage needed to fill the track without repeats") and offers options: repeat with maximum variety, extend final clip, or truncate music.
+- **Music starts mid-beat**: Some tracks have an anacrusis (pickup) before the first downbeat. The agent handles this by placing the first clip at the first detected downbeat and either silence-padding the pickup or using a title card/fade-in to fill it.
+- **Live recordings with tempo drift**: Live performances and acoustic recordings may have natural tempo drift. The agent detects drift by monitoring IOI variance and either: (a) uses a variable beat grid that follows the drift, or (b) quantizes to the average BPM if the drift is small (<3%).
+
+### UI/UX
+
+In CalUI:
+
+- The beat grid is visualized as vertical lines overlaid on the audio waveform in the sequence timeline
+- Beat lines are thin (regular beats) or thick (downbeats/bar boundaries)
+- Section boundaries are shown as colored regions behind the waveform
+- The cut mode selector appears as a dropdown when the user invokes beat matching
+- A "Snap to Beat" toggle enables/disables beat-grid snapping for manual clip adjustments
+- Preview playback highlights the current beat with a visual pulse
+
+---
+
+## Feature 13: Multi-Language Dubbing and Localization Pipeline
+
+### Overview
+
+The Multi-Language Dubbing and Localization Pipeline provides end-to-end video localization: transcribe the source language, translate the transcript, generate dubbed audio with voice cloning, adjust timing for speech-length differences, add translated captions, and render the localized version. From one source video, the system can produce 5-10 language versions in parallel.
+
+### Pipeline Stages
+
+**Stage 1: Source Transcription**
+
+The source video is transcribed using `media-transcript-get-batch` to produce word-level timestamps in the original language. If the source language is non-English, the `--language` flag is set with the appropriate BCP-47 code.
+
+Key outputs:
+- Full text transcript
+- Word-level timestamps (start_ms, end_ms per word)
+- Speaker identification (speaker A, B, C, ...)
+- Utterance-level segments with speaker labels
+
+If transcription fails on the default provider, the agent retries with `--transcription-model gemini-3-pro` per the standard retry protocol.
+
+**Stage 2: Translation**
+
+The transcript is translated to each target language. Translation preserves:
+
+- Speaker labels (speaker A's lines stay attributed to speaker A)
+- Utterance boundaries (each utterance is translated as a unit)
+- Timing hints: the translator receives the original utterance duration alongside the text, so it can favor shorter phrasings when the original is short
+- Technical terms, brand names, and product names are preserved untranslated (configurable per term)
+- Tone and register: casual speech stays casual; formal stays formal
+
+Translation is performed by the agent's language model capabilities. For professional-grade localization, the translated transcript can be exported for human review before proceeding to dubbing.
+
+The translation output is a `TranslatedTranscript`:
+
+```
+@dataclass
+class TranslatedUtterance:
+    original_text: str
+    translated_text: str
+    speaker: str
+    original_start_ms: int
+    original_end_ms: int
+    original_duration_ms: int
+    estimated_dubbed_duration_ms: int  # Estimated based on text length ratio
+    timing_adjustment: str            # "none", "compress", "extend", "needs_review"
+
+@dataclass
+class TranslatedTranscript:
+    source_language: str              # BCP-47 code
+    target_language: str              # BCP-47 code
+    utterances: list[TranslatedUtterance]
+    translation_notes: str            # Any issues, ambiguities, or choices made
+    preserve_terms: list[str]         # Terms kept in original language
+```
+
+**Stage 3: Dubbed Audio Generation**
+
+Dubbed audio is generated using two pathways:
+
+**Pathway A: ElevenLabs Voice Cloning (via `media-generate-voiceover` and `media-dub`)**
+
+The `media-dub` tool provides automatic dubbing with voice cloning and speaker preservation. It handles:
+- Speaker identification from the source audio
+- Voice cloning for each speaker
+- Natural prosody in the target language
+- Timing-aware synthesis (attempts to match original timing)
+
+For finer control, the agent can use `media-generate-voiceover` per utterance:
+1. Extract a voice sample from each speaker using `media-audio-extract-segment`
+2. Create an ElevenLabs voice clone from the sample
+3. Generate each utterance individually with the cloned voice
+4. Concatenate utterances with appropriate pauses
+
+**Pathway B: HeyGen Lip-Sync Dubbing (via `media-heygen-localize-video`)**
+
+For on-camera speakers, HeyGen provides lip-synced dubbing that modifies the speaker's lip movements to match the dubbed audio. This produces a more natural result for talking-head content.
+
+HeyGen handles:
+- Automatic face detection and tracking
+- Lip-sync generation for the target language
+- Voice cloning with natural prosody
+- Background audio preservation
+
+The agent chooses between pathways based on content type:
+- Talking-head / interview content: HeyGen (lip-sync is critical for credibility)
+- Narration / voiceover content: ElevenLabs (no visible speaker to lip-sync)
+- Mixed content: HeyGen for on-camera segments, ElevenLabs for VO segments
+
+**Stage 4: Timing Adjustment**
+
+Translated speech is often longer or shorter than the original. German and French translations are typically 20-30% longer than English; Japanese and Chinese can be 10-20% shorter. The system compensates through multiple strategies applied in priority order:
+
+**Strategy 1: Audio Speed Adjustment (small deltas, +/-10%)**
+
+For timing mismatches within 10%, the dubbed audio is slightly speed-adjusted without pitch change. This is imperceptible to viewers.
+
+Implementation: `ffmpeg -i dubbed.wav -af "atempo=1.08" adjusted.wav` (for 8% compression). The `atempo` filter preserves pitch.
+
+**Strategy 2: Pause Insertion/Removal (medium deltas, +/-20%)**
+
+For timing mismatches between 10-20%, the system adjusts pauses between utterances:
+- If dubbed audio is shorter: extend pauses between sentences
+- If dubbed audio is longer: compress or remove pauses between sentences
+
+The agent identifies natural pause points from the utterance boundaries and adjusts their duration. Minimum pause between utterances: 100ms (prevents words from running together).
+
+**Strategy 3: B-Roll Timing Adjustment (large deltas, >20%)**
+
+For significant timing mismatches, the system adjusts the video to accommodate the new audio length:
+- Extend B-roll clips over sections where dubbed audio is longer
+- Trim B-roll clips where dubbed audio is shorter
+- Insert additional B-roll to cover extended audio sections
+
+This only applies to B-roll segments (V2+ overlays or non-speaking clips). A-roll with on-camera speakers is never time-adjusted (that's what lip-sync is for).
+
+**Strategy 4: Caption Timing Adjustment**
+
+Regardless of audio timing strategy, captions are retimed to match the dubbed audio:
+- Each caption's start and end time is recalculated based on the dubbed utterance timing
+- Caption text is the translated text, not a re-transcription of the dubbed audio
+- Line breaks are recalculated for the target language's text length
+
+### Batch Localization
+
+For producing multiple language versions simultaneously:
+
+```
+@dataclass
+class LocalizationJob:
+    id: str                            # UUID
+    source_sequence_id: str            # The original-language sequence
+    source_language: str               # BCP-47
+    target_languages: list[str]        # ["es", "fr", "de", "ja", "pt-BR"]
+    dubbing_pathway: str               # "elevenlabs", "heygen", "auto"
+    include_captions: bool             # Whether to add translated captions
+    caption_style: dict | None         # Caption styling (font, size, colors)
+    output_format: str                 # "separate_sequences", "multi_track"
+    status: str                        # "pending", "transcribing", "translating", "dubbing", "rendering", "complete"
+    language_versions: list[LanguageVersion]
+
+@dataclass
+class LanguageVersion:
+    language: str                      # BCP-47
+    status: str                        # "pending", "translating", "dubbing", "timing_adjustment", "captioning", "complete", "failed"
+    translated_transcript: TranslatedTranscript | None
+    dubbed_audio_path: str | None
+    adjusted_sequence_id: str | None   # Sequence with retimed clips
+    render_path: str | None            # Final rendered video
+    timing_adjustments: list[dict]     # Log of timing changes made
+    error: str | None                  # Error message if failed
+
+@dataclass
+class DubTrack:
+    language: str
+    speaker: str                       # Original speaker label
+    audio_path: str                    # Path to dubbed audio file
+    duration_seconds: float
+    speed_adjustment: float            # 1.0 = no change, 1.1 = 10% faster
+    voice_clone_id: str | None         # ElevenLabs voice ID
+```
+
+**Concurrency management**: The system respects the job concurrency limits (2 analysis + 2 transcription jobs simultaneously). For 5-10 language versions, the agent queues dubbing jobs and processes them in batches of 2-4, depending on which dubbing pathway is used.
+
+**Parallel processing**: Translation can happen in parallel across all languages (it's a text operation, not a media job). Dubbing jobs for different languages are submitted back-to-back within concurrency limits. Each language version's timing adjustment and captioning happens independently.
+
+### Per-NLE Delivery
+
+**Separate Sequences (default)**
+
+Each language version gets its own sequence with:
+- Same video track structure as the original
+- Dubbed audio replacing original audio on A1
+- Translated captions on the caption track
+- Timing-adjusted B-roll if applicable
+
+Sequences are named with a language suffix: `Product Ad - Spanish`, `Product Ad - French`, etc.
+
+For Premiere Pro export: each language sequence is exported to the same `.prproj` file using `sequence-export-premiere --sequence-ids lang1,lang2,...`. All sequences appear in the project panel, each in its own bin (`/Localized/Spanish`, `/Localized/French`).
+
+For DaVinci Resolve: each language sequence is exported as a separate FCPXML file. Alternatively, the Resolve scripting API can create separate timelines in the same project.
+
+**Multi-Track Sequence (alternative)**
+
+A single sequence with all language versions on separate audio tracks:
+- A1: Original language
+- A2: Spanish dub
+- A3: French dub
+- A4: German dub
+- ...
+
+The video track is shared. This approach is useful when the user wants to switch between languages in the NLE by solo-ing different audio tracks.
+
+For Premiere Pro: the agent creates the multi-track sequence with properly labeled audio tracks. Each track can be muted/soloed in PPro's mixer. Captions are handled via separate caption tracks (one per language) using `add_caption` with appropriate `track_uid` values.
+
+### Quality Assurance
+
+After generating each language version, the system performs automated QA:
+
+1. **Audio sync check**: The agent renders a frame at 3-5 key moments (start of utterances, mid-sentence, end of utterances) and verifies that dubbed audio timing aligns with on-screen lip movement (for HeyGen-dubbed content, this is handled by HeyGen; for ElevenLabs, the agent checks timing alignment).
+
+2. **Caption overflow check**: The agent renders frames where captions are visible and checks that translated text fits within the safe zone. Languages with longer words (German, Finnish) or different scripts (Arabic, Thai, Japanese) are especially prone to overflow. If text overflows, the agent adds line breaks or reduces font size.
+
+3. **Duration check**: The agent verifies that the localized version's total duration is within 5% of the original. Significant duration differences indicate timing adjustment issues.
+
+4. **Audio quality check**: Using `media-analyze-lufs-adaptive`, the agent verifies that dubbed audio levels are consistent with the original mix. Dubbed audio that is significantly louder or quieter than the original is flagged.
+
+5. **Content verification**: The agent uses `sequence-analyze-content` on the rendered localized version to verify that the visual content still makes sense with the new audio (e.g., checking that text on screen doesn't conflict with the dubbed audio in a different language).
+
+### Supported Languages
+
+The system supports any language that the dubbing providers support:
+
+**ElevenLabs (via `media-dub` / `media-generate-voiceover`)**: English, Spanish, French, German, Italian, Portuguese, Dutch, Polish, Japanese, Chinese, Korean, Hindi, Arabic, Turkish, Swedish, Norwegian, Danish, Finnish, Russian, Ukrainian, and others.
+
+**HeyGen (via `media-heygen-localize-video`)**: Similar language set with lip-sync support for major languages. Lip-sync quality varies by language — European languages and Mandarin Chinese have the best results; languages with significantly different mouth movements from the source may have visible artifacts.
+
+### Edge Cases
+
+- **Multiple speakers**: The system identifies each speaker and clones each voice separately. Dubbed audio preserves speaker identity — speaker A sounds like a dubbed version of speaker A, not speaker B.
+- **Overlapping speech**: When speakers talk over each other, dubbing each speaker independently and mixing can produce unnatural results. The agent flags overlapping segments and either: (a) slightly offsets the dubbed utterances to reduce overlap, or (b) preserves the overlap with a warning that the dubbed version may sound cluttered.
+- **Music and SFX under speech**: The original audio often has music or sound effects under the speech. The agent uses `media-audio-extract-segment` to isolate the music/SFX bed, then mixes it with the dubbed speech. For HeyGen, the tool preserves background audio automatically.
+- **On-screen text in source language**: Burned-in text (titles, lower thirds, graphics) in the source language is not modified by dubbing. The agent flags visible text and suggests: (a) adding translated captions below the original text, (b) using a text overlay to cover the original text with a translation, or (c) leaving it as-is with a note.
+- **RTL languages**: Arabic, Hebrew, and other right-to-left languages require caption alignment changes. The agent sets `alignment: "right"` on captions for RTL languages.
+- **Gendered language**: Some languages have gendered forms that depend on the speaker's gender (Spanish "estoy cansado" vs "estoy cansada"). The agent uses speaker identification and content analysis to infer gender where possible, and flags ambiguous cases for user review.
+- **Cultural adaptation**: Direct translation may not be culturally appropriate (idioms, humor, references). The system performs linguistic translation, not cultural localization. The agent notes when idioms or culture-specific references are translated literally and suggests the user review those segments.
+- **Source already dubbed**: If the source video appears to already be a dubbed version (detected by lip-sync misalignment in the source), the agent warns the user that re-dubbing a dub may compound quality issues.
+
+### Workspace Organization
+
+Localization outputs are organized within the workspace:
+
+```
+workspace/
+├── source/
+│   └── video/
+│       └── original.mp4 -> /path/to/original
+├── sequences/
+│   ├── original.wfseq.json
+│   ├── localized_es.wfseq.json
+│   ├── localized_fr.wfseq.json
+│   └── localized_de.wfseq.json
+├── renders/
+│   ├── localized_es.mp4
+│   ├── localized_fr.mp4
+│   └── localized_de.mp4
+├── analysis/
+│   └── localization/
+│       ├── transcript_original.json
+│       ├── translation_es.json
+│       ├── translation_fr.json
+│       └── translation_de.json
+└── BRIEF.md
+```
+
+---
+
+## Feature 14: AI Thumbnail and Title Card Generator
+
+### Overview
+
+The AI Thumbnail and Title Card Generator produces platform-optimized thumbnails and title cards from sequence content or AI-generated imagery. It extracts candidate frames, scores them for visual impact, applies platform-specific composition, adds text overlays with brand-consistent typography, and generates multiple variants for A/B testing. The system handles everything from YouTube landscape thumbnails to TikTok vertical cover images to podcast episode art.
+
+### Thumbnail Generation Pipeline
+
+**Step 1: Candidate Frame Extraction**
+
+The system extracts candidate frames from the source sequence or video, prioritizing visually compelling moments.
+
+Frame extraction criteria (scored and ranked):
+- **Face prominence**: frames with clearly visible, well-lit faces score higher (detected via content analysis)
+- **Contrast and color**: high-contrast frames with saturated colors score higher
+- **Motion clarity**: frames with minimal motion blur score higher (sharp subjects)
+- **Key moments**: frames near markers, section boundaries, or peak energy points
+- **Composition**: frames with clear subject separation from background
+- **Expression**: frames where subjects show emotion (surprise, joy, determination)
+
+Implementation:
+1. `sequence-render-frames` at regular intervals (every 2-5 seconds) plus at each marker and clip boundary
+2. `media-analyze-content-batch` on the extracted frames with `--custom-prompt` targeting: face detection, expression classification, contrast rating, composition quality, text-safe areas
+3. Score each frame 0-100 based on weighted criteria
+4. Return top 5-10 candidates ranked by score
+
+For direct video files (not sequences), the agent uses ffmpeg to extract frames at intervals and `media-analyze-content-batch` to score them.
+
+**Step 2: Candidate Scoring for "Clickability"**
+
+Each candidate is scored across platform-specific dimensions:
+
+```
+@dataclass
+class ThumbnailCandidate:
+    source_path: str                   # Path to the extracted frame image
+    source_timecode: float             # Timecode in the source video/sequence
+    scores: CandidateScores
+    overall_score: float               # Weighted composite 0-100
+    platform_scores: dict[str, float]  # Per-platform composite scores
+
+@dataclass
+class CandidateScores:
+    face_prominence: float             # 0-100: size and visibility of faces
+    face_count: int                    # Number of faces detected
+    primary_expression: str            # "neutral", "surprise", "joy", "concern", etc.
+    contrast: float                    # 0-100: dynamic range and visual pop
+    color_saturation: float            # 0-100: color vibrancy
+    sharpness: float                   # 0-100: image clarity
+    text_safe_area: float              # 0-100: available area for text overlay
+    composition: float                 # 0-100: rule of thirds, leading lines, etc.
+    uniqueness: float                  # 0-100: how different from other candidates
+    emotion_intensity: float           # 0-100: strength of facial expression
+```
+
+Platform-specific scoring weights:
+
+| Criterion | YouTube | Instagram | TikTok | Podcast |
+|-----------|---------|-----------|--------|---------|
+| Face prominence | 0.30 | 0.25 | 0.30 | 0.15 |
+| Contrast | 0.20 | 0.20 | 0.15 | 0.20 |
+| Color saturation | 0.10 | 0.20 | 0.15 | 0.15 |
+| Text safe area | 0.20 | 0.10 | 0.15 | 0.30 |
+| Expression | 0.15 | 0.15 | 0.20 | 0.05 |
+| Composition | 0.05 | 0.10 | 0.05 | 0.15 |
+
+**Step 3: Platform-Specific Composition**
+
+The selected candidate frame is composed into a platform-ready thumbnail using platform specifications:
+
+```
+PLATFORM_SPECS = {
+    "youtube": {
+        "dimensions": (1280, 720),
+        "aspect_ratio": "16:9",
+        "safe_zones": {
+            "bottom_right": (200, 40),     # Timestamp overlay
+            "bottom_left": (120, 40),      # Duration badge
+            "top_right": (80, 30),         # "Watch Later" icon
+        },
+        "max_file_size_mb": 2,
+        "format": "jpg",
+        "text_guidelines": "Large, bold, max 5-7 words. High contrast with background.",
+    },
+    "instagram_feed": {
+        "dimensions": (1080, 1080),
+        "aspect_ratio": "1:1",
+        "safe_zones": {
+            "bottom": (1080, 120),         # Caption preview area
+            "top_right": (60, 60),         # Carousel dot / bookmark icon
+        },
+        "max_file_size_mb": 8,
+        "format": "jpg",
+        "text_guidelines": "Minimal text. Instagram deprioritizes text-heavy images.",
+    },
+    "instagram_reels": {
+        "dimensions": (1080, 1920),
+        "aspect_ratio": "9:16",
+        "safe_zones": {
+            "bottom": (1080, 280),         # UI: caption, engagement buttons
+            "top": (1080, 100),            # Status bar, story ring
+            "right": (80, 400),            # Like/comment/share/remix buttons
+        },
+        "max_file_size_mb": 8,
+        "format": "jpg",
+        "text_guidelines": "Keep text in upper-center zone. Avoid bottom 280px and right 80px.",
+    },
+    "tiktok": {
+        "dimensions": (1080, 1920),
+        "aspect_ratio": "9:16",
+        "safe_zones": {
+            "bottom": (1080, 300),         # Caption, music credit, engagement
+            "right": (100, 500),           # Like/comment/share/bookmark
+            "top": (1080, 80),             # Status bar
+        },
+        "max_file_size_mb": 10,
+        "format": "jpg",
+        "text_guidelines": "Bold, short text. Center or upper-third. Avoid bottom 300px.",
+    },
+    "youtube_shorts": {
+        "dimensions": (1080, 1920),
+        "aspect_ratio": "9:16",
+        "safe_zones": {
+            "bottom": (1080, 200),         # Title, engagement
+            "right": (80, 400),            # Like/comment/share
+        },
+        "max_file_size_mb": 2,
+        "format": "jpg",
+        "text_guidelines": "Similar to TikTok. Avoid bottom and right edges.",
+    },
+    "podcast": {
+        "dimensions": (3000, 3000),
+        "aspect_ratio": "1:1",
+        "safe_zones": {},                   # No platform UI overlays
+        "max_file_size_mb": 10,
+        "format": "jpg",
+        "text_guidelines": "Must be readable at 55x55px (Apple Podcasts minimum). High contrast, simple layout.",
+    },
+}
+```
+
+Composition steps:
+1. Scale/crop the candidate frame to the target dimensions (using the same fit/fill logic as Clip Transforms in the Video Editing Guidelines)
+2. Apply a background treatment if the frame doesn't fill the canvas (blur-fill, solid color, gradient)
+3. Mark safe zones as no-text areas
+4. Determine text placement areas (the largest rectangular region not overlapping safe zones)
+
+**Step 4: Text Overlay Application**
+
+Text is applied based on user input and platform guidelines:
+
+```
+@dataclass
+class TitleCardSpec:
+    title_text: str                    # Primary title ("5 Tips for Better Sleep")
+    subtitle_text: str | None          # Secondary text ("You Won't Believe #3")
+    badge_text: str | None             # Badge/label ("NEW", "EP. 12", "TUTORIAL")
+    font_family: str                   # PostScript name or family name
+    title_font_size: int               # In points (auto-scaled if not specified)
+    subtitle_font_size: int | None
+    text_color: str                    # Hex color
+    text_stroke: bool                  # Add stroke/outline for readability
+    text_stroke_color: str             # Typically black or dark
+    text_stroke_width: float
+    text_shadow: bool                  # Drop shadow
+    text_position: str                 # "center", "bottom-center", "top-left", etc.
+    text_max_width_percent: float      # Maximum width as percentage of canvas (default 80%)
+```
+
+Text rendering:
+- Font resolution via `font-family-list` to verify the font is available on the system
+- Text is rendered using ffmpeg's `drawtext` filter or the sequence caption system for preview
+- For multi-line text, automatic line breaking at `text_max_width_percent` of the canvas width
+- Stroke and shadow are applied for readability over busy backgrounds
+- Text size is auto-scaled if not specified: title fills 30-40% of the canvas width, subtitle fills 20-30%
+
+**Step 5: Variant Generation for A/B Testing**
+
+The system generates 3-5 variants per thumbnail, varying:
+
+1. **Frame selection**: top 3 candidate frames
+2. **Text placement**: center vs. bottom-left vs. top-right
+3. **Color treatment**: original, high-contrast, warm-tinted, cool-tinted
+4. **Text style**: solid text, outlined text, text with background block
+5. **Composition**: face left with text right, face right with text left, face center with text above
+
+Variants are saved as numbered files: `thumbnail_v1.jpg`, `thumbnail_v2.jpg`, etc.
+
+### Title Card Generation
+
+Title cards are standalone images used as intro/outro frames in videos, episode covers, or social media graphics.
+
+**Pipeline:**
+
+1. **Background selection**: The agent chooses a background based on user direction:
+   - **Frame from video**: extract a specific frame (blurred or at full clarity)
+   - **AI-generated**: use `media-generate-image-nanobanana-2` or `media-generate-image-openai` with a prompt derived from the user's brief
+   - **Solid color**: use brand primary color or user-specified color
+   - **Gradient**: two-color gradient matching brand palette
+
+2. **Typography**: apply title, subtitle, and badge text using the `TitleCardSpec` model
+
+3. **Logo placement**: if the user has a brand kit with a logo, place it in a specified position (top-center, bottom-right, etc.) with appropriate sizing
+
+4. **Output**: save as image file and optionally insert as a clip in the sequence (as the first or last frame) using `sequence-clips-add` on V1 or V2
+
+For title cards used as sequence clips:
+- Duration: 3-5 seconds (configurable)
+- Placed at timeline position 0 (intro) or after the last clip (outro)
+- Fade-in/fade-out can be applied via clip fade properties
+
+### AI Image Generation for Custom Backgrounds
+
+When the user wants an AI-generated background:
+
+1. The agent constructs a prompt from the content context:
+   - Topic of the video (from transcript or brief)
+   - Visual style (from brand kit or user direction)
+   - Platform aesthetic (YouTube thumbnails favor bold, saturated images; podcast covers favor clean, minimal)
+
+2. Image generation via `media-generate-image-nanobanana-2` (default) or `media-generate-image-openai` (for higher fidelity or specific style)
+
+3. The generated image is used as the background layer, with text overlaid on top
+
+4. For overlays on video, the green-screen keying pipeline applies (prompt with green background, then ffmpeg colorkey)
+
+### Brand Kit
+
+```
+@dataclass
+class BrandKit:
+    name: str                          # "Acme Corp Brand Kit"
+    primary_color: str                 # Hex: "#FF6B35"
+    secondary_color: str               # Hex: "#004E89"
+    accent_color: str | None           # Hex: "#F5F5DC"
+    text_color: str                    # Hex: "#FFFFFF"
+    background_color: str              # Hex: "#1A1A2E"
+    font_family_title: str             # "Montserrat"
+    font_family_body: str              # "Open Sans"
+    font_weight_title: str             # "bold", "extrabold"
+    font_weight_body: str              # "regular", "medium"
+    logo_path: str | None              # Absolute path to logo file (PNG with transparency)
+    logo_position: str                 # "top-left", "top-center", "bottom-right"
+    logo_scale: float                  # 0.0-1.0, relative to canvas width
+    style_notes: str                   # "Clean, minimal, lots of white space"
+```
+
+The brand kit is stored in the workspace at `source/brand/brand_kit.json` and referenced by thumbnails, title cards, and storyboards. When a brand kit exists, all generated thumbnails automatically use its colors, fonts, and logo placement.
+
+Color extraction: if the user provides a brand kit as reference images (logo, existing marketing materials) rather than explicit colors, the agent uses content analysis to extract the dominant colors and font styles.
+
+### Per-NLE Integration
+
+**Premiere Pro**
+
+- Thumbnail images can be set as the project's poster frame (for the sequence) using clip metadata
+- The agent places thumbnail images in a dedicated `/Thumbnails` bin in the project
+- Title cards are added as still clips on V1 at the specified position via `prproj edit` with `add_clip_with_media`
+- For batch generation (all episodes in a series), the agent creates a `Thumbnails` bin with sub-bins per episode
+
+**DaVinci Resolve**
+
+- Thumbnails are imported to the media pool in a `Thumbnails` bin
+- Title cards can be placed on the timeline as still clips via the scripting API
+- Resolve's Fusion page can be used for more complex title card compositions (though this is beyond the agent's current scripting capabilities)
+- Fallback: the agent exports title cards as image files and provides placement instructions
+
+**Final Cut Pro**
+
+When FCP is supported:
+- Thumbnails are assigned as the "skimmer frame" (the frame shown in browser view)
+- Title cards are placed as connected clips in the storyline
+- FCP's built-in title system can be used for text, but the agent's approach (burned-in text on images) is more portable
+
+### Batch Generation
+
+For content series (weekly YouTube videos, podcast episodes, social media campaigns):
+
+1. **Template creation**: The agent creates a thumbnail template from the first episode's approved thumbnail:
+   - Fixed elements: logo position, font, color scheme, layout zones
+   - Variable elements: background frame, title text, episode number, guest name
+
+2. **Batch execution**: For each subsequent episode, the agent:
+   - Extracts candidate frames from the episode's sequence
+   - Applies the template with the episode-specific variable elements
+   - Generates 3-5 variants
+   - Saves to the workspace's renders directory with episode identification
+
+3. **Series consistency**: All thumbnails in a series share the same layout, fonts, and color treatment, ensuring visual consistency when displayed together (e.g., on a YouTube channel page).
+
+### Edge Cases
+
+- **No faces in footage**: For footage without people (nature documentaries, product-only content, screen recordings), the scoring weights shift: face prominence is zeroed, contrast and color saturation are weighted higher, and the system looks for strong geometric compositions or product close-ups.
+- **Text readability on busy backgrounds**: When the candidate frame has complex textures throughout, the agent adds a semi-transparent overlay (dark vignette, color wash, or blurred region) behind the text area to ensure readability. This is applied automatically when the text-safe-area score is below 40.
+- **Very long titles**: Titles exceeding the recommended word count for the platform are auto-truncated with an ellipsis, or the agent suggests a shorter version. For YouTube (5-7 words recommended), titles over 10 words trigger a warning.
+- **Brand kit inconsistency**: If the user's brand colors would produce low-contrast text (e.g., light yellow text on white background), the agent overrides with a readable alternative and flags the deviation.
+- **Multiple aspect ratios needed**: When the user needs the same thumbnail for multiple platforms, the agent generates separate versions with appropriate cropping and safe zones rather than letterboxing a single image.
+- **Animated thumbnails**: Some platforms (YouTube, TikTok) support animated thumbnails (GIFs or short video loops). The agent can extract a 2-3 second loop from the video and export it as an animated thumbnail. This requires extracting frames around the best candidate and compositing text onto the loop via the sequence pipeline.
+- **High-DPI/Retina**: For platforms that display thumbnails on retina screens, the agent generates at 2x resolution and downsizes. For YouTube (1280x720), the source image is rendered at 2560x1440 and saved at the target resolution.
+
+### UI/UX
+
+In CalUI:
+
+- The thumbnail generator panel shows candidate frames as a scrollable strip, ranked by score
+- Each candidate displays its scores as a small badge overlay (overall score, face count)
+- The user can click a candidate to see it composed with text and platform safe zones
+- A/B variants are shown side-by-side for comparison
+- Platform selector allows switching between YouTube, Instagram, TikTok, etc.
+- The brand kit editor allows importing logo, setting colors, and choosing fonts
+- A "Generate for All Platforms" button creates thumbnails for all specified platforms from the selected candidate
+- Drag a thumbnail onto a sequence to insert it as a title card clip
+
+---
+
+## Feature 15: Footage Licensing and Rights Management
+
+### Overview
+
+Footage Licensing and Rights Management tracks usage rights for every clip in a project. It flags expired, unlicensed, or territory-restricted footage before export, generates rights reports for legal compliance, and maintains an audit trail of where each clip has been used. The system prevents costly licensing violations by making rights status a first-class attribute of every media asset in the workspace.
+
+### Rights Metadata Model
+
+```
+@dataclass
+class MediaRights:
+    source_type: str                   # "original", "stock", "ugc", "licensed", "public_domain",
+                                       # "creative_commons", "editorial_only", "unknown"
+    license_type: str | None           # "royalty_free", "rights_managed", "exclusive",
+                                       # "editorial_only", "creative_commons_by",
+                                       # "creative_commons_by_sa", "creative_commons_by_nc",
+                                       # "creative_commons_zero", "custom"
+    provider: str | None               # "Shutterstock", "Getty Images", "Adobe Stock", "Artgrid",
+                                       # "Storyblocks", "Pexels", "Unsplash", "Pond5",
+                                       # "Epidemic Sound", "Artlist", "client-provided", "self-shot"
+    license_id: str | None             # Provider's license/order identifier (e.g., Shutterstock order #)
+    purchase_date: str | None          # ISO 8601 date of license purchase
+    territories: list[str]             # ["worldwide"] or specific: ["US", "CA", "UK", "DE", "FR"]
+    usage_types: list[str]             # ["social_media", "broadcast", "web", "theatrical", "ott",
+                                       # "print", "outdoor_advertising", "internal_use"]
+    platforms: list[str]               # ["youtube", "instagram", "tiktok", "facebook", "tv"]
+                                       # Empty = unrestricted. Populated = restricted to these only.
+    start_date: str                    # ISO 8601 date when license becomes active
+    expiration_date: str | None        # ISO 8601 date when license expires (None = perpetual)
+    max_impressions: int | None        # Maximum allowed impressions/views (None = unlimited)
+    current_impressions: int | None    # Tracked impressions so far (user-updated)
+    max_renders: int | None            # Maximum times the clip can be rendered into deliverables
+    attribution_required: bool         # Whether attribution/credit is required
+    attribution_text: str | None       # Required attribution text (e.g., "Photo by John Doe on Unsplash")
+    model_release: bool | None         # Whether a model release exists for visible people
+    property_release: bool | None      # Whether a property release exists for visible property
+    editorial_only: bool               # Restricted to editorial use (no commercial/advertising)
+    cost: float | None                 # License cost in USD (for budgeting)
+    currency: str                      # "USD", "EUR", "GBP"
+    notes: str                         # Free-form notes about restrictions or special terms
+    restrictions: list[str]            # Specific restrictions: ["no_tobacco", "no_political",
+                                       # "no_defamatory", "no_sensitive_content"]
+    modification_allowed: bool         # Whether the clip can be cropped, color-graded, composited
+    exclusive_until: str | None        # Exclusivity expiration date (for rights-managed)
+    raw_license_document: str | None   # Path to the original license agreement PDF/document
+
+@dataclass
+class MusicRights:
+    sync_license: bool                 # Sync license obtained (right to pair with visual media)
+    master_license: bool               # Master license obtained (right to use the specific recording)
+    mechanical_license: bool           # Mechanical license (right to reproduce the composition)
+    publisher: str | None              # Music publisher
+    record_label: str | None           # Record label
+    composer: str | None               # Songwriter/composer
+    performer: str | None              # Performing artist
+    isrc: str | None                   # International Standard Recording Code
+    iswc: str | None                   # International Standard Musical Work Code
+    pro: str | None                    # Performance Rights Organization (ASCAP, BMI, SESAC, PRS)
+    cue_sheet_required: bool           # Whether a cue sheet must be filed
+    content_id_registered: bool        # Whether the track is registered with YouTube Content ID
+    content_id_policy: str | None      # "monetize", "block", "track" — what happens on YouTube
+    provider: str | None               # "Epidemic Sound", "Artlist", "AudioJungle", etc.
+    license_type: str | None           # "subscription", "single_purchase", "royalty_free"
+    territories: list[str]             # Territory restrictions
+    usage_types: list[str]             # Usage type restrictions
+    start_date: str
+    expiration_date: str | None
+    cost: float | None
+    notes: str
+
+@dataclass
+class RightsStatus:
+    status: str                        # "valid", "expiring_soon", "expired", "missing",
+                                       # "territory_restricted", "usage_restricted",
+                                       # "editorial_only_violation", "impression_exceeded"
+    issues: list[RightsIssue]
+    last_checked: str                  # ISO 8601
+
+@dataclass
+class RightsIssue:
+    severity: str                      # "error" (blocks export), "warning" (may block distribution),
+                                       # "info" (advisory)
+    issue_type: str                    # "expired", "expiring_30d", "expiring_7d", "no_license",
+                                       # "territory_restricted", "usage_restricted",
+                                       # "editorial_only_commercial", "no_model_release",
+                                       # "no_property_release", "impression_limit_near",
+                                       # "impression_limit_exceeded", "attribution_missing"
+    description: str                   # Human-readable description
+    clip_path: str                     # Which clip is affected
+    remediation: str                   # Suggested fix
+```
+
+### Rights Tracking Per Clip
+
+Rights metadata is stored per source file in the workspace, not inside NLE project files. This ensures rights information is available regardless of which NLE the user is working in.
+
+Storage location: `workspace/.caldata/rights/` with one JSON file per source file, keyed by the source file's content hash (to handle renames and symlinks).
+
+```
+workspace/
+├── .caldata/
+│   └── rights/
+│       ├── abc123def456.rights.json    # Rights for source file A
+│       ├── 789ghi012jkl.rights.json    # Rights for source file B
+│       └── rights_index.json           # Maps source paths to hash-based rights files
+```
+
+The `rights_index.json` maps absolute source paths (and their symlink targets) to rights file hashes, enabling fast lookup when the agent checks rights for clips in a sequence.
+
+### Rights Assignment Workflow
+
+Rights are assigned through multiple pathways:
+
+**Manual assignment**: The user tells the agent the licensing information for a clip or batch of clips. The agent records it in the rights store.
+
+Example conversation:
+- User: "The B-roll in the outdoor folder is from Artgrid, royalty-free, worldwide, perpetual."
+- Agent: records `source_type: "stock"`, `license_type: "royalty_free"`, `provider: "Artgrid"`, `territories: ["worldwide"]`, `expiration_date: None` for all clips in the outdoor bin.
+
+**Bulk assignment by directory**: The user specifies rights for an entire directory at once (common when all clips come from the same source/shoot).
+
+**Provider detection**: When the agent downloads clips from stock libraries or the user mentions a provider, the agent auto-populates the provider field and known default license terms for that provider:
+- Artgrid/Artlist: royalty-free, worldwide, perpetual (subscription active)
+- Shutterstock: royalty-free standard license (check editorial vs. commercial)
+- Pexels/Unsplash: Creative Commons Zero (free, no attribution required, but attribution appreciated)
+- Epidemic Sound: royalty-free while subscription active, specific platform restrictions
+
+**License document parsing**: If the user provides a license agreement PDF, the agent reads it with `pdf-read` and extracts key terms (territories, usage types, expiration, attribution requirements).
+
+**Unknown/unassigned**: Clips without rights information are marked as `source_type: "unknown"` with `status: "missing"`. These are flagged during pre-export QC.
+
+### QC Integration: Pre-Export Rights Check
+
+Before any render via `sequence-render-final` or export via `sequence-export-premiere`, the agent performs a rights check on all clips in the sequence:
+
+1. **Enumerate all clips** in the sequence (including clips on all video and audio tracks)
+2. **Look up rights** for each clip's source file in the rights store
+3. **Evaluate each clip** against the export context:
+   - Target platform (YouTube, broadcast, theatrical, etc.)
+   - Target territories (US only, worldwide, specific markets)
+   - Usage type (commercial, editorial, internal)
+   - Current date vs. expiration dates
+4. **Generate a rights report** with issues categorized by severity
+
+**Blocking issues (severity: "error")** that prevent export:
+- Expired license (`expiration_date` in the past)
+- Territory restriction (target territory not in `territories` list)
+- Usage restriction (target usage not in `usage_types` list)
+- Editorial-only clip used in commercial/advertising context
+- Missing license information (`source_type: "unknown"`)
+- Impression limit exceeded
+
+**Warning issues (severity: "warning")** that allow export but require attention:
+- License expiring within 30 days
+- Impression limit approaching (>80% of max)
+- Attribution required but not included in the video
+- No model release for clips with recognizable people
+- Content ID registered music (will trigger a claim on YouTube)
+
+**Advisory issues (severity: "info")**:
+- License expiring within 90 days
+- Provider subscription required to maintain license
+
+The agent presents the rights report to the user before proceeding with the export. Blocking issues must be resolved (by replacing the clip, obtaining a new license, or the user explicitly overriding). Warnings are presented but do not block.
+
+### Stock Library Integration
+
+When the agent suggests B-roll from stock libraries (or the user asks the agent to find stock footage), the agent includes license information automatically:
+
+1. Agent finds stock footage via web search or provider API
+2. When the clip is downloaded into the workspace, rights metadata is created with:
+   - Provider name and license URL
+   - Standard license terms for that provider
+   - Download date as `purchase_date`
+   - User's subscription status (if known)
+3. The clip's rights are immediately available for pre-export QC
+
+For music suggestions (via `media-generate-music` or stock music libraries), `MusicRights` metadata is created similarly, including Content ID status when known.
+
+### Rights Report Export
+
+The agent generates a comprehensive rights report exportable as:
+
+**Markdown report** (default): saved to `workspace/renders/rights_report_YYYYMMDD.md`
+
+```markdown
+# Rights Report: Product Ad Campaign
+Generated: 2026-06-14
+Sequence: Product Ad v3
+
+## Summary
+- Total clips: 23
+- Licensed: 18 (78%)
+- Original/self-shot: 3 (13%)
+- Unknown/missing: 2 (9%)
+- Issues: 1 error, 2 warnings
+
+## Issues
+
+### Errors (must resolve before export)
+1. **EXPIRED LICENSE** — `outdoor_running_01.mp4`
+   - Provider: Shutterstock
+   - License expired: 2026-05-01
+   - Used in: V1 at 0:12-0:15, V2 at 0:28-0:30
+   - Remediation: Renew license or replace clip
+
+### Warnings
+1. **ATTRIBUTION REQUIRED** — `sunset_beach.mp4`
+   - Provider: Unsplash
+   - Attribution: "Photo by Jane Smith on Unsplash"
+   - Include in video credits or description
+
+2. **CONTENT ID** — `background_music.mp3`
+   - Provider: Licensed from Epidemic Sound
+   - Content ID registered: Yes
+   - Policy: Monetize (revenue share)
+   - Action: Ensure Epidemic Sound subscription is active
+
+## Clip-by-Clip Breakdown
+
+| Clip | Type | Provider | License | Territories | Expires | Status |
+|------|------|----------|---------|-------------|---------|--------|
+| hero_shot.mp4 | Original | Self-shot | N/A | Worldwide | Never | Valid |
+| outdoor_running_01.mp4 | Stock | Shutterstock | RF Standard | Worldwide | 2026-05-01 | EXPIRED |
+| product_closeup.mp4 | Original | Self-shot | N/A | Worldwide | Never | Valid |
+| sunset_beach.mp4 | Stock | Unsplash | CC0 | Worldwide | Never | Valid (attribution) |
+...
+
+## Music
+
+| Track | Provider | Sync | Master | Territories | Content ID | Expires | Status |
+|-------|----------|------|--------|-------------|------------|---------|--------|
+| background_music.mp3 | Epidemic Sound | Yes | Yes | Worldwide | Monetize | Subscription | Valid |
+...
+
+## Attribution Requirements
+The following attributions must be included in the video description or credits:
+1. "Photo by Jane Smith on Unsplash" — sunset_beach.mp4
+```
+
+**JSON report**: machine-readable version for integration with other tools or compliance systems.
+
+**PDF report**: formatted version for legal review, using the same content as the Markdown report but rendered as a printable document.
+
+### Music Rights Tracking
+
+Music licensing is more complex than visual media licensing due to the multi-layered rights structure:
+
+1. **Sync license**: Right to synchronize the music with visual media. Required for any video use.
+2. **Master license**: Right to use the specific recording. Obtained from the record label or recording owner.
+3. **Mechanical license**: Right to reproduce the underlying composition. Required for distribution.
+
+For music from subscription services (Epidemic Sound, Artlist), these are typically bundled. For commercial music, each may require separate negotiation.
+
+The agent tracks:
+- Whether each required license type has been obtained
+- Content ID implications (will the video be claimed on YouTube?)
+- PRO registration (ASCAP, BMI) for broadcast cue sheet requirements
+- Territory-specific music rights (some sync licenses are territory-restricted)
+
+When the user adds music to a sequence, the agent prompts for music rights information if not already recorded. For music generated via `media-generate-music`, the system auto-assigns rights as "AI-generated, royalty-free, worldwide, perpetual."
+
+### Per-NLE Rights Integration
+
+Rights metadata is stored in the workspace, not in the NLE project file. This is intentional:
+
+- **Portability**: rights information is available regardless of which NLE the user works in
+- **Persistence**: rights survive project recreation, export, and re-import
+- **Centralization**: a single source of truth, not scattered across project files
+
+**Premiere Pro**: When exporting via `sequence-export-premiere`, the agent can add rights-related markers to clips in the project (e.g., a red marker on clips with expired licenses). Rights information is also written to the clip's metadata comments in the project.
+
+For `prproj edit`, the agent can:
+- Add clip markers with rights status (green = valid, yellow = warning, red = error)
+- Write license information to clip metadata fields
+- Create a "Rights Issues" bin containing shortcuts to problematic clips
+
+**DaVinci Resolve**: Via the Python scripting API, the agent can:
+- Set clip color labels (green/yellow/red) based on rights status
+- Add clip metadata (Description field) with license summary
+- Create smart bins that filter by rights status
+
+**Final Cut Pro**: When FCP is supported, the agent would leverage:
+- Keyword ranges for rights status (green = cleared, red = restricted)
+- Notes field for license details
+- Smart collections filtering by rights status
+
+### Alerts and Expiration Tracking
+
+The rights system monitors license expiration dates and generates alerts:
+
+- **90-day warning**: advisory notification that a license will expire in 90 days
+- **30-day warning**: warning notification with stronger urgency
+- **7-day warning**: critical warning — the clip should be replaced or the license renewed
+- **Expired**: error — the clip cannot be used in new renders until the license is renewed
+
+Alerts are surfaced:
+1. When the user opens a workspace containing expiring/expired licenses
+2. During pre-export QC
+3. When the agent reads the workspace's BRIEF.md at session start (the agent checks rights status proactively)
+
+The agent does not send push notifications, but it proactively checks and reports rights status at the start of sessions involving workspaces with licensed content.
+
+For impression-limited licenses, the agent tracks renders:
+- Each `sequence-render-final` that includes the clip increments a render counter
+- When renders approach the limit (80%), the agent warns
+- When the limit is reached, the agent blocks further renders with that clip
+
+### Audit Trail: Clip Usage Tracking
+
+The system maintains a log of where each licensed clip has been used:
+
+```
+@dataclass
+class ClipUsageRecord:
+    source_path: str                   # Which clip
+    usage_type: str                    # "sequence_placement", "render", "export", "delivery"
+    workspace: str                     # Workspace name
+    sequence_id: str | None            # Sequence where the clip was placed
+    sequence_name: str | None
+    render_path: str | None            # Rendered output file
+    timestamp: str                     # ISO 8601
+    platform: str | None               # Target platform for this usage
+    territory: str | None              # Target territory for this usage
+```
+
+Usage records are appended to `workspace/.caldata/rights/usage_log.jsonl` (JSON Lines format for append-efficiency). This log enables:
+
+- Answering "where have I used this clip?" across all sequences and renders
+- Generating compliance reports showing all uses of a specific license
+- Tracking impression counts by counting unique renders
+- Proving usage history for audit purposes
+
+### Edge Cases
+
+- **Clip re-used across workspaces**: Rights are stored per-workspace, but the underlying source file (via symlink target) may be shared. The agent's rights lookup resolves symlinks to find the canonical source path, so rights assigned in one workspace apply when the same file is used elsewhere. However, usage tracking is per-workspace.
+
+- **License terms change mid-project**: If a stock provider changes their terms (e.g., restricting a previously worldwide clip to US-only), the user must update the rights manually. The agent cannot track external license changes automatically. It relies on the metadata the user provides or the agent recorded at download time.
+
+- **UGC rights**: User-generated content from creators has complex rights chains (creator grants license to brand, brand uses in advertising). The `notes` field captures these custom arrangements. The agent flags UGC clips without explicit license records as `source_type: "ugc"`, `status: "missing"`.
+
+- **Fair use / editorial exception**: Some uses qualify for fair use (commentary, criticism, news reporting). The system does not make fair use determinations — it flags the clip's license status and lets the user or their legal team decide. A `source_type: "editorial_only"` with `usage_type: "advertising"` generates a warning, not a hard block.
+
+- **Bulk import from client**: When a client provides footage, it may come with a blanket license ("use however you want for this campaign"). The agent records this as `source_type: "client-provided"`, `license_type: "custom"`, with the blanket terms in `notes`.
+
+- **License for specific edit only**: Some rights-managed licenses are tied to a specific edit or campaign. If the clip is used in a different sequence or for a different purpose, the license may not cover it. The agent tracks which sequences a clip appears in and warns if it's used outside the original licensed scope (when `usage_types` are specified).
+
+- **Subscription lapse**: For providers like Epidemic Sound or Artgrid where licenses are valid only while the subscription is active, the agent cannot verify subscription status. It records the provider and license type, and the user is responsible for maintaining their subscription. The agent includes an advisory note: "License validity depends on active subscription with [provider]."
+
+- **Conflicting rights on same clip**: In rare cases, the same clip may have multiple rights records (e.g., purchased from two different providers, or re-licensed for extended territories). The rights system stores multiple `MediaRights` objects per source file and uses the most permissive combination for QC checks. Conflicts (e.g., one record says "US only" and another says "worldwide") are flagged for user resolution.
+
+- **Derivative works**: When the agent modifies a clip (color grading, speed ramp, cropping), the derivative inherits the source clip's rights with an additional note about modification. Some licenses restrict modification — the agent checks `modification_allowed` before applying effects.
+
+### Data Integrity
+
+Rights data is critical — accidental deletion or corruption could lead to licensing violations. The system protects rights data through:
+
+1. **Separate from media**: Rights JSON files are small text files, not embedded in large media files. They survive media relocation.
+2. **Content-hash keying**: Rights are keyed to file content hashes, not paths. Renaming or moving files preserves rights associations.
+3. **Workspace backup**: Standard workspace backup practices (which the agent follows) include the `.caldata/rights/` directory.
+4. **No auto-deletion**: The agent never deletes rights records. Even when a clip is removed from all sequences, its rights record persists in case the clip is re-added later.
+5. **Export with workspace**: When a workspace is shared (via archive, cloud sync, or external drive), rights data travels with it in the `.caldata/` directory.
+
+
+## Feature 16: Intelligent Audio Repair and Enhancement
+
+AI-powered audio cleanup pipeline that detects and fixes common audio problems -- background noise, clipping, hum, sibilance, room echo, and inconsistent loudness -- automatically or with user approval. The system analyzes audio at the clip level and the sequence level, identifies problems, applies targeted repairs using spectral processing, and delivers cleaned audio back to the NLE timeline. This eliminates the round-trip to standalone audio repair tools (iZotope RX, Adobe Podcast, etc.) for the 80% of issues that are fixable with automated processing.
+
+### Why This Matters
+
+Audio quality is the single biggest factor separating amateur video from professional. Viewers will tolerate mediocre visuals but abandon content with bad audio within seconds. Yet most video editors are not audio engineers. They can hear that "something sounds wrong" but lack the tools and expertise to fix it. The standard workflow for audio repair is:
+
+1. Export the audio from the NLE
+2. Open it in a dedicated audio repair tool (iZotope RX, $400-1200)
+3. Identify the problem (noise, hum, reverb, clipping)
+4. Apply the appropriate repair process with the right parameters
+5. Export the repaired audio
+6. Reimport into the NLE and replace the original
+7. Verify sync is maintained
+
+This takes 15-45 minutes per clip for an experienced audio engineer, and most content creators skip it entirely because they lack either the software or the expertise. The Intelligent Audio Repair system reduces this to: agent analyzes audio, agent reports problems, user approves fixes, agent applies fixes in-place.
+
+---
+
+### Core Capabilities
+
+1. **Noise reduction**: Detect and remove steady-state background noise (HVAC, fan hum, electrical buzz, outdoor traffic). Uses spectral gating with a learned noise profile extracted from silent sections of the clip.
+2. **De-essing**: Detect excessive sibilance (harsh "s" and "sh" sounds) and apply frequency-specific dynamic compression to reduce sibilance without affecting other frequencies.
+3. **De-reverb**: Reduce room echo/reverb on dialogue. Estimates the room impulse response from the audio and applies inverse filtering to dry out the signal. Most effective on short-to-medium reverb tails (< 1 second).
+4. **Declipping**: Reconstruct audio peaks that were clipped during recording (digital distortion from input levels exceeding 0 dBFS). Uses spectral interpolation to estimate the original waveform shape above the clipping threshold.
+5. **Hum removal**: Detect and remove electrical hum at fundamental frequencies (50 Hz in Europe/Asia, 60 Hz in Americas) and their harmonics. Uses notch filtering with narrow Q to preserve surrounding frequencies.
+6. **Loudness normalization**: Bring all clips in a sequence to a consistent loudness level (LUFS target) with true-peak limiting. Integrates with the existing `media-analyze-lufs-adaptive` and `sequence-analyze-lufs-adaptive` tools.
+7. **Room tone matching**: When clips from different recording environments are cut together, the background ambience changes audibly at each cut. Room tone matching extracts the ambient noise profile from each clip and cross-fades between them to create seamless transitions.
+8. **Wind noise reduction**: Detect and reduce low-frequency wind buffeting common in outdoor recordings. Uses high-pass filtering with adaptive cutoff based on wind severity.
+9. **Plosive reduction**: Detect and attenuate "p" and "b" plosives (microphone pops) using transient detection and targeted low-frequency attenuation.
+10. **Batch processing**: Apply repair operations across all clips in a sequence, with per-clip problem detection and per-clip parameter tuning.
+
+---
+
+### Audio Analysis Pipeline
+
+The analysis pipeline runs in three stages: detection, diagnosis, and prescription.
+
+#### Stage 1: Detection (Fast, Local)
+
+Use existing tools and ffmpeg to extract audio characteristics without API calls.
+
+**Noise floor measurement:**
+```bash
+./ffmpeg -i clip.mp4 -af "silencedetect=noise=-40dB:d=0.5" -f null - 2>&1
+```
+Extract silent segments, then measure the spectral content of those segments to build a noise profile.
+
+**Clipping detection:**
+```bash
+./ffmpeg -i clip.mp4 -af "astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.Flat_factor" -f null - 2>&1
+```
+Flat factor > 0 indicates digital clipping. Count the number and duration of clipped segments.
+
+**Hum detection:**
+```bash
+./ffmpeg -i clip.mp4 -af "aspectralstats=win_size=4096,ametadata=print:key=lavfi.aspectralstats.1.mean" -f null - 2>&1
+```
+Analyze spectral peaks at 50/60 Hz and harmonics (100/120, 150/180, 200/240 Hz). A peak more than 20 dB above the noise floor at these exact frequencies indicates electrical hum.
+
+**LUFS measurement:**
+```bash
+./ffmpeg -i clip.mp4 -af "ebur128=peak=true" -f null - 2>&1
+```
+Extract integrated loudness, momentary loudness, true peak, and loudness range.
+
+**RMS envelope analysis:** Use `media-audio-envelope` to get the loudness shape over time. Large RMS variance within a single clip suggests inconsistent recording levels or environmental changes.
+
+**Transient analysis:** Use `media-audio-peaks` to detect plosives (sharp low-frequency transients) and other impulsive noise.
+
+#### Stage 2: Diagnosis
+
+Combine detection results into a structured diagnosis per clip:
+
+```python
+@dataclass
+class AudioDiagnosis:
+    """Comprehensive audio quality assessment for a single clip."""
+
+    clip_id: str
+    source_path: str
+    duration_seconds: float
+
+    # Noise assessment
+    noise_floor_db: float                # Average noise floor in dB (lower = cleaner)
+    noise_type: str | None               # "broadband", "hum", "buzz", "hiss", "environmental"
+    noise_frequency_peaks: list[float]   # Prominent noise frequencies in Hz
+    noise_severity: str                  # "none", "mild", "moderate", "severe"
+    noise_profile_path: str | None       # Path to extracted noise profile (WAV)
+    snr_db: float                        # Signal-to-noise ratio in dB
+
+    # Clipping assessment
+    clipping_detected: bool
+    clipping_segments: list[tuple[float, float]]  # (start_seconds, end_seconds)
+    clipping_severity: str               # "none", "minor" (< 5 segments), "moderate", "severe"
+    peak_db: float                       # Maximum peak level in dBFS
+
+    # Sibilance assessment
+    sibilance_detected: bool
+    sibilance_segments: list[tuple[float, float]]
+    sibilance_severity: str              # "none", "mild", "moderate", "harsh"
+    sibilance_frequency_range: tuple[float, float]  # e.g., (4000, 10000) Hz
+
+    # Reverb assessment
+    reverb_detected: bool
+    estimated_rt60: float | None         # Estimated reverb time in seconds
+    reverb_severity: str                 # "none", "mild" (< 0.3s), "moderate" (0.3-0.8s), "severe" (> 0.8s)
+    room_character: str | None           # "small_room", "large_room", "hall", "bathroom", "outdoors"
+
+    # Hum assessment
+    hum_detected: bool
+    hum_fundamental: float | None        # 50 or 60 Hz
+    hum_harmonics: list[float]           # Detected harmonics
+    hum_severity: str                    # "none", "mild", "moderate", "severe"
+
+    # Plosive/wind assessment
+    plosives_detected: bool
+    plosive_timestamps: list[float]      # Timestamps of detected plosives
+    wind_noise_detected: bool
+    wind_severity: str                   # "none", "mild", "moderate", "severe"
+
+    # Loudness assessment
+    integrated_lufs: float
+    true_peak_dbtp: float
+    loudness_range_lu: float
+    loudness_consistent: bool            # Whether loudness is stable throughout the clip
+
+    # Overall assessment
+    overall_quality: int                 # 1-10 (10 = broadcast quality)
+    primary_issues: list[str]            # Ordered list of issues by severity
+    recommended_repairs: list[str]       # Ordered list of recommended repair operations
+
+
+@dataclass
+class SequenceAudioDiagnosis:
+    """Audio diagnosis for an entire sequence."""
+
+    sequence_id: str
+    clip_diagnoses: list[AudioDiagnosis]
+
+    # Cross-clip analysis
+    loudness_variance_lu: float          # Variation in integrated loudness across clips
+    room_tone_changes: list[tuple[str, str]]  # Pairs of clip IDs where room tone shifts
+    overall_quality: int                 # 1-10, based on worst clip
+    total_issues: int
+    auto_fixable_issues: int
+
+    # Recommended workflow
+    recommended_order: list[str]         # Order of repair operations for best results
+```
+
+#### Stage 3: Prescription
+
+For each detected issue, generate a specific repair prescription with parameters:
+
+```python
+@dataclass
+class RepairPrescription:
+    """A specific repair operation to apply to a clip."""
+
+    clip_id: str
+    repair_type: str                     # "noise_reduction", "de_ess", "de_reverb", etc.
+    priority: int                        # 1 = most important (apply first)
+    parameters: dict                     # Repair-type-specific parameters
+    estimated_improvement_db: float      # Expected SNR improvement
+    risk_level: str                      # "safe", "moderate", "aggressive"
+    description: str                     # Human-readable description
+    preview_available: bool              # Whether a before/after preview can be generated
+
+
+@dataclass
+class RepairPlan:
+    """Complete repair plan for a clip or sequence."""
+
+    id: str
+    target_type: str                     # "clip" or "sequence"
+    target_id: str
+    prescriptions: list[RepairPrescription]
+    processing_order: list[str]          # Repair types in optimal processing order
+    estimated_duration_seconds: float    # How long the repairs will take to process
+    output_format: str                   # "wav", "flac", "aac" (default: "wav" for lossless)
+```
+
+---
+
+### Repair Processing Engine
+
+All audio repair runs in the backend using ffmpeg's audio filter chain. Each repair type maps to a specific ffmpeg filter or filter chain.
+
+#### Processing Order
+
+Audio repairs must be applied in a specific order to avoid cascading artifacts:
+
+1. **Declipping** (restore waveform peaks before any other processing)
+2. **Hum removal** (narrow-band, affects other detectors if left in)
+3. **Noise reduction** (broadband noise gate/reduction)
+4. **Wind/plosive reduction** (transient-specific)
+5. **De-reverb** (requires clean signal for accurate impulse estimation)
+6. **De-essing** (frequency-specific dynamics, applied after other spectral changes)
+7. **Loudness normalization** (always last -- sets final levels)
+
+#### Repair Implementations
+
+**Noise reduction:**
+```bash
+# Step 1: Extract noise profile from silent section (detected in analysis)
+./ffmpeg -i clip.mp4 -ss 12.5 -t 0.5 -af "anlmdn=s=0.0001:p=0.01:m=15" noise_profile.wav
+
+# Step 2: Apply adaptive noise reduction
+./ffmpeg -i clip.mp4 -af "afftdn=nf=-25:nt=w:om=o" repaired.wav
+```
+
+For more aggressive noise reduction, use a two-pass approach:
+```bash
+# Pass 1: Learn noise profile from identified silent segments
+./ffmpeg -i clip.mp4 -ss {silence_start} -t {silence_duration} \
+  -af "afftdn=nf=-25:nt=w:om=n" -f null /dev/null 2> noise_stats.txt
+
+# Pass 2: Apply learned profile
+./ffmpeg -i clip.mp4 -af "afftdn=nf=-25:nt=w:om=o:nr=12:nf={noise_floor}" repaired.wav
+```
+
+**De-essing:**
+```bash
+./ffmpeg -i clip.mp4 -af "
+  asplit[original][sidechain];
+  [sidechain]highpass=f=4000,lowpass=f=10000,compand=attacks=0.005:decays=0.1:points=-80/-80|-30/-30|-20/-35|-10/-25|0/-20:gain=-3[compressed];
+  [original][compressed]amix=inputs=2:weights=0.6 0.4
+" de_essed.wav
+```
+
+Alternatively, using the `sidechaincompress` filter for more precise control:
+```bash
+./ffmpeg -i clip.mp4 -af "
+  asplit[main][sc];
+  [sc]bandpass=f=6500:w=4000[scf];
+  [main][scf]sidechaincompress=threshold=0.03:ratio=6:attack=5:release=50:level_sc=1
+" de_essed.wav
+```
+
+**Hum removal (notch filtering):**
+```bash
+# Remove 60 Hz fundamental + harmonics (120, 180, 240, 300 Hz)
+./ffmpeg -i clip.mp4 -af "
+  bandreject=f=60:w=2,
+  bandreject=f=120:w=2,
+  bandreject=f=180:w=3,
+  bandreject=f=240:w=3,
+  bandreject=f=300:w=3
+" dehum.wav
+```
+
+**Declipping (spectral interpolation):**
+```bash
+# Detect clipping threshold and apply cubic interpolation
+./ffmpeg -i clip.mp4 -af "adeclip=w=55:o=10:a=60" declipped.wav
+```
+
+**Wind noise reduction:**
+```bash
+# Adaptive high-pass filter based on wind severity
+# Mild wind: 80 Hz cutoff. Moderate: 150 Hz. Severe: 250 Hz.
+./ffmpeg -i clip.mp4 -af "highpass=f={cutoff}:p=2,lowshelf=f={cutoff*2}:g=-6" dewind.wav
+```
+
+**Plosive reduction:**
+```bash
+# Target low-frequency transients (< 200 Hz) with fast attack compressor
+./ffmpeg -i clip.mp4 -af "
+  asplit[main][detect];
+  [detect]lowpass=f=200[low];
+  [main][low]sidechaincompress=threshold=0.1:ratio=10:attack=0.5:release=50:level_sc=1
+" deplosive.wav
+```
+
+**Loudness normalization:**
+```bash
+# Two-pass loudness normalization to target LUFS
+# Pass 1: Measure
+./ffmpeg -i clip.mp4 -af "loudnorm=I={target_lufs}:TP=-1.5:LRA=11:print_format=json" -f null - 2>&1
+
+# Pass 2: Apply with measured parameters
+./ffmpeg -i clip.mp4 -af "loudnorm=I={target_lufs}:TP=-1.5:LRA=11:measured_I={measured_i}:measured_TP={measured_tp}:measured_LRA={measured_lra}:measured_thresh={measured_thresh}:offset={offset}:linear=true" normalized.wav
+```
+
+**Room tone matching:**
+1. Extract 2-second ambient samples from quiet sections of each clip
+2. For each edit point (cut between clips), cross-fade the ambient profiles:
+```bash
+# Extract room tone from clip A (last 2 seconds of ambient)
+./ffmpeg -i clip_a.mp4 -ss {ambient_start} -t 2 -af "volume=0.3" room_a.wav
+
+# Extract room tone from clip B (first 2 seconds of ambient)
+./ffmpeg -i clip_b.mp4 -ss {ambient_start} -t 2 -af "volume=0.3" room_b.wav
+
+# Create crossfade between room tones
+./ffmpeg -i room_a.wav -i room_b.wav -filter_complex "
+  [0]afade=t=out:st=0:d=2[a_fade];
+  [1]afade=t=in:st=0:d=2[b_fade];
+  [a_fade][b_fade]amix=inputs=2:duration=longest
+" room_transition.wav
+```
+3. Mix the room tone transition under the edit point in the sequence
+
+---
+
+### Spectral Analysis Visualization
+
+The plugin UI includes a spectral analysis view for audio clips, providing visual feedback on detected problems and repair effectiveness.
+
+#### Spectrogram Display
+
+A real-time spectrogram rendered from the clip's audio, showing frequency (y-axis, 20 Hz to 20 kHz, log scale) vs. time (x-axis) with amplitude as color intensity. The spectrogram highlights detected issues with colored overlays:
+
+- **Red zones**: Clipping (horizontal bands at 0 dBFS)
+- **Yellow zones**: Excessive sibilance (bright bands in 4-10 kHz range)
+- **Blue zones**: Hum (thin horizontal lines at 50/60 Hz and harmonics)
+- **Green zones**: Background noise floor (diffuse energy below the noise threshold)
+- **Purple zones**: Reverb tails (energy persisting after speech transients)
+- **Orange zones**: Plosives/wind (low-frequency bursts)
+
+**Spectrogram generation:**
+```bash
+# Generate spectrogram image for display in plugin UI
+./ffmpeg -i clip.mp4 -lavfi "showspectrumpic=s=1920x400:mode=separate:color=intensity:scale=log:start=20:stop=20000" spectrogram.png
+```
+
+For real-time visualization during playback, the backend streams spectrogram data via WebSocket:
+```python
+@dataclass
+class SpectrogramFrame:
+    timestamp_seconds: float
+    frequency_bins: list[float]          # 256 bins from 20 Hz to 20 kHz (log-spaced)
+    magnitude_db: list[float]            # dB values per bin (-120 to 0)
+    issues_overlay: list[IssueMarker]    # Colored markers for detected problems
+
+@dataclass
+class IssueMarker:
+    frequency_range: tuple[float, float] # Hz
+    time_range: tuple[float, float]      # Seconds
+    issue_type: str                      # "clipping", "sibilance", "hum", etc.
+    severity: str                        # "mild", "moderate", "severe"
+    color: str                           # Hex color for overlay
+```
+
+#### Before/After Preview
+
+Before applying repairs, the system generates a short before/after preview (5-10 seconds around the most problematic section):
+
+1. Render the original audio segment
+2. Apply the proposed repair chain
+3. Send both to the plugin UI for A/B comparison
+4. The user can toggle between original and repaired, or listen to a "diff" (the isolated noise/artifact that was removed)
+
+The diff is generated by subtracting the repaired signal from the original:
+```bash
+./ffmpeg -i original.wav -i repaired.wav -filter_complex "[0][1]amix=inputs=2:weights=1 -1:normalize=0" diff.wav
+```
+
+---
+
+### Backend Architecture
+
+```
+backend/
+├── core/
+│   └── audio_repair_engine.py          # Repair orchestration and pipeline
+├── api/
+│   └── audio_repair.py                 # REST endpoints for analysis, preview, apply
+├── models/
+│   └── audio_repair.py                 # Data models (diagnosis, prescription, plan)
+└── processors/
+    ├── noise_reducer.py                # Broadband noise reduction
+    ├── de_esser.py                     # Sibilance reduction
+    ├── de_reverber.py                  # Reverb reduction
+    ├── declipper.py                    # Clipping repair
+    ├── hum_remover.py                  # Electrical hum removal
+    ├── wind_reducer.py                 # Wind noise reduction
+    ├── plosive_reducer.py              # Plosive attenuation
+    ├── loudness_normalizer.py          # LUFS normalization
+    └── room_tone_matcher.py            # Cross-clip ambient matching
+```
+
+#### API Endpoints
+
+| Endpoint | Method | Purpose |
+|----------|--------|---------|
+| `/audio/analyze` | POST | Analyze audio quality for one or more clips (returns diagnosis) |
+| `/audio/analyze/sequence` | POST | Analyze all audio clips in a sequence (returns SequenceAudioDiagnosis) |
+| `/audio/plan` | POST | Generate a repair plan from a diagnosis |
+| `/audio/preview` | POST | Generate before/after preview audio for a repair plan |
+| `/audio/apply` | POST | Apply a repair plan, produce repaired audio files (returns job ID) |
+| `/audio/spectrogram` | POST | Generate spectrogram image for a clip or segment |
+| `ws://localhost:PORT/audio/spectrogram/stream` | WebSocket | Stream real-time spectrogram data during playback |
+
+#### Repair Pipeline Execution
+
+```python
+@dataclass
+class RepairJob:
+    id: str
+    plan: RepairPlan
+    status: str                          # "pending", "processing", "complete", "failed"
+    current_step: str | None             # Currently executing repair type
+    progress: float                      # 0.0 to 1.0
+    input_path: str                      # Original audio path
+    output_path: str                     # Repaired audio path
+    intermediate_paths: dict[str, str]   # repair_type -> intermediate file path
+    started_at: datetime | None
+    completed_at: datetime | None
+    error: str | None
+
+    # Quality metrics
+    snr_before: float | None
+    snr_after: float | None
+    lufs_before: float | None
+    lufs_after: float | None
+```
+
+The pipeline executes repairs sequentially in the prescribed order. Each step reads from the previous step's output (or the original for the first step) and writes to an intermediate file. The final step's output is the repaired file. Intermediate files are cleaned up after successful completion but preserved on failure for debugging.
+
+---
+
+### Per-NLE Implementation
+
+The audio repair engine runs entirely in the backend -- all spectral processing is done via ffmpeg on extracted audio. The NLE-specific work is limited to (a) extracting the original audio from the timeline, (b) placing the repaired audio back, and (c) displaying the UI.
+
+#### Premiere Pro
+
+**Audio extraction:** Use ExtendScript to identify the source audio file for a selected clip. For clips using the source file's embedded audio, the path is available via `clip.projectItem.getMediaPath()`. For clips with separately linked audio, follow the link chain.
+
+**Repaired audio placement -- three tiers:**
+
+1. **Primary (UXP):** Not available. UXP has no API for replacing clip audio or adding audio effects.
+
+2. **Fallback (ExtendScript):** Import the repaired audio file into the project via `app.project.importFiles([repairedPath])`. Then use `sequence.overwriteClip(repairedProjectItem, originalClip.start)` on the corresponding audio track to place the repaired audio at the same position. Unlink the original V/A pair first to avoid overwriting video. This is functional but requires careful timing alignment.
+
+3. **Last resort (.prproj):** Generate a modified `.prproj` that replaces the audio source path for the affected clips. Use `prproj edit --operations '[{"op":"update_clip_source","clip_uid":"...","new_source_path":"..."}]'` if the operation exists, or create a new sequence with the repaired audio sources and import it alongside the original.
+
+**Spectral visualization:** Rendered as an HTML5 Canvas element in the UXP panel. The spectrogram image (PNG) is generated by the backend and loaded into the canvas. Interactive: the user can hover to see frequency/amplitude values, click to set playhead position.
+
+**Premiere-specific consideration:** If the user prefers to use Premiere's built-in audio effects (DeNoise, DeReverb available in Premiere 23.0+), the agent can set those effect parameters via ExtendScript's `clip.components` API instead of replacing the audio file. This preserves the original media and allows further adjustment. The repair engine maps its parameters to Premiere's effect values:
+
+| Repair Parameter | Premiere Effect | Premiere Parameter |
+|-----------------|----------------|-------------------|
+| Noise reduction amount | DeNoise | Amount (0-100%) |
+| De-reverb amount | DeReverb | Amount (0-100%) |
+| Volume adjustment | Volume | Level (dB) |
+
+#### DaVinci Resolve
+
+**Audio extraction:** Resolve's Fairlight page provides direct audio access. Use the scripting API to get the audio file path: `clip.GetMediaPoolItem().GetClipProperty("File Path")`.
+
+**Repaired audio placement:**
+
+1. **Primary (Scripting API):** Import the repaired audio file to the Media Pool via `mediaPool.ImportMedia([repairedPath])`. Add the repaired clip to a new audio track (e.g., A2) at the same timeline position as the original. Mute the original audio track. This non-destructive approach lets the editor toggle between original and repaired.
+
+2. **Fallback (Fairlight integration):** Resolve's Fairlight page has built-in audio repair tools (Noise Reduction, De-Esser, De-Reverb). Instead of replacing audio, the agent can set Fairlight effect parameters via the scripting API:
+   ```python
+   clip = timeline.GetItemInTrack("audio", 1, clip_index)
+   # Access Fairlight effects on the clip
+   # Note: Fairlight effect parameter API is limited in current Resolve versions
+   ```
+   This path is preferred when the user intends to do further audio work in Fairlight.
+
+3. **Last resort (reimport):** Export the timeline section as audio, process externally, and reimport. Use FCPXML interchange to create a new timeline with the repaired audio sources.
+
+**Fairlight-specific features:** For Resolve users, the diagnosis report includes Fairlight-specific suggestions. If the user has Resolve Studio (not the free version), certain repair operations can leverage Resolve's built-in Noise Reduction (which uses machine learning) rather than ffmpeg-based processing.
+
+#### Final Cut Pro
+
+**Audio extraction:** FCP stores audio references in the FCPXML structure. The agent reads the source media path from the FCPXML export or from the workspace's source media references.
+
+**Repaired audio placement:**
+
+1. **Primary (Workflow Extension):** FCP's Workflow Extension API does not support modifying timeline clips. The extension can trigger an FCPXML import, but cannot directly replace audio on existing clips.
+
+2. **Fallback (FCPXML):** Generate an FCPXML file containing a compound clip that wraps the repaired audio. The user imports this FCPXML into their FCP library. The FCPXML approach replaces the audio source reference:
+   ```xml
+   <asset-clip ref="r2" offset="0s" duration="30s" name="Interview - Repaired">
+     <audio ref="r3" role="dialogue" srcID="1"/>
+   </asset-clip>
+   ```
+
+3. **Last resort (audio role replacement):** Create a new FCPXML with the repaired audio assigned to a "Dialogue.Repaired" role. Import into FCP. The user can toggle between the original and repaired audio by enabling/disabling audio roles in the timeline index. This is the most FCP-native approach and aligns with FCP's role-based audio workflow.
+
+**FCP-specific consideration:** FCP has strong built-in audio enhancement (Voice Isolation, introduced in FCP 10.8). The agent's diagnosis report notes when FCP's built-in tools might be sufficient and suggests using them instead of external repair for simple noise cases.
+
+---
+
+### UI/UX Design
+
+The Audio Repair interface appears as a dedicated section in the plugin sidebar, accessible via an "Audio" tab or triggered contextually when the user asks about audio quality.
+
+**Diagnosis view:**
+```
+┌─────────────────────────────────────────┐
+│  Audio Health: Hero Ad v3               │
+│  ═══════════════════════════════════════ │
+│                                         │
+│  Overall: 6/10 (3 issues detected)      │
+│                                         │
+│  Clip: interview_01.mp4                 │
+│  ├─ ⚠ Background noise (moderate)      │
+│  │   SNR: 18 dB → target: 40 dB        │
+│  │   [Preview Fix] [Details]            │
+│  ├─ ⚠ Sibilance (mild)                 │
+│  │   4 instances detected               │
+│  │   [Preview Fix] [Details]            │
+│  └─ ✓ Loudness OK (-14.2 LUFS)         │
+│                                         │
+│  Clip: interview_02.mp4                 │
+│  ├─ ✗ Clipping (severe)                │
+│  │   12 clipped segments, 3.2s total    │
+│  │   [Preview Fix] [Details]            │
+│  └─ ⚠ 60 Hz hum (moderate)             │
+│       [Preview Fix] [Details]           │
+│                                         │
+│  [Repair All]  [Select Repairs]         │
+│                                         │
+│  Spectrogram ▼                          │
+│  ┌─────────────────────────────────────┐│
+│  │ [frequency vs time visualization]   ││
+│  │ [with colored issue overlays]       ││
+│  └─────────────────────────────────────┘│
+└─────────────────────────────────────────┘
+```
+
+**Repair confirmation dialog:**
+```
+Repair Plan: 4 repairs across 2 clips
+Estimated time: 45 seconds
+
+1. Declip interview_02.mp4 (12 segments)
+2. Remove 60 Hz hum from interview_02.mp4
+3. Reduce background noise on interview_01.mp4
+4. De-ess interview_01.mp4 (4 instances)
+
+⚡ Loudness normalization will run automatically after repairs.
+
+Audio will be placed on a new track (non-destructive).
+Original audio is preserved and can be restored.
+
+[Apply All]  [Customize]  [Cancel]
+```
+
+---
+
+### Edge Cases and Failure Modes
+
+**Clips with no usable silence for noise profiling.** Some recordings have continuous speech or music with no silent sections. The noise profiler falls back to the quietest segment (lowest RMS) even if it contains low-level speech. The diagnosis reports reduced confidence in the noise profile and suggests a more conservative reduction amount.
+
+**Music tracks misidentified as noise.** Background music can trigger the noise reduction system. The analysis pipeline uses `media-analyze-content-batch` to detect music presence and suppresses noise reduction on clips flagged as music-primary. If the clip has speech over music, only frequencies outside the music's spectral range are candidates for noise reduction.
+
+**Heavily clipped audio.** When more than 30% of the audio is clipped, spectral interpolation cannot reliably reconstruct the original signal. The diagnosis reports the clipping as "severe — partial repair only" and warns that the result may sound artificial. The agent suggests re-recording if possible.
+
+**Multiple simultaneous issues.** A clip with noise + hum + clipping requires careful processing order (declip first, then hum removal, then noise reduction). The processing order defined in the prescription accounts for interaction effects. If the user selects only a subset of repairs, the engine re-validates the order.
+
+**Stereo vs. mono processing.** Stereo clips are processed per-channel unless the issue is identical in both channels (e.g., hum at the same frequency). The diagnosis notes channel-specific issues: "Left channel: moderate noise. Right channel: clean." Repairs are applied to affected channels only.
+
+**Sync preservation.** Audio repairs must not alter the duration of the clip. All processing uses ffmpeg filters that maintain sample count. The output is verified to have the same duration as the input (tolerance: 0 samples). If a filter would alter duration (e.g., some time-domain de-reverb approaches), it is rejected in favor of spectral-domain alternatives.
+
+**Destructive vs. non-destructive.** The system never modifies the original source files. Repaired audio is always written to a new file (in the workspace's `renders/audio_repair/` directory) and linked back to the NLE timeline via a new track or clip replacement. The original audio remains intact for comparison or rollback.
+
+---
+
+### Integration with Existing Systems
+
+**LUFS analysis:** The loudness normalization stage reuses `media-analyze-lufs-adaptive` and `sequence-analyze-lufs-adaptive` for measurement. The repair engine's loudness normalizer applies the target from the workspace's delivery spec (if one is set via the Automated QC feature) or defaults to -14 LUFS for general content.
+
+**QC integration:** The Automated QC and Delivery Specs feature (Feature: Automated QC and Delivery Specs) runs audio loudness checks. When QC detects a loudness failure, it can delegate to the audio repair engine's loudness normalizer for auto-fix. The repair engine's diagnosis also feeds into the Project Health Dashboard (Feature 18) as an audio health metric.
+
+**Sequence operations:** After repair, the engine updates the sequence model via `sequence-clips-update` to reference the repaired audio source or to apply volume adjustments. For room tone matching, the engine uses `sequence-clips-add` to place room tone transition clips on a dedicated audio track.
+
+**Workspace organization:** Repaired audio files are stored in `renders/audio_repair/` with a naming convention: `{original_filename}_repaired_{timestamp}.wav`. The original-to-repaired mapping is stored in `analysis/audio_repair_log.json` for audit and rollback.
+
+
+---
+
+
+## Feature 17: Motion Graphics Template System
+
+A cross-NLE system for creating, managing, and applying motion graphics templates -- lower thirds, title cards, transitions, overlays, end cards, and animated callouts -- that work identically in Premiere Pro, DaVinci Resolve, and Final Cut Pro. Templates are authored in a format-agnostic JSON schema that captures structure, animation, and editable parameters. The backend translates each template to the target NLE's native format at application time (MOGRT for Premiere, Fusion templates for Resolve, Motion templates for FCP), and renders previews for the plugin UI. This lets editors build once and use everywhere, with a shared library that spans NLEs and teams.
+
+### Why This Matters
+
+Motion graphics are the connective tissue of professional video -- lower thirds identify speakers, title cards set context, animated transitions signal section changes, end cards drive engagement. Yet creating even simple motion graphics requires specialized tools and skills:
+
+- **Premiere Pro**: MOGRTs built in After Effects ($22.99/mo additional), or Essential Graphics text (limited animation)
+- **DaVinci Resolve**: Fusion compositions (steep learning curve, separate page from the Edit page)
+- **Final Cut Pro**: Motion templates built in Apple Motion ($49.99, separate app)
+
+Each NLE has its own template format that is incompatible with the others. A lower third built as a MOGRT cannot be used in Resolve. A Fusion template cannot be used in FCP. Editors working across NLEs maintain separate template libraries and rebuild graphics for each platform.
+
+The Motion Graphics Template System solves this by defining templates in a universal schema and translating to each NLE's native format on demand. An editor designs a lower third once (or selects one from the built-in library), and it works in Premiere, Resolve, and FCP with no manual conversion.
+
+---
+
+### Template Schema
+
+Templates are defined in a JSON schema that captures visual structure, animation keyframes, editable parameters, and rendering instructions.
+
+```python
+@dataclass
+class MoGRTTemplate:
+    """A motion graphics template definition."""
+
+    id: str                              # UUID v4
+    name: str                            # "Modern Lower Third", "Gradient Title Card"
+    category: str                        # "lower_third", "title_card", "transition", "overlay",
+                                         # "end_card", "callout", "countdown", "logo_reveal"
+    description: str                     # Human-readable description
+    author: str                          # Creator name or ID
+    version: str                         # Semantic version (1.0.0)
+    tags: list[str]                      # Search tags
+    thumbnail_path: str | None           # Preview thumbnail
+
+    # Canvas
+    width: int                           # Design width in pixels (e.g., 1920)
+    height: int                          # Design height in pixels (e.g., 1080)
+    fps: float                           # Design frame rate
+    duration_seconds: float              # Total template duration (including in/out animations)
+    background_transparent: bool         # Whether the background is transparent (overlay mode)
+
+    # Layers
+    layers: list[TemplateLayer]          # Ordered back-to-front
+
+    # Editable parameters
+    parameters: list[TemplateParameter]  # User-facing editable fields
+
+    # Animation timing
+    intro_duration_seconds: float        # Duration of entrance animation
+    hold_duration_seconds: float         # Duration of static hold (can be extended by user)
+    outro_duration_seconds: float        # Duration of exit animation
+
+    # Metadata
+    created_at: datetime
+    updated_at: datetime
+    compatible_aspect_ratios: list[str]  # ["16:9", "9:16", "1:1"] -- which ratios this works on
+    min_plugin_version: str              # Minimum plugin version required
+
+
+@dataclass
+class TemplateLayer:
+    """A single visual layer in a template."""
+
+    id: str
+    name: str                            # "Name Text", "Title Background", "Accent Line"
+    type: str                            # "text", "shape", "image", "video", "group"
+    visible: bool
+    locked: bool                         # Non-editable by user
+    blend_mode: str                      # "normal", "multiply", "screen", "overlay", etc.
+    opacity: float                       # 0.0 to 1.0
+
+    # Geometry (in pixels, relative to canvas)
+    position: AnimatablePoint            # (x, y) from top-left
+    size: AnimatablePoint                # (width, height)
+    anchor: tuple[float, float]          # Anchor point (0.5, 0.5 = center)
+    rotation: AnimatableFloat            # Degrees
+    scale: AnimatablePoint               # (scale_x, scale_y), 1.0 = 100%
+
+    # Type-specific properties
+    text_properties: TextProperties | None       # If type == "text"
+    shape_properties: ShapeProperties | None     # If type == "shape"
+    image_properties: ImageProperties | None     # If type == "image"
+
+    # Masks and effects
+    mask: MaskDefinition | None
+    effects: list[LayerEffect]
+
+    # Parameter binding
+    bound_parameter: str | None          # Parameter ID this layer is bound to
+
+
+@dataclass
+class TextProperties:
+    content: str                         # Default text content
+    font_family: str                     # "Montserrat", "Inter", "SF Pro"
+    font_weight: str                     # "Regular", "Bold", "Black"
+    font_size: float                     # Points
+    line_height: float                   # Multiplier (1.2 = 120%)
+    letter_spacing: float                # Em units
+    text_alignment: str                  # "left", "center", "right"
+    vertical_alignment: str              # "top", "center", "bottom"
+    fill_color: AnimatableColor
+    stroke_color: AnimatableColor | None
+    stroke_width: float
+    shadow: ShadowDefinition | None
+    text_transform: str | None           # "uppercase", "lowercase", "capitalize"
+    max_characters: int | None           # Character limit for user input
+    auto_shrink: bool                    # Shrink font size to fit bounding box
+
+
+@dataclass
+class ShapeProperties:
+    shape_type: str                      # "rectangle", "ellipse", "line", "polygon", "path"
+    fill_color: AnimatableColor
+    stroke_color: AnimatableColor | None
+    stroke_width: float
+    corner_radius: float                 # For rectangles
+    path_data: str | None                # SVG path data for custom shapes
+
+
+@dataclass
+class AnimatableFloat:
+    """A float value that can be animated with keyframes."""
+    value: float                         # Static value (used if no keyframes)
+    keyframes: list[Keyframe] | None     # Animated keyframes
+
+@dataclass
+class AnimatablePoint:
+    x: AnimatableFloat
+    y: AnimatableFloat
+
+@dataclass
+class AnimatableColor:
+    value: str                           # Hex color (static)
+    keyframes: list[ColorKeyframe] | None
+
+@dataclass
+class Keyframe:
+    time_seconds: float
+    value: float
+    easing: str                          # "linear", "ease_in", "ease_out", "ease_in_out",
+                                         # "bezier"
+    bezier_handles: tuple[float, float, float, float] | None  # For bezier easing
+
+@dataclass
+class ColorKeyframe:
+    time_seconds: float
+    value: str                           # Hex color
+    easing: str
+
+@dataclass
+class ShadowDefinition:
+    color: str                           # Hex
+    opacity: float
+    offset_x: float                      # Pixels
+    offset_y: float
+    blur: float                          # Pixels
+
+@dataclass
+class MaskDefinition:
+    type: str                            # "rectangle", "ellipse", "path"
+    inverted: bool
+    feather: float
+    expansion: float
+    path_data: str | None                # SVG path for custom masks
+    position: AnimatablePoint
+    size: AnimatablePoint
+
+@dataclass
+class LayerEffect:
+    type: str                            # "blur", "glow", "drop_shadow", "color_overlay"
+    parameters: dict                     # Effect-specific parameters
+    keyframes: dict[str, list[Keyframe]] # Animated effect parameters
+
+
+@dataclass
+class TemplateParameter:
+    """A user-editable parameter exposed in the template UI."""
+
+    id: str                              # Unique parameter ID
+    name: str                            # Display name ("Name", "Title", "Accent Color")
+    type: str                            # "text", "color", "number", "boolean", "dropdown",
+                                         # "image", "font"
+    default_value: str | float | bool    # Default value
+    bound_layers: list[str]              # Layer IDs this parameter affects
+    bound_property: str                  # Property path ("text_properties.content",
+                                         # "shape_properties.fill_color")
+
+    # Validation
+    min_value: float | None              # For number type
+    max_value: float | None
+    options: list[str] | None            # For dropdown type
+    required: bool
+    placeholder: str | None              # Placeholder text for text inputs
+```
+
+---
+
+### Built-In Template Library
+
+The system ships with a curated library of production-ready templates covering the most common motion graphics needs. Each template is designed for professional use with clean typography, smooth animations, and universal compatibility.
+
+**Lower Thirds (12 templates):**
+- Clean Modern (single line, slide-in from left)
+- Two-Line Modern (name + title, staggered entrance)
+- Boxed (colored background with padding)
+- Underline (text with animated underline accent)
+- Split (name left, title right, divided by line)
+- Minimal (small text, bottom-left, fade in)
+- Broadcast (full-width bar, scrolling text option)
+- Social (profile picture circle + name + handle)
+- Location Pin (map pin icon + location text)
+- Quote (quotation marks + attribution)
+- Statistic (large number + label, count-up animation)
+- Logo + Text (company logo + name, lockup)
+
+**Title Cards (8 templates):**
+- Center Title (large text, center frame, fade in)
+- Chapter Title (chapter number + title, cinematic)
+- Date/Location (documentary-style, corner placement)
+- Full-Screen Text (bold text filling the frame)
+- Split Screen (text on color block, content on other half)
+- Typewriter (character-by-character reveal)
+- Glitch (distortion effect on reveal)
+- Handwritten (simulated handwriting animation using stroke-dashoffset)
+
+**Transitions (6 templates):**
+- Wipe with Shape (circle, diamond, or rectangle wipe)
+- Zoom Through (zoom into current frame, zoom out to next)
+- Glitch Transition (digital artifact effect between clips)
+- Ink Bleed (organic shape expansion)
+- Slice (frame sliced into strips that slide apart)
+- Light Leak (anamorphic flare overlay)
+
+**End Cards (4 templates):**
+- Subscribe CTA (YouTube-style with channel icon + subscribe button)
+- Social Links (icons row with handles)
+- Next Video (thumbnail preview with "Watch Next" text)
+- Logo Outro (centered logo with fade and tagline)
+
+**Overlays (4 templates):**
+- Progress Bar (animated bar showing video progress)
+- Countdown Timer (3-2-1 countdown with animation)
+- Watermark (semi-transparent logo, corner-locked)
+- Bug (persistent logo in corner, broadcast-style)
+
+---
+
+### Template Rendering Engine
+
+The backend renders template previews and final compositions using a software renderer built on top of ffmpeg's drawtext, overlay, and filter graph capabilities. For complex templates with animations, the renderer generates frame sequences that are composited with the timeline content.
+
+#### Preview Rendering
+
+When the user browses templates or edits parameters, the backend generates preview frames:
+
+```python
+@dataclass
+class TemplatePreviewRequest:
+    template_id: str
+    parameter_overrides: dict[str, str | float | bool]  # User-edited parameter values
+    preview_frame_times: list[float]    # Timecodes to render (default: intro, hold, outro)
+    background_source: str | None       # Path to a clip for realistic preview (or None for checkerboard)
+    output_width: int                   # Preview resolution (smaller for fast preview)
+    output_height: int
+
+@dataclass
+class TemplatePreviewResult:
+    template_id: str
+    frames: list[PreviewFrame]
+    animation_preview_path: str | None  # Path to short animated preview (GIF/MP4)
+
+@dataclass
+class PreviewFrame:
+    time_seconds: float
+    image_path: str                     # Path to rendered PNG frame
+```
+
+Preview rendering pipeline:
+1. Parse the template JSON and resolve all parameter bindings
+2. For each requested frame time, evaluate all layer properties (resolving keyframes at that time)
+3. Render layers back-to-front using ffmpeg's filter graph:
+   - Text layers: `drawtext` filter with font, size, color, position
+   - Shape layers: `drawbox`, `drawtext` for rectangles; custom filter for ellipses
+   - Image layers: `overlay` filter with position and scale
+4. If a background source is provided, composite the template over the source frame
+5. Output PNG frames and optionally stitch into a short MP4 for animated preview
+
+#### Final Composition
+
+When a template is applied to a sequence, the backend renders the full template as a video file with alpha channel (if supported) or on a transparent background:
+
+```bash
+# Render template as ProRes 4444 with alpha channel
+./ffmpeg -f lavfi -i "color=c=black@0:s=1920x1080:d=4" \
+  -vf "drawtext=fontfile=/path/to/font.ttf:text='John Smith':fontsize=48:fontcolor=white:x=100:y=800:alpha='if(lt(t,0.5),t/0.5,1)'" \
+  -c:v prores_ks -profile:v 4 -pix_fmt yuva444p10le \
+  template_render.mov
+```
+
+For complex animations (multi-layer, keyframed properties), the renderer builds a filter graph dynamically:
+
+```python
+def build_filter_graph(template: MoGRTTemplate, time_offset: float) -> str:
+    """Build an ffmpeg filter graph string from template layers."""
+    filters = []
+    for i, layer in enumerate(template.layers):
+        if layer.type == "text":
+            props = layer.text_properties
+            x = evaluate_animatable(layer.position.x, time_offset)
+            y = evaluate_animatable(layer.position.y, time_offset)
+            alpha = evaluate_animatable_float(layer.opacity, time_offset)
+            filters.append(
+                f"drawtext=fontfile={resolve_font(props.font_family, props.font_weight)}"
+                f":text='{escape_ffmpeg(props.content)}'"
+                f":fontsize={props.font_size}:fontcolor={props.fill_color.value}@{alpha}"
+                f":x={x}:y={y}"
+            )
+        elif layer.type == "shape":
+            # ... shape rendering
+            pass
+    return ",".join(filters)
+```
+
+---
+
+### Per-NLE Translation
+
+The core value of the template system is translating the universal schema to each NLE's native template format. This gives the user NLE-native templates with full editability inside the NLE's own interface.
+
+#### Premiere Pro (MOGRT Generation)
+
+MOGRTs (Motion Graphics Templates) are the native template format for Premiere Pro. They are After Effects compositions packaged as a `.mogrt` file with editable properties exposed via the Essential Graphics panel.
+
+**Translation approach:** The backend generates a MOGRT-compatible package without requiring After Effects. MOGRTs are ZIP archives containing:
+- `.aep` (After Effects project) or `.aegraphic` (simplified graphics format)
+- `manifest.xml` (parameter definitions)
+- Preview thumbnails
+
+Since generating a native `.aep` file requires the After Effects binary format (proprietary, undocumented), the system uses an alternative approach:
+
+1. **Render as video with alpha:** Render the template animation as a ProRes 4444 video with alpha channel
+2. **Import as clip:** Import the rendered template into Premiere via UXP `app.project.importFiles()`
+3. **Place on V2:** Add the rendered template on V2 (above the main footage on V1) at the desired timeline position
+4. **Apply blend mode:** Use ExtendScript to set the clip's blend mode to "Normal" (alpha is preserved automatically with ProRes 4444)
+
+For text-based templates where editability matters (lower thirds, title cards), the system uses Premiere's Essential Graphics text API:
+
+```javascript
+// ExtendScript: Create an Essential Graphics text layer
+var activeSeq = app.project.activeSequence;
+var graphics = activeSeq.createCaptionTrack("Open Caption");
+// Position and style the text using caption properties
+```
+
+**Fallback for complex templates:** Generate a `.prproj` file containing the template as a nested sequence with text layers, adjustment layers, and color mattes. Import this nested sequence into the user's project. The user can then modify text and colors by opening the nested sequence.
+
+#### DaVinci Resolve (Fusion Template)
+
+Resolve uses Fusion compositions as its motion graphics template system. Fusion templates are `.setting` files that define a node graph with exposed parameters.
+
+**Translation approach:**
+
+1. **Simple templates (text + shapes):** Use Resolve's scripting API to create titles directly:
+   ```python
+   timeline = project.GetCurrentTimeline()
+   # Add a Fusion title at the specified position
+   mediaPool = project.GetMediaPool()
+   # Create a Fusion composition with Text+ and Background nodes
+   ```
+
+2. **Complex templates:** Generate a Fusion `.setting` file that defines the node graph:
+   ```lua
+   {
+       Tools = ordered() {
+           Background1 = Background {
+               Inputs = {
+                   Width = Input { Value = 1920 },
+                   Height = Input { Value = 1080 },
+                   TopLeftAlpha = Input { Value = 0 },
+               },
+           },
+           TextPlus1 = TextPlus {
+               Inputs = {
+                   Text = Input { Value = "John Smith" },
+                   Font = Input { Value = "Montserrat" },
+                   Size = Input { Value = 0.05 },
+                   Position = Input { Value = { 0.1, 0.15 } },
+                   Color1 = Input { Value = { R = 1, G = 1, B = 1, A = 1 } },
+               },
+           },
+           Merge1 = Merge {
+               Inputs = {
+                   Background = Input { Source = "Background1.Output" },
+                   Foreground = Input { Source = "TextPlus1.Output" },
+               },
+           },
+       },
+   }
+   ```
+
+3. **Expose editable parameters:** Fusion templates expose parameters via `UserControls` in the `.setting` file. Map each `TemplateParameter` to a Fusion `UserControl`:
+   ```lua
+   UserControls = ordered() {
+       NameText = {
+           LINKS_Name = "Name",
+           LINKID_DataType = "Text",
+           INP_Default = "John Smith",
+       },
+       AccentColor = {
+           LINKS_Name = "Accent Color",
+           LINKID_DataType = "Number",
+           INP_Default = 0.2,  -- Hue value
+       },
+   },
+   ```
+
+4. **Place on timeline:** Import the Fusion composition via `mediaPool.ImportMedia()` and add to the timeline at the specified position. Alternatively, add a Fusion clip directly on the timeline via the scripting API.
+
+**Resolve-specific capabilities:** Resolve's Fusion engine supports full node-based compositing. Complex templates (3D text, particle effects, advanced masking) can be translated to Fusion node graphs that exceed what the universal schema can represent. The system preserves the schema's intent while leveraging Fusion's capabilities for richer output.
+
+#### Final Cut Pro (Motion Template / FCPXML Generator)
+
+FCP uses Motion templates (`.moti` files created in Apple Motion) or built-in generators and titles.
+
+**Translation approach:**
+
+1. **FCPXML generators:** For simple templates, generate FCPXML that uses FCP's built-in title and generator system:
+   ```xml
+   <title ref="r5" name="Custom Lower Third" offset="10s" duration="4s" role="titles.Title">
+     <text>
+       <text-style ref="ts1">John Smith</text-style>
+     </text>
+     <text-style-def id="ts1">
+       <text-style font="Montserrat-Bold" fontSize="48"
+                   fontColor="1 1 1 1" alignment="left"/>
+     </text-style-def>
+     <adjust-transform position="0 -350"/>
+   </title>
+   ```
+
+2. **Rendered overlay:** For templates with complex animations that FCP's built-in system cannot reproduce, render the template as a ProRes 4444 clip with alpha and include it in the FCPXML as a connected clip on the storyline:
+   ```xml
+   <asset-clip ref="r10" name="Lower Third - John Smith"
+               offset="10s" duration="4s" role="titles.Title">
+     <adjust-blend mode="normal" amount="1.0"/>
+   </asset-clip>
+   ```
+
+3. **Motion template generation:** For users with Apple Motion installed, the system can generate a `.motn` project file (Motion's native format) that the user opens in Motion and publishes as a template. Motion's project format is XML-based and partially documentable. This path requires Motion to be installed and is offered as an advanced option.
+
+**FCP-specific considerations:**
+- FCP uses roles (Titles, Dialogue, Music, Effects) rather than tracks. Template overlays are assigned the "Titles" role.
+- FCP's magnetic timeline means templates snap to clip boundaries. The FCPXML positions the template as a connected clip at the specified offset.
+- FCP's built-in title system is more limited than After Effects or Fusion. Templates with animated backgrounds, masks, or non-text elements fall back to the rendered overlay approach.
+
+---
+
+### Template Browser UI
+
+The template browser is a panel section in the plugin sidebar, consistent across all three NLEs.
+
+```
+┌─────────────────────────────────────────┐
+│  Motion Graphics                        │
+│  ═══════════════════════════════════════ │
+│                                         │
+│  [Search templates...]       [+ Create] │
+│                                         │
+│  Categories:                            │
+│  [All] [Lower Thirds] [Titles]          │
+│  [Transitions] [End Cards] [Overlays]   │
+│                                         │
+│  ┌─────────┐ ┌─────────┐ ┌─────────┐  │
+│  │ ░░░░░░░ │ │ ░░░░░░░ │ │ ░░░░░░░ │  │
+│  │ ░PREV░░ │ │ ░PREV░░ │ │ ░PREV░░ │  │
+│  │ ░░░░░░░ │ │ ░░░░░░░ │ │ ░░░░░░░ │  │
+│  │ Modern  │ │ Boxed   │ │ Under-  │  │
+│  │ Lower 3 │ │ Lower 3 │ │ line    │  │
+│  │ ★★★★☆  │ │ ★★★★★  │ │ ★★★★☆  │  │
+│  └─────────┘ └─────────┘ └─────────┘  │
+│                                         │
+│  ┌─────────┐ ┌─────────┐ ┌─────────┐  │
+│  │ ░░░░░░░ │ │ ░░░░░░░ │ │ ░░░░░░░ │  │
+│  │ ░PREV░░ │ │ ░PREV░░ │ │ ░PREV░░ │  │
+│  │ ░░░░░░░ │ │ ░░░░░░░ │ │ ░░░░░░░ │  │
+│  │ Center  │ │ Chapter │ │ Wipe    │  │
+│  │ Title   │ │ Title   │ │ Trans.  │  │
+│  │ ★★★★★  │ │ ★★★★☆  │ │ ★★★☆☆  │  │
+│  └─────────┘ └─────────┘ └─────────┘  │
+│                                         │
+│  ─── Selected: Modern Lower Third ───  │
+│                                         │
+│  [Animated preview of template]         │
+│                                         │
+│  Parameters:                            │
+│  Name:  [John Smith           ]         │
+│  Title: [Senior Producer      ]         │
+│  Color: [■ #3B82F6  ▼]                 │
+│  Font:  [Montserrat  ▼]                │
+│                                         │
+│  Position: [Bottom Left ▼]              │
+│  Duration: [4.0s]                       │
+│                                         │
+│  [Apply to Timeline]  [Save Custom]     │
+└─────────────────────────────────────────┘
+```
+
+**Live preview:** As the user edits parameters, the preview updates in real time. The backend renders preview frames at 5 fps (debounced, 200ms after last edit) and streams them to the plugin UI via WebSocket.
+
+**Position presets:** Templates come with position presets (Bottom Left, Bottom Center, Bottom Right, Top Left, Center, etc.) that remap the template's position parameters to common placements. The user can also drag to reposition in the preview.
+
+**Duration control:** The user sets the total display duration. The intro and outro animation durations are fixed; the hold duration adjusts to fill the remaining time. Minimum duration = intro + outro. The user can extend the hold indefinitely for persistent overlays.
+
+**Apply to timeline:** Places the rendered template on the timeline at the playhead position (or a user-specified time) on V2 (or the next available video track above the main content). In NLEs that support it, the template is applied as a native element (Fusion composition in Resolve, built-in title in FCP) for further editability.
+
+---
+
+### User-Created Templates
+
+Users can create custom templates through two paths:
+
+**Path 1: Design from scratch.** The user describes the desired motion graphic in the chat ("I need a lower third with my brand color #3B82F6, Montserrat Bold font, with a slide-in from the left and a thin underline accent"). The agent generates a template JSON matching the description, renders a preview, and iterates with the user until the design is finalized. The template is saved to `~/.wideframe/templates/local/`.
+
+**Path 2: Extract from existing.** The user has a rendered motion graphic (a ProRes/MP4 file of a lower third animation, exported from After Effects or Motion). The agent analyzes the rendered file via `media-analyze-content-batch`, extracts timing (entrance/hold/exit durations), positioning, colors, and text, and generates a template JSON that approximates the design. The user then edits parameters to fine-tune.
+
+**Path 3: Clone and modify.** The user selects a built-in template and clicks "Save Custom." This creates a copy in the local template library that the user can modify -- change colors, fonts, sizes, animation durations, add or remove layers.
+
+---
+
+### Edge Cases and Failure Modes
+
+**Missing fonts.** If a template specifies a font not installed on the user's system, the backend checks `font-family-list` and falls back to the closest available system font. The user is notified: "Template uses Montserrat Bold, which is not installed. Using Inter Bold as a substitute. Install Montserrat for the intended look."
+
+**Aspect ratio mismatch.** A template designed for 16:9 applied to a 9:16 sequence. The system checks `compatible_aspect_ratios` and warns if the template is not designed for the target ratio. If the template is text-only, it repositions automatically. If it has complex layouts, it warns: "This template was designed for 16:9. Elements may be cropped or mispositioned in your 9:16 sequence. I can reposition the elements, or you can use a portrait version."
+
+**Text overflow.** User enters text longer than the template's bounding box can display. If `auto_shrink` is enabled, the font size reduces to fit. If disabled or if the text is extremely long, the system warns: "Your text exceeds the template's display area. It will be truncated at runtime. Consider shortening to {max_characters} characters."
+
+**Animation performance.** Complex templates with many layers and keyframes may render slowly on lower-end hardware. The preview rendering is capped at 5 fps for responsiveness. Final composition renders at full quality but is a background job with progress reporting.
+
+**NLE-specific rendering differences.** The same template may look slightly different across NLEs due to font rendering differences (ClearType vs. Core Text vs. FreeType), color management (different working color spaces), and blend mode implementations. The system renders the canonical version for preview and documents known rendering differences per NLE.
+
+**Persistent overlays.** Templates like watermarks and bugs need to persist for the entire sequence duration. The system supports a "persistent" mode that extends the template's hold duration to match the sequence length. In Premiere, this is a single long clip on V2. In Resolve, a Fusion composition with timeline-length duration. In FCP, a connected clip spanning the primary storyline.
+
+---
+
+### Integration with Existing Systems
+
+**Template Marketplace (Feature 2):** The Motion Graphics Template System uses the same marketplace infrastructure. Users can publish MoGRT templates alongside workflow templates. The template browser shows both types with clear category separation.
+
+**Caption system:** Lower thirds and title cards use the same font resolution, color system, and positioning model as the caption system. Template text layers can reference caption presets from the workspace's BRIEF.md for brand consistency.
+
+**Sequence operations:** Applying a template uses `sequence-clips-add` to place the rendered template on the timeline. The template's clip is linked to metadata recording the template ID and parameter values, enabling re-rendering with updated parameters without re-adding.
+
+**Ad Creation:** The ad engine can reference MoGRT templates for CTA overlays, product callouts, and brand-compliant title cards. Template parameters are auto-populated from the BRIEF.md's brand guidelines (brand color, font, logo).
+
+#### API Endpoints
+
+| Endpoint | Method | Purpose |
+|----------|--------|---------|
+| `/mogrt/list` | GET | List all available templates (built-in + local + marketplace) |
+| `/mogrt/{id}` | GET | Get template definition and metadata |
+| `/mogrt/preview` | POST | Render preview frames with parameter overrides |
+| `/mogrt/render` | POST | Render final template composition (returns job ID) |
+| `/mogrt/apply` | POST | Render and add template to a sequence at specified position |
+| `/mogrt/create` | POST | Create a new template from JSON schema |
+| `/mogrt/translate` | POST | Translate template to NLE-native format (MOGRT/Fusion/FCPXML) |
+| `/mogrt/fonts` | GET | List available fonts compatible with templates |
+
+
+---
+
+
+## Feature 18: Project Health Dashboard
+
+A comprehensive diagnostic view that reads the NLE's current project state and presents actionable insights about project health -- missing media, offline clips, mismatched frame rates, audio sync drift, unused media bloat, timeline complexity, render time estimates, and storage usage. The dashboard catches problems early (before they surface during export or client review), suggests automated fixes, and tracks project health over time so editors can see their project getting cleaner as they work.
+
+### Why This Matters
+
+Post-production projects accumulate technical debt. An editor imports 200 clips, uses 40, and the other 160 remain in the project bloating its file size and cluttering the media pool. A clip's source file gets moved to an external drive and goes offline. Audio drifts out of sync after a frame rate interpretation change. The sequence uses 29.97 fps but three clips were shot at 25 fps, causing imperceptible judder that becomes visible on a large screen.
+
+These problems are invisible during daily editing. They surface at the worst possible moments: during final render ("1 offline clip"), during client review ("why does the audio drift at 3:42?"), or during delivery ("Netflix rejected: mixed frame rates detected"). Each late discovery costs hours of diagnosis and rework.
+
+The Project Health Dashboard surfaces these issues continuously, as the editor works, before they become expensive problems. It is the video editing equivalent of a code linter -- running in the background, flagging issues at the moment they are introduced, with one-click fixes for common problems.
+
+---
+
+### Core Capabilities
+
+1. **Missing/offline media detection**: Scan all media references in the project and verify each file exists at the referenced path. Report missing files with last-known paths, suggested search locations, and relink options.
+2. **Frame rate consistency check**: Identify clips with frame rates that differ from the sequence frame rate. Flag potential judder, pulldown, or speed interpretation issues. Distinguish between intentional (slow motion) and accidental (wrong camera setting) mismatches.
+3. **Audio sync drift detection**: Analyze linked video/audio clip pairs for sync drift. Detect drift from timeline edits (rounding errors after many trim operations), frame rate interpretation changes, and sample rate mismatches.
+4. **Unused media audit**: Identify media in the project's media pool/bin structure that is not used in any sequence. Calculate the storage space that would be freed by removing unused media. Distinguish between "never used" and "previously used but currently removed" (the latter may be needed for future revisions).
+5. **Storage usage analysis**: Break down disk space by category: source media, proxy media, render cache, project file, workspace analysis files, generated assets. Show per-clip storage with outliers highlighted.
+6. **Timeline complexity score**: Compute a complexity metric based on track count, clip count, transition count, effect count, nested sequence depth, and total duration. Use this to estimate render time and identify sequences that may benefit from simplification.
+7. **Render time estimation**: Estimate the time to render the current sequence based on complexity, resolution, codec, effects, and historical render performance data from this machine.
+8. **Duplicate media detection**: Find media files that appear multiple times in the project under different names or in different bins. Match by file hash, duration, resolution, and visual fingerprint.
+9. **Codec consistency check**: Identify clips using codecs that are suboptimal for editing (e.g., H.265 long-GOP for timeline editing) and suggest proxying or transcoding.
+10. **Project file size monitoring**: Track project file size over time. Alert when the project file grows unusually large (indicating embedded preview renders, excessive undo history, or corrupted project state).
+
+---
+
+### Data Model
+
+```python
+@dataclass
+class ProjectHealthReport:
+    """Complete health report for an NLE project."""
+
+    id: str                              # UUID v4
+    project_name: str
+    nle: str                             # "premiere", "resolve", "fcp"
+    scanned_at: datetime
+    scan_duration_seconds: float
+
+    # Individual check results
+    checks: list[HealthCheck]
+
+    # Aggregate scores
+    overall_score: int                   # 0-100 (100 = perfect health)
+    media_score: int                     # 0-100 (offline, missing, duplicates)
+    timeline_score: int                  # 0-100 (sync, frame rates, complexity)
+    storage_score: int                   # 0-100 (unused media, bloat)
+
+    # Historical tracking
+    previous_scores: list[HealthSnapshot]  # Score history for trend visualization
+
+    # Summary
+    critical_issues: int                 # Must fix before export
+    warnings: int                        # Should fix for best results
+    info: int                            # Nice to know
+    auto_fixable: int                    # Issues the agent can fix automatically
+
+
+@dataclass
+class HealthCheck:
+    id: str
+    category: str                        # "media", "timeline", "audio", "storage", "performance"
+    name: str                            # "offline_media", "frame_rate_mismatch", etc.
+    severity: str                        # "critical", "warning", "info"
+    status: str                          # "pass", "fail", "warn"
+    title: str                           # Human-readable title
+    description: str                     # Detailed explanation of the issue
+    affected_items: list[AffectedItem]   # Specific clips, files, or sequences affected
+    auto_fixable: bool
+    auto_fix_description: str | None     # What the auto-fix would do
+    fix_complexity: str                  # "one_click", "multi_step", "manual"
+    impact: str                          # "export_failure", "quality_degradation", "performance", "cosmetic"
+
+
+@dataclass
+class AffectedItem:
+    type: str                            # "clip", "media_file", "sequence", "track", "bin"
+    name: str                            # Display name
+    path: str | None                     # File path (for media)
+    sequence_name: str | None            # Which sequence (for timeline issues)
+    timecode: float | None               # Timeline position (for clip issues)
+    details: dict                        # Issue-specific data
+
+
+@dataclass
+class HealthSnapshot:
+    """A point-in-time health score for trend tracking."""
+    timestamp: datetime
+    overall_score: int
+    media_score: int
+    timeline_score: int
+    storage_score: int
+    critical_count: int
+    warning_count: int
+    total_media_count: int
+    used_media_count: int
+    project_file_size_bytes: int
+
+
+@dataclass
+class StorageBreakdown:
+    """Disk space analysis for the project."""
+
+    total_project_bytes: int             # Total disk space used by the project
+    source_media_bytes: int              # Original source files
+    proxy_media_bytes: int               # Proxy/optimized media
+    render_cache_bytes: int              # NLE render cache
+    project_file_bytes: int              # .prproj / .drp / .fcpbundle size
+    workspace_analysis_bytes: int        # Analysis results, transcripts
+    generated_assets_bytes: int          # AI-generated images, voiceover, music
+
+    # Per-clip breakdown (top 20 largest)
+    largest_clips: list[tuple[str, int]] # (clip_name, size_bytes)
+
+    # Unused media
+    unused_media_bytes: int              # Total size of media not in any sequence
+    unused_media_count: int
+    unused_media_paths: list[str]
+
+    # Reclaimable space
+    reclaimable_bytes: int               # Space that could be freed (unused + cache)
+    reclaimable_breakdown: dict[str, int]  # Category -> bytes
+
+
+@dataclass
+class TimelineComplexity:
+    """Complexity metrics for a sequence."""
+
+    sequence_name: str
+    duration_seconds: float
+
+    # Counts
+    total_clips: int
+    video_clips: int
+    audio_clips: int
+    video_tracks: int
+    audio_tracks: int
+    transitions: int
+    effects: int                         # Total effects applied to clips
+    text_overlays: int
+    captions: int
+    markers: int
+    nested_sequences: int
+    max_nesting_depth: int
+
+    # Derived metrics
+    cuts_per_minute: float               # Average cut frequency
+    effects_per_clip: float              # Average effects load
+    complexity_score: int                # 0-100 (100 = extremely complex)
+
+    # Render estimate
+    estimated_render_seconds: float      # Estimated render time at full resolution
+    estimated_render_factor: float       # Ratio of render time to sequence duration
+    render_bottleneck: str               # What will slow the render most
+```
+
+---
+
+### Health Check Implementations
+
+#### Offline Media Check
+
+Scans every media reference in the project and verifies the file exists.
+
+**Per-NLE data acquisition:**
+
+| NLE | How to enumerate media references | API/Method |
+|-----|----------------------------------|------------|
+| **Premiere** | Traverse `app.project.rootItem` recursively. For each `ProjectItem` with `type == CLIP`, call `getMediaPath()` | UXP API (primary). Falls back to `.prproj` inspection via `caltools prproj inspect --file <path> --jq '.media_pool[]'` for offline/stale project files |
+| **Resolve** | Iterate `mediaPool.GetRootFolder()` and subfolders. For each clip, `clip.GetClipProperty("File Path")` | Python scripting API. Covers all Media Pool items. Does not cover cached/generated media |
+| **FCP** | Export FCPXML from the current library. Parse `<asset>` elements for `src` attributes containing file paths | FCPXML export (Workflow Extension can trigger via Send to Compressor or Share). Falls back to reading the `.fcpbundle` directory structure |
+
+**Resolution logic:**
+1. Check if the file exists at the referenced path
+2. If not, check if the path is a symlink with a broken target
+3. If not, check if the file exists at the same path with a different volume mount (common when drives are renamed or remounted)
+4. If still not found, search the workspace's `source/` directory for a file with the same name
+5. Report with: original path, file status (missing/moved/renamed), suggested search locations
+
+**Auto-fix:** Offer to relink using the Smart Conforming system (Feature: Smart Conforming and Auto-Relink) for comprehensive path resolution. For simple cases (file moved to a known location), offer one-click relink.
+
+#### Frame Rate Consistency Check
+
+Compares the frame rate of every clip on the timeline against the sequence frame rate.
+
+**Detection:**
+1. Read the sequence frame rate from the NLE API or sequence metadata
+2. For each clip in the sequence, read the source media's native frame rate via `media-info-batch`
+3. Compare: exact match (30.000 vs 30.000), compatible match (29.970 vs 30.000 -- NTSC drop-frame vs. non-drop), or mismatch (25.000 vs 29.970)
+4. Check for speed interpretations: a 60fps clip on a 30fps timeline may be intentional (50% slow motion) or accidental (wrong interpretation)
+
+**Classification:**
+
+| Source FPS | Sequence FPS | Classification | Impact |
+|-----------|-------------|---------------|--------|
+| 23.976 | 23.976 | Exact match | None |
+| 29.970 | 30.000 | Near match (0.1% drift) | Imperceptible, but may cause A/V sync drift over long sequences (> 30 min) |
+| 25.000 | 29.970 | Mismatch | Visible judder on motion. Frames are duplicated or blended |
+| 60.000 | 30.000 | Compatible (2x) | Likely intentional slow-mo. Flag as info, not warning |
+| 24.000 | 23.976 | Telecine difference | 0.1% speed difference. Audible pitch shift over long sequences |
+
+**Auto-fix:** Offer to set `interpret_fps` on mismatched clips to match the sequence frame rate (which changes playback speed) or suggest creating a sequence at the source frame rate. For mixed-FPS timelines, suggest conforming all clips to a single frame rate via transcoding.
+
+#### Audio Sync Drift Detection
+
+Detect sync drift between linked video and audio clips, and between audio clips recorded on separate devices.
+
+**Implementation:**
+1. For each linked V/A clip pair in the sequence, verify that the audio duration exactly matches the video duration at the current speed
+2. Check for cumulative drift: if the sequence has been through many trim operations, floating-point rounding errors can accumulate. A 0.001-second rounding error per edit compounds to 0.1 seconds over 100 edits.
+3. For separately recorded audio (dual-system sound), use `media-sync-corr` to verify sync between the timeline audio and an external reference (if available)
+4. Detect sample rate mismatches: 48kHz audio in a 44.1kHz project silently resamples, potentially introducing drift
+
+**Severity thresholds:**
+- < 1 frame (< 0.033s at 30fps): Imperceptible. Info only.
+- 1-2 frames (0.033-0.066s): Perceptible by trained editors. Warning.
+- > 2 frames (> 0.066s): Visible lip-sync error. Critical.
+
+**Auto-fix:** For drift caused by rounding errors, recalculate clip positions from the source timecodes (eliminating accumulated error). For sample rate mismatches, suggest resampling the audio to match the project rate.
+
+#### Unused Media Audit
+
+Identify media in the project that is not used in any sequence.
+
+**Implementation:**
+1. Enumerate all media in the project's media pool/bin structure
+2. Enumerate all media referenced by all sequences in the project
+3. Compute the difference: media in pool but not in any sequence = unused
+4. For each unused item, check if it was previously used (appears in the undo history or in a deleted sequence) vs. never used (imported but never placed)
+5. Calculate total storage occupied by unused media
+
+**Classification:**
+
+| Status | Description | Recommendation |
+|--------|-------------|---------------|
+| Never used | Imported but never placed on any timeline | Safe to remove (with confirmation) |
+| Previously used | Was in a sequence but currently removed | Keep for potential re-use; flag for review |
+| Duplicate | Same content exists under a different name/bin | Remove duplicate, keep original |
+| Template/asset | Graphics, music, SFX imported for potential use | Keep; flag as "asset library" |
+
+**Auto-fix:** Offer to move unused media to a "Unused" bin (non-destructive organization) or to remove from the project entirely (with confirmation). Never delete source files from disk -- only remove from the NLE project.
+
+#### Timeline Complexity Score
+
+Compute a composite complexity metric to help editors understand their sequence's performance characteristics and estimated render time.
+
+**Scoring formula:**
+
+```python
+def compute_complexity_score(seq: TimelineComplexity) -> int:
+    """Returns 0-100 where 100 is extremely complex."""
+    score = 0
+
+    # Base complexity from clip count and duration
+    clips_per_minute = seq.total_clips / max(seq.duration_seconds / 60, 1)
+    score += min(clips_per_minute * 2, 30)   # Up to 30 points for cut density
+
+    # Track count penalty
+    score += min((seq.video_tracks - 1) * 3, 15)  # Up to 15 points for stacked tracks
+    score += min((seq.audio_tracks - 2) * 2, 10)   # Up to 10 points for audio complexity
+
+    # Effects load
+    score += min(seq.effects * 0.5, 20)      # Up to 20 points for effects
+
+    # Transitions
+    score += min(seq.transitions * 0.3, 5)   # Up to 5 points for transitions
+
+    # Nesting depth penalty (exponential)
+    if seq.max_nesting_depth > 1:
+        score += min(seq.max_nesting_depth ** 2, 15)  # Up to 15 points
+
+    # Text overlay and caption load
+    score += min((seq.text_overlays + seq.captions) * 0.2, 5)  # Up to 5 points
+
+    return min(int(score), 100)
+```
+
+**Render time estimation:**
+
+```python
+def estimate_render_time(seq: TimelineComplexity, resolution: tuple[int, int],
+                         codec: str, machine_benchmark: float) -> float:
+    """Estimate render time in seconds.
+
+    machine_benchmark: frames per second this machine can render a
+    1080p H.264 sequence with no effects (calibrated on first run).
+    """
+    base_frames = seq.duration_seconds * 30  # Assume 30fps output
+    pixel_factor = (resolution[0] * resolution[1]) / (1920 * 1080)
+    codec_factor = {"h264": 1.0, "h265": 2.5, "prores_422": 0.6,
+                    "prores_4444": 0.9, "dnxhr": 0.7}.get(codec, 1.0)
+    effect_factor = 1.0 + (seq.effects_per_clip * 0.3)
+    track_factor = 1.0 + (max(seq.video_tracks - 1, 0) * 0.15)
+    nesting_factor = 1.0 + (seq.max_nesting_depth * 0.2)
+
+    adjusted_frames = base_frames * pixel_factor * codec_factor * effect_factor * \
+                      track_factor * nesting_factor
+    return adjusted_frames / machine_benchmark
+```
+
+---
+
+### Per-NLE Implementation
+
+The dashboard reads project state from the NLE and runs all analysis in the backend. The NLE-specific work is (a) how project state is read, (b) how auto-fixes are applied, and (c) how the UI is displayed.
+
+#### Premiere Pro
+
+**Project state reading:**
+- **Primary (UXP):** Traverse `app.project.rootItem` to enumerate all media. Access `app.project.activeSequence` for timeline state. UXP provides clip count, track count, duration, and media paths. It does not provide effect lists or transition details.
+- **Fallback (.prproj inspection):** Use `caltools prproj inspect` to read the full project structure including effects, transitions, nested sequences, and metadata. This captures everything UXP cannot expose but requires the `.prproj` file path (available via `app.project.path` in UXP).
+- **Combined approach:** Use UXP for live data (what the editor is currently working on) and `.prproj` inspection for comprehensive analysis (full project scan). The UXP live scan completes in < 1 second; the `.prproj` scan takes 2-10 seconds depending on project size.
+
+**Auto-fix application:**
+- Offline media relink: UXP's `app.project.importFiles()` for simple relinks, or the Smart Conforming feature for complex relinking
+- Unused media cleanup: UXP can delete project items via `projectItem.remove()` (available in recent Premiere versions) or move items between bins via `projectItem.moveBin(targetBin)`
+- Frame rate changes: ExtendScript can set `interpret_fps` via `clip.setOverrideFrameRate(fps)`
+
+**Premiere-specific checks:**
+- Auto-save status: Verify that Premiere's auto-save is enabled and the interval is reasonable (< 10 minutes)
+- Media Cache: Check Premiere's media cache size and suggest clearing if it exceeds a threshold
+- GPU acceleration: Detect whether Mercury Playback Engine is using GPU or software rendering
+
+#### DaVinci Resolve
+
+**Project state reading:**
+- **Primary (Scripting API):** `project.GetMediaPool()` for media enumeration, `project.GetCurrentTimeline()` for sequence state. Resolve's API provides clip properties, track structure, and media paths.
+- **Resolve-specific data:** Resolve exposes timeline performance metrics (drop frame count, render cache status) that other NLEs do not. The dashboard uses these for more accurate render estimates.
+- **Fairlight data:** Audio sync analysis can leverage Resolve's Fairlight page data (waveform alignment, sample-accurate positions) via the scripting API.
+
+**Auto-fix application:**
+- Media relink: `mediaPool.RelinkClips([clips], newFolderPath)` for batch relinking
+- Unused media: `mediaPool.DeleteClips([clips])` to remove from Media Pool (does not delete source files)
+- Frame rate: `clip.SetClipProperty("FPS", targetFps)` for reinterpretation
+
+**Resolve-specific checks:**
+- Optimized media status: Whether clips have optimized media generated (important for performance)
+- Render cache: Check render cache status per clip (None, Smart, User)
+- Color management: Verify ACES/DaVinci YRGB configuration consistency across timelines
+- Database health: For PostgreSQL-backed Resolve projects, check database connection and query performance
+
+#### Final Cut Pro
+
+**Project state reading:**
+- **Primary (FCPXML export):** Trigger an FCPXML export of the current library/project. Parse the FCPXML for complete project structure including clips, effects, transitions, roles, and metadata.
+- **Limitation:** FCP's Workflow Extension API does not provide direct access to project state. FCPXML export is the only comprehensive path and requires user action (or the ProVideo Frameworks API for read-only access, which is limited).
+- **ProVideo Frameworks:** Read-only access to some project metadata. Can enumerate events, projects, and clips but not their detailed properties or timeline positions.
+
+**Auto-fix application:**
+- **Limited by FCP's API.** Most auto-fixes generate an FCPXML file that the user imports to apply the fix. The agent describes the fix and provides the FCPXML for import.
+- For media relinking, guide the user through FCP's built-in "Relink Files" dialog with the correct search path
+- For unused media, generate a keyword collection in FCPXML that tags unused clips for easy review and deletion
+
+**FCP-specific checks:**
+- Library vs. external media: FCP can copy media into the library (`.fcpbundle`) or reference external files. Mixed modes can cause issues when moving projects between machines.
+- Optimized/proxy media: Whether FCP has generated optimized or proxy media for each clip
+- Role assignment: Verify that audio clips have correct roles (Dialogue, Music, Effects) -- incorrect roles affect loudness analysis and delivery
+
+---
+
+### Dashboard UI
+
+The dashboard appears as a dedicated panel section, accessible via a "Health" tab in the plugin sidebar.
+
+```
+┌─────────────────────────────────────────┐
+│  Project Health                         │
+│  ═══════════════════════════════════════ │
+│                                         │
+│  Overall Score: 72/100                  │
+│  ████████████████░░░░░░ 72%             │
+│                                         │
+│  Last scan: 2 minutes ago  [Rescan]     │
+│                                         │
+│  ┌─────────────────────────────────────┐│
+│  │  Score Trend (last 7 days)         ││
+│  │  100 ┤                              ││
+│  │   80 ┤        ╭──╮   ╭─            ││
+│  │   60 ┤  ╭─────╯  ╰───╯             ││
+│  │   40 ┤──╯                           ││
+│  │   20 ┤                              ││
+│  │    0 ┤──────────────────────        ││
+│  │      Mon Tue Wed Thu Fri Sat Sun    ││
+│  └─────────────────────────────────────┘│
+│                                         │
+│  Issues (8)                             │
+│  ─────────────────────────────────────  │
+│                                         │
+│  CRITICAL (2)                           │
+│  ┌─────────────────────────────────────┐│
+│  │ ✗ 3 offline clips                  ││
+│  │   interview_03.mp4, b-roll_07.mp4, ││
+│  │   product_12.mp4                    ││
+│  │   Last seen: /Volumes/External/...  ││
+│  │   [Relink All]  [Details]           ││
+│  ├─────────────────────────────────────┤│
+│  │ ✗ Audio sync drift: 4 frames       ││
+│  │   interview_01 V/A pair at 2:34    ││
+│  │   [Auto-Fix]  [Details]             ││
+│  └─────────────────────────────────────┘│
+│                                         │
+│  WARNINGS (3)                           │
+│  ┌─────────────────────────────────────┐│
+│  │ ⚠ 2 clips at 25fps in 29.97 seq   ││
+│  │ ⚠ 47 unused media (12.4 GB)        ││
+│  │ ⚠ Project file size: 850 MB        ││
+│  └─────────────────────────────────────┘│
+│                                         │
+│  INFO (3)                               │
+│  ┌─────────────────────────────────────┐│
+│  │ ℹ Timeline complexity: 45/100      ││
+│  │ ℹ Est. render time: 8 min (1080p)  ││
+│  │ ℹ 3 duplicate media detected       ││
+│  └─────────────────────────────────────┘│
+│                                         │
+│  Storage                                │
+│  ─────────────────────────────────────  │
+│  Source media:    45.2 GB  ████████░░   │
+│  Proxy media:     2.1 GB  █░░░░░░░░░   │
+│  Render cache:    8.7 GB  ██░░░░░░░░   │
+│  Unused media:   12.4 GB  ███░░░░░░░   │
+│  Total:          68.4 GB               │
+│  Reclaimable:    21.1 GB  [Clean Up]   │
+│                                         │
+│  [Fix All Auto-Fixable (4)]            │
+└─────────────────────────────────────────┘
+```
+
+**Scan modes:**
+- **Quick scan (< 2 seconds):** Checks offline media and basic timeline stats using the NLE's live API. Runs automatically when the dashboard tab is opened or when the project changes.
+- **Full scan (5-30 seconds):** Comprehensive analysis including storage breakdown, complexity scoring, sync drift detection, duplicate detection, and codec analysis. Runs on user request or on a configurable schedule (e.g., every 30 minutes).
+
+**Historical tracking:** Each full scan result is saved as a `HealthSnapshot` in the workspace's `analysis/health_history.json`. The trend chart shows how the score changes over time, giving the editor a sense of progress as they address issues.
+
+**Notifications:** The dashboard integrates with the notification system (`caltools settings notifications`). Configurable alerts for:
+- New critical issue detected (default: on)
+- Score drops below threshold (default: 50)
+- Storage usage exceeds threshold (default: 80% of available disk)
+
+---
+
+### Edge Cases and Failure Modes
+
+**Very large projects (10,000+ clips).** Full scan time scales linearly with clip count. For projects with 10,000+ clips, the scan uses pagination and progress reporting. Individual check results stream to the UI as they complete rather than waiting for the full scan.
+
+**NLE not responding.** If the NLE's API times out during a scan (common when Premiere is rendering or Resolve is playing back), the dashboard falls back to the last cached scan result and reports: "Using cached scan from 10 minutes ago. The NLE is busy -- I'll retry when it's available."
+
+**Shared storage / NAS media.** Media files on network storage may be temporarily unavailable (network hiccup, NAS sleeping). The offline media check distinguishes between "file deleted" (path does not exist) and "file inaccessible" (path exists but cannot be read -- network or permissions issue). Inaccessible files are flagged as warnings, not critical errors, with a "Retry" button.
+
+**Proxy vs. original confusion.** A project may reference proxy files that are intentionally lower resolution. The dashboard checks for proxy indicators (`_proxy`, `_lr` in filename, resolution significantly below sequence resolution) and does not flag proxies as quality issues. Instead, it reports: "3 clips are using proxy media. Full-resolution originals will be needed for final render."
+
+**Multiple sequences sharing media.** The unused media audit considers all sequences in the project, not just the active one. A clip that appears unused in Sequence A but is used in Sequence B is correctly classified as "used."
+
+**Project file corruption indicators.** Abnormally large project files, unusually high clip counts relative to timeline duration, or recursive sequence references can indicate project corruption. The dashboard flags these with specific guidance: "Your project file is 850 MB, which is unusually large for a project with 40 clips. This may indicate embedded preview renders or corruption. Consider using 'Save As' to create a clean copy."
+
+---
+
+### Integration with Existing Systems
+
+**Smart Conforming (Feature: Smart Conforming and Auto-Relink):** The offline media check delegates to the Smart Conforming system for intelligent relinking. When offline clips are detected, the dashboard offers the full conforming workflow (filename match, metadata match, visual fingerprint) rather than simple path-based relinking.
+
+**QC and Delivery Specs (Feature: Automated QC and Delivery Specs):** The Project Health Dashboard provides the project-level view; the QC system provides the delivery-level view. They share data: the frame rate consistency check feeds into QC's format validation, and the audio sync check feeds into QC's audio compliance check. The dashboard links to the QC panel for delivery-specific issues.
+
+**Audio Repair (Feature 16):** Audio quality metrics from the Audio Repair diagnosis feed into the dashboard's timeline score. Clips with detected audio issues lower the timeline health score. The dashboard links to the Audio Repair panel for one-click diagnosis and repair.
+
+**Workspace state:** The dashboard stores scan results and history in the workspace's `analysis/` directory (`analysis/health_reports/`). Scan results are workspace-scoped, so switching workspaces shows the correct project health for that workspace's NLE project.
+
+#### API Endpoints
+
+| Endpoint | Method | Purpose |
+|----------|--------|---------|
+| `/health/scan` | POST | Trigger a project health scan (quick or full) |
+| `/health/report` | GET | Get the latest health report for a project |
+| `/health/history` | GET | Get historical health snapshots for trend display |
+| `/health/fix` | POST | Apply an auto-fix for a specific health check issue |
+| `/health/fix-all` | POST | Apply all available auto-fixes |
+| `/health/storage` | GET | Get detailed storage breakdown |
+| `/health/complexity` | GET | Get timeline complexity analysis for a sequence |
+| `/health/render-estimate` | GET | Get render time estimate for a sequence |
+
+
+---
+
+
+## Feature 19: AI-Powered Pacing Analysis
+
+Analyze the rhythm of an edit -- cut frequency, shot duration distribution, energy curves, tension and release patterns -- and compare against reference edits or platform-specific benchmarks. Visualize pacing as a timeline heatmap overlaid on the edit. Suggest re-cuts to match a target pacing profile. This gives editors a quantitative view of their edit's rhythm and energy, replacing the subjective "it feels slow" with specific, actionable data: "Your body section averages 4.2-second shots; top-performing TikTok product ads in your category average 1.8 seconds."
+
+### Why This Matters
+
+Pacing is the invisible craft of editing. Great editors develop an intuitive sense for rhythm -- when to cut, how long to hold, where to build energy, where to breathe. But this intuition takes years to develop, varies by platform and genre, and is difficult to communicate to clients or junior editors.
+
+Content creators face a more immediate version of this problem: every platform has a different attention curve. A YouTube explainer can hold shots for 8-12 seconds with a cut rate of 5-8 per minute. A TikTok ad needs 15-20 cuts per minute with no shot longer than 3 seconds. A broadcast documentary uses 3-5 cuts per minute with shots averaging 12-20 seconds. An Instagram Reel sits somewhere between YouTube and TikTok. An editor who intuitively paces for YouTube will produce content that feels "slow" on TikTok and "frantic" for broadcast.
+
+The Pacing Analysis system makes pacing visible and actionable. It extracts the edit's rhythm as data, compares it against proven benchmarks, identifies sections that deviate from the target profile, and suggests specific re-cuts to bring the pacing in line -- all while preserving the editor's creative intent.
+
+---
+
+### Core Capabilities
+
+1. **Pacing extraction**: Read a sequence and compute per-section pacing metrics: clip count, average shot duration, median shot duration, cut frequency (cuts per minute), shot duration variance, acceleration/deceleration patterns
+2. **Energy curve**: Compute a continuous energy score over the timeline based on: cut frequency (high frequency = high energy), shot duration trend (shortening = building energy), audio loudness (LUFS envelope), visual motion (inter-frame difference), and content intensity (from AI content analysis)
+3. **Platform benchmarks**: Built-in pacing profiles for major platforms (TikTok, YouTube, Instagram Reels, broadcast, podcast, music video) derived from analysis of top-performing content
+4. **Reference comparison**: Compare the current edit's pacing against a specific reference edit (another sequence, a competitor's video, or a previous successful edit)
+5. **Pacing heatmap**: Visualize pacing as a color-coded timeline overlay -- green for on-target, yellow for slightly off, red for significantly off-target
+6. **Re-cut suggestions**: Generate specific, actionable suggestions to adjust pacing: "Split the 8-second clip at 1:34 into two 4-second clips," "Remove the 1.2-second clip at 0:45 (too short for this section's rhythm)," "Add a 2-second B-roll insert between interviews at 2:15 to break the rhythm"
+7. **A/B comparison**: Side-by-side visualization of current pacing vs. target pacing, showing exactly where and how they diverge
+8. **Pacing templates**: Save and reuse pacing profiles derived from successful edits. "Apply the pacing from our Q1 hero ad to this new sequence"
+9. **Section-aware analysis**: Analyze pacing per section (hook, body, CTA for ads; intro, content, outro for videos) with section-specific benchmarks
+10. **Music-driven pacing**: When a music track is present, analyze how well cuts align with musical beats, phrases, and transitions. Suggest re-timing clips to lock cuts to beats.
+
+---
+
+### Pacing Extraction Pipeline
+
+#### Step 1: Timeline Structure Extraction
+
+Read the sequence and extract raw timing data for every clip:
+
+```python
+@dataclass
+class ClipTiming:
+    """Timing data for a single clip on the timeline."""
+
+    clip_id: str
+    track: str                           # "V1", "V2", etc.
+    position_seconds: float              # Start position on timeline
+    duration_seconds: float              # Duration on timeline
+    source_path: str
+    is_transition: bool                  # Whether this clip has a transition from/to neighbors
+    transition_in_duration: float        # Duration of incoming transition (0 if none)
+    transition_out_duration: float       # Duration of outgoing transition (0 if none)
+    effective_duration: float            # Duration minus transition overlap
+
+    # Source content metadata (from analysis)
+    content_type: str | None             # "interview", "b-roll", "product_shot", etc.
+    has_dialogue: bool
+    visual_motion_score: float | None    # 0.0-1.0, how much motion in the shot
+
+
+@dataclass
+class TimelineStructure:
+    """Complete timing structure of a sequence."""
+
+    sequence_id: str
+    sequence_name: str
+    total_duration_seconds: float
+    fps: float
+
+    # Per-track clip timings
+    tracks: dict[str, list[ClipTiming]]  # track_id -> ordered clip list
+
+    # Primary track (V1) is the main analysis target
+    primary_clips: list[ClipTiming]      # V1 clips in order
+
+    # Section boundaries (if detected or defined)
+    sections: list[PacingSection]
+
+    # Audio track info
+    has_music: bool
+    music_track: str | None              # Track ID of music (if detected)
+    has_dialogue: bool
+    dialogue_track: str | None
+
+
+@dataclass
+class PacingSection:
+    """A semantically distinct section of the timeline."""
+
+    name: str                            # "hook", "intro", "body", "climax", "cta", "outro"
+    start_seconds: float
+    end_seconds: float
+    duration_seconds: float
+    clip_count: int
+    detected_by: str                     # "user_defined", "marker", "content_analysis", "pacing_shift"
+```
+
+#### Step 2: Pacing Metrics Computation
+
+From the raw timing data, compute per-section and overall pacing metrics:
+
+```python
+@dataclass
+class PacingMetrics:
+    """Computed pacing metrics for a section or full sequence."""
+
+    # Duration statistics
+    total_duration_seconds: float
+    clip_count: int
+    avg_shot_duration_seconds: float
+    median_shot_duration_seconds: float
+    min_shot_duration_seconds: float
+    max_shot_duration_seconds: float
+    shot_duration_stddev: float          # Standard deviation (low = consistent, high = varied)
+
+    # Cut frequency
+    cuts_per_minute: float               # Average across the section
+    cuts_per_minute_windowed: list[tuple[float, float]]  # (timestamp, cpm) at 5-second windows
+
+    # Pacing pattern
+    pacing_trend: str                    # "constant", "accelerating", "decelerating",
+                                         # "wave" (alternating fast/slow), "climactic" (build to peak)
+    acceleration_rate: float             # Positive = clips getting shorter, negative = getting longer
+
+    # Shot duration distribution
+    duration_histogram: list[tuple[str, int]]  # [("0-1s", 3), ("1-2s", 7), ("2-3s", 12), ...]
+    duration_percentiles: dict[int, float]     # {25: 1.5, 50: 2.3, 75: 3.8, 90: 5.1}
+
+    # Content mix
+    dialogue_percentage: float           # 0.0-1.0, percentage of duration with dialogue
+    broll_percentage: float              # 0.0-1.0, percentage that is B-roll/cutaway
+
+
+@dataclass
+class EnergyPoint:
+    """A single point on the energy curve."""
+
+    timestamp_seconds: float
+    energy: float                        # 0.0-1.0 composite energy score
+    cut_energy: float                    # 0.0-1.0 from cut frequency (windowed)
+    audio_energy: float                  # 0.0-1.0 from LUFS envelope
+    motion_energy: float                 # 0.0-1.0 from visual motion
+    duration_energy: float               # 0.0-1.0 from shot duration (shorter = higher)
+
+
+@dataclass
+class PacingAnalysis:
+    """Complete pacing analysis for a sequence."""
+
+    sequence_id: str
+    analyzed_at: datetime
+
+    # Overall metrics
+    overall_metrics: PacingMetrics
+
+    # Per-section metrics
+    section_metrics: dict[str, PacingMetrics]  # section_name -> metrics
+
+    # Energy curve (sampled at 1-second intervals)
+    energy_curve: list[EnergyPoint]
+
+    # Comparison results (if target profile provided)
+    target_profile: PacingProfile | None
+    comparison: PacingComparison | None
+
+    # Suggestions
+    suggestions: list[PacingSuggestion]
+
+    # Music alignment (if music track detected)
+    beat_alignment: BeatAlignment | None
+```
+
+#### Step 3: Energy Curve Computation
+
+The energy curve is a composite signal computed from four independent sources:
+
+**Cut energy (40% weight):** Computed from a sliding window of cut frequency. At each second of the timeline, count the cuts within a 10-second window centered on that point. Normalize to 0.0-1.0 where 0 = no cuts in window, 1.0 = 20+ cuts in window (industry maximum for non-montage editing).
+
+**Audio energy (25% weight):** Uses `sequence-analyze-lufs-adaptive` or `media-analyze-lufs-adaptive` to get loudness keyframes. Normalize the LUFS values to 0.0-1.0 where the sequence's minimum loudness = 0 and maximum loudness = 1.0. For sequences with music, the music track's energy often drives the perceived pacing more than the cut pattern.
+
+**Motion energy (20% weight):** Estimated from content analysis results. Clips tagged as "handheld," "action," or "fast movement" get higher motion scores. If frame-level motion data is not available, estimate from clip metadata: B-roll tends to have higher motion than interviews, wide shots have less apparent motion than close-ups.
+
+**Duration energy (15% weight):** Inverse of shot duration, normalized. A 1-second shot = 1.0 energy, a 10-second shot = 0.1 energy. This captures the intuitive relationship between short shots and high energy.
+
+```python
+def compute_energy_at(timestamp: float, clips: list[ClipTiming],
+                      lufs_keyframes: list[tuple[float, float]],
+                      motion_scores: dict[str, float]) -> EnergyPoint:
+    """Compute composite energy at a specific timestamp."""
+
+    # Cut energy: count cuts in 10-second window
+    window_start = timestamp - 5
+    window_end = timestamp + 5
+    cuts_in_window = sum(1 for c in clips
+                        if window_start <= c.position_seconds <= window_end)
+    cut_energy = min(cuts_in_window / 20.0, 1.0)
+
+    # Audio energy: interpolate LUFS at this timestamp
+    lufs_value = interpolate_lufs(lufs_keyframes, timestamp)
+    lufs_min, lufs_max = min(kf[1] for kf in lufs_keyframes), max(kf[1] for kf in lufs_keyframes)
+    audio_energy = (lufs_value - lufs_min) / max(lufs_max - lufs_min, 1.0)
+
+    # Motion energy: use the clip's motion score at this timestamp
+    current_clip = find_clip_at(clips, timestamp)
+    motion_energy = motion_scores.get(current_clip.clip_id, 0.5) if current_clip else 0.0
+
+    # Duration energy: inverse of current clip duration
+    duration_energy = min(1.0 / max(current_clip.duration_seconds, 0.5), 1.0) if current_clip else 0.0
+
+    # Composite (weighted)
+    energy = (cut_energy * 0.40 + audio_energy * 0.25 +
+              motion_energy * 0.20 + duration_energy * 0.15)
+
+    return EnergyPoint(
+        timestamp_seconds=timestamp,
+        energy=energy,
+        cut_energy=cut_energy,
+        audio_energy=audio_energy,
+        motion_energy=motion_energy,
+        duration_energy=duration_energy,
+    )
+```
+
+---
+
+### Platform Benchmarks
+
+Built-in pacing profiles derived from analysis of top-performing content on each platform. These serve as comparison targets when the user asks "is my pacing right for TikTok?"
+
+```python
+@dataclass
+class PacingProfile:
+    """A target pacing profile for comparison."""
+
+    id: str
+    name: str                            # "TikTok Product Ad", "YouTube Explainer", etc.
+    platform: str                        # "tiktok", "youtube", "instagram", "broadcast", etc.
+    content_type: str                    # "product_ad", "explainer", "vlog", "documentary", etc.
+    source: str                          # "platform_benchmark", "reference_edit", "user_created"
+
+    # Target metrics
+    target_cuts_per_minute: float
+    target_cuts_per_minute_range: tuple[float, float]  # Acceptable range
+    target_avg_shot_duration: float
+    target_avg_shot_range: tuple[float, float]
+    target_max_shot_duration: float      # Shots longer than this feel "slow" for this profile
+
+    # Section-specific targets (if the profile has section structure)
+    section_targets: dict[str, SectionPacingTarget] | None
+
+    # Energy curve template
+    target_energy_shape: str             # "flat", "build", "wave", "climactic", "front_loaded"
+    target_energy_curve: list[tuple[float, float]] | None  # Normalized (0-1 position, 0-1 energy)
+
+    # Music alignment
+    recommend_beat_alignment: bool       # Whether cuts should land on beats
+    target_beat_hit_rate: float | None   # Percentage of cuts that should hit beats (0.0-1.0)
+
+
+@dataclass
+class SectionPacingTarget:
+    section_name: str
+    target_cuts_per_minute: float
+    target_avg_shot_duration: float
+    target_energy_range: tuple[float, float]  # Min and max energy for this section
+    notes: str                           # Guidance for this section
+```
+
+**Built-in benchmark profiles:**
+
+| Profile | CPM | Avg Shot | Max Shot | Energy Shape | Notes |
+|---------|-----|----------|----------|-------------|-------|
+| TikTok Product Ad (15s) | 16-24 | 1.0-2.0s | 3.0s | Front-loaded | Hook must be < 1s. Accelerating pace. |
+| TikTok Talking Head | 8-14 | 3.0-5.0s | 8.0s | Wave | Cut on sentence boundaries. B-roll inserts break rhythm. |
+| Instagram Reels (30s) | 10-18 | 1.5-3.0s | 5.0s | Build | Start moderate, accelerate to CTA. |
+| YouTube Explainer (10m) | 4-8 | 8-15s | 30s | Wave | Vary with topic complexity. Visuals change more often than audio. |
+| YouTube Shorts | 14-22 | 1.2-2.5s | 4.0s | Front-loaded | Same as TikTok with slight tolerance for longer holds. |
+| Broadcast Commercial (30s) | 12-18 | 1.5-2.5s | 4.0s | Climactic | Build to product reveal, then CTA. |
+| Broadcast Documentary | 2-5 | 12-30s | 60s | Wave | Match interview cadence. Long establishing shots. |
+| Music Video | 10-30+ | 0.5-4.0s | 8.0s | Beat-driven | Cut on beats. CPM follows BPM. |
+| Podcast Video | 2-4 | 15-30s | 120s | Flat | Minimal cutting. Switch on speaker change. |
+| Corporate/Training | 3-6 | 10-20s | 45s | Flat | Consistent, professional, not flashy. |
+| Trailer (Film/TV) | 15-30 | 1.0-3.0s | 5.0s | Climactic | Build intensity. Final 20% is rapid-fire. |
+| LinkedIn Video | 6-10 | 5-10s | 15s | Build | Professional tone. Moderate pace. |
+
+---
+
+### Pacing Comparison and Suggestions
+
+#### Comparison Model
+
+```python
+@dataclass
+class PacingComparison:
+    """Side-by-side comparison of current pacing vs. target."""
+
+    current_metrics: PacingMetrics
+    target_profile: PacingProfile
+    overall_match_score: float           # 0.0-1.0 (1.0 = perfect match)
+
+    # Per-metric comparison
+    cpm_delta: float                     # Current CPM - target CPM (positive = too fast)
+    cpm_in_range: bool                   # Whether CPM falls within target range
+    avg_duration_delta: float            # Current avg - target avg (positive = too slow)
+    avg_duration_in_range: bool
+
+    # Per-section comparison (if sections defined)
+    section_comparisons: dict[str, SectionComparison]
+
+    # Energy curve comparison
+    energy_correlation: float            # Pearson correlation between current and target curves
+    energy_deviation_points: list[EnergyDeviation]  # Points where energy diverges significantly
+
+    # Specific problem areas
+    too_fast_sections: list[tuple[float, float, float]]  # (start, end, delta_cpm)
+    too_slow_sections: list[tuple[float, float, float]]
+
+
+@dataclass
+class SectionComparison:
+    section_name: str
+    current_cpm: float
+    target_cpm: float
+    delta: float
+    match_score: float                   # 0.0-1.0
+
+
+@dataclass
+class EnergyDeviation:
+    timestamp_seconds: float
+    current_energy: float
+    target_energy: float
+    delta: float                         # Positive = current is higher energy than target
+    duration_seconds: float              # How long the deviation persists
+    severity: str                        # "minor" (< 0.15), "moderate" (0.15-0.30), "major" (> 0.30)
+```
+
+#### Re-Cut Suggestions
+
+The suggestion engine analyzes deviations between current and target pacing and generates actionable editing suggestions:
+
+```python
+@dataclass
+class PacingSuggestion:
+    """A specific suggestion to adjust pacing."""
+
+    id: str
+    priority: int                        # 1 = most impactful
+    type: str                            # "split_clip", "remove_clip", "extend_clip",
+                                         # "add_insert", "merge_clips", "reorder",
+                                         # "shift_to_beat", "add_transition"
+    section: str | None                  # Which section this affects
+    timecode_start: float                # Where the suggestion applies
+    timecode_end: float | None
+    description: str                     # Human-readable description
+    impact: str                          # What this fixes: "Reduces avg shot duration from 4.2s to 2.8s"
+    auto_applicable: bool                # Whether the agent can apply this automatically
+    affected_clips: list[str]            # Clip IDs involved
+    parameters: dict                     # Suggestion-type-specific parameters
+
+    # For split_clip
+    # parameters: {"clip_id": "...", "split_point_seconds": 4.1}
+
+    # For remove_clip
+    # parameters: {"clip_id": "...", "ripple": True}
+
+    # For add_insert
+    # parameters: {"position_seconds": 15.3, "suggested_content": "B-roll",
+    #              "suggested_duration_seconds": 2.0}
+
+    # For shift_to_beat
+    # parameters: {"clip_id": "...", "current_cut_time": 12.34,
+    #              "nearest_beat_time": 12.50, "shift_frames": 5}
+```
+
+**Suggestion generation rules:**
+
+| Deviation | Suggestion | Details |
+|-----------|-----------|---------|
+| Section CPM too low (too slow) | Split longest clips | Identify the 2-3 longest clips in the section and suggest split points based on content (sentence breaks for dialogue, action changes for B-roll) |
+| Section CPM too high (too fast) | Merge or extend short clips | Identify clips under 1 second and suggest merging with neighbors or extending |
+| Single shot too long | Split or add B-roll insert | Suggest a split point or a B-roll insertion to break the long hold |
+| Energy dip in build section | Add faster-paced content | Suggest inserting a shorter clip or tightening existing clips to maintain energy ramp |
+| Energy spike in calm section | Extend surrounding clips | Suggest lengthening the clips around the spike to smooth the energy curve |
+| Cuts not aligned to music beats | Shift cut points | Calculate the nearest beat for each cut and suggest frame-level adjustments |
+| Monotonous pacing (low variance) | Vary shot durations | Suggest alternating between longer and shorter clips to create rhythm variation |
+
+---
+
+### Music-Driven Pacing Analysis
+
+When a music track is present in the sequence, the pacing analysis includes beat alignment metrics.
+
+#### Beat Detection
+
+Extract beats from the music track using `media-audio-peaks` and `media-audio-envelope`:
+
+```python
+@dataclass
+class BeatGrid:
+    """Detected beats and musical structure in a music track."""
+
+    source_path: str
+    bpm: float                           # Estimated tempo
+    bpm_confidence: float                # 0.0-1.0
+    beats: list[float]                   # Timestamps of detected beats (seconds)
+    downbeats: list[float]              # Timestamps of downbeats (first beat of each bar)
+    phrases: list[tuple[float, float]]  # (start, end) of musical phrases (typically 4 or 8 bars)
+    transitions: list[float]            # Timestamps of major musical transitions (build, drop, breakdown)
+
+
+@dataclass
+class BeatAlignment:
+    """How well the edit's cuts align with the music's beats."""
+
+    beat_grid: BeatGrid
+    total_cuts: int
+    beats_hit: int                       # Cuts that land within tolerance of a beat
+    beat_hit_rate: float                 # beats_hit / total_cuts
+    tolerance_frames: int                # How many frames of tolerance (default: 2 at sequence fps)
+
+    # Per-cut alignment
+    cut_alignments: list[CutBeatAlignment]
+
+    # Suggestions
+    alignment_suggestions: list[PacingSuggestion]  # Suggestions to improve beat alignment
+
+
+@dataclass
+class CutBeatAlignment:
+    cut_timestamp: float                 # When the cut occurs
+    nearest_beat: float                  # Nearest beat timestamp
+    offset_seconds: float               # Signed offset (positive = cut is after beat)
+    offset_frames: int                   # Same offset in frames
+    is_aligned: bool                     # Whether within tolerance
+    suggested_shift: int | None          # Frames to shift for alignment (None if already aligned)
+```
+
+**Beat detection implementation:**
+1. Extract the music track's audio using `media-audio-extract-segment`
+2. Use `media-audio-peaks` with tuned parameters for beat detection:
+   ```bash
+   ./caltools media-audio-peaks --file music.mp4 --min-interval-ms 200 --max-peaks 1000
+   ```
+3. Estimate BPM from inter-peak intervals using autocorrelation
+4. Quantize detected peaks to the BPM grid to distinguish beats from transients
+5. Identify downbeats from energy patterns (downbeats are typically louder)
+6. Detect phrases and transitions from `media-audio-envelope` (energy shape changes)
+
+**Integration with Feature 12 (Beat Matching):** When the beat matching system has already analyzed the music track, the pacing analysis reuses its beat grid rather than re-detecting. The pacing analysis adds the comparison layer (are cuts hitting beats?) on top of the beat grid that Feature 12 provides.
+
+---
+
+### Pacing Templates
+
+Users can save pacing profiles derived from successful edits for reuse.
+
+**Creating a pacing template:**
+1. Analyze an existing sequence's pacing
+2. The agent extracts the pacing profile (CPM, shot duration distribution, energy curve, section structure)
+3. The user names the template and optionally adds notes
+4. The template is saved to `~/.wideframe/pacing_templates/`
+
+**Applying a pacing template:**
+1. The agent compares the current sequence against the template
+2. Generates re-cut suggestions to match the template's metrics
+3. The user reviews and approves suggestions
+4. The agent applies the approved re-cuts
+
+```python
+@dataclass
+class PacingTemplate:
+    id: str
+    name: str                            # "Q1 Hero Ad Pacing", "Sarah's Vlog Style"
+    description: str
+    source_sequence_id: str | None       # The sequence this was derived from
+    created_at: datetime
+
+    # Extracted profile
+    profile: PacingProfile
+
+    # Additional context
+    content_type: str                    # "product_ad", "vlog", "documentary", etc.
+    platform: str | None                 # Target platform
+    duration_range: tuple[float, float]  # Min/max duration this template applies to
+    notes: str                           # User notes about when to use
+```
+
+---
+
+### Per-NLE Implementation
+
+Pacing analysis runs entirely in the backend -- it operates on the abstract timeline model. The NLE-specific work is (a) reading the current edit's timing data, (b) displaying the heatmap visualization, and (c) applying re-cut suggestions.
+
+#### Premiere Pro
+
+**Timeline reading:**
+- **Primary (UXP):** Read `app.project.activeSequence` to get clip count, positions, and durations. UXP provides basic timing data for all clips across all tracks. Sufficient for pacing extraction.
+- **Fallback (.prproj):** Use `caltools prproj inspect` for detailed clip data including transitions and effects. Required for transition-aware pacing (transitions affect effective shot duration).
+
+**Heatmap display:** Rendered as an HTML Canvas element in the UXP panel, positioned below the miniature timeline strip. Color bands correspond to timeline positions: green (on-target), yellow (slightly off), red (significantly off). Hovering over a section shows the specific CPM and deviation.
+
+**Re-cut application:**
+- **Split suggestions:** ExtendScript `clip.end = splitPoint` on the original, then insert a new clip via `sequence.insertClip()` starting at the split point
+- **Remove suggestions:** ExtendScript to delete the clip (with ripple)
+- **Shift-to-beat suggestions:** ExtendScript `clip.start = newStart` to shift by the suggested frame count. For linked clips, shift both V and A together.
+
+#### DaVinci Resolve
+
+**Timeline reading:**
+- **Primary (Scripting API):** `timeline.GetItemListInTrack("video", trackIdx)` returns clip count. `item.GetStart()`, `item.GetEnd()`, `item.GetDuration()` for timing. Full timing data available.
+- **Enhanced:** Resolve's API can also return clip color labels and markers, which the pacing analysis uses to detect user-defined section boundaries.
+
+**Heatmap display:** Rendered in the web panel's Canvas. Same visual design as Premiere. Resolve users on the Edit page can see the heatmap alongside the native timeline.
+
+**Re-cut application:**
+- Split: `timeline.InsertClipToMediaPool()` combined with trim operations
+- Remove: `timeline.DeleteClips([clip])`
+- Shift: `clip.SetStart(newStart)` and `clip.SetEnd(newEnd)`
+
+#### Final Cut Pro
+
+**Timeline reading:**
+- **Primary (FCPXML):** Parse the exported FCPXML for `<asset-clip>`, `<clip>`, and `<gap>` elements with their offset and duration attributes. FCP's rational time format (e.g., `42/24s`) requires conversion to seconds.
+- **Challenge:** FCP's spine-based model requires special handling -- connected clips (V2+) are timed relative to their anchor point on the primary storyline, not as absolute timeline positions. The parser must resolve these relative positions.
+
+**Heatmap display:** Rendered using SwiftUI `Canvas` views. The heatmap appears below the sequence preview in the Workflow Extension panel.
+
+**Re-cut application:**
+- Generate FCPXML with modified clip timings and import as a new project. FCP does not support live timeline manipulation from extensions.
+- For beat alignment, generate FCPXML with adjusted clip offsets that place cuts on beats.
+
+---
+
+### A/B Comparison View
+
+The comparison view shows current pacing vs. target pacing side-by-side:
+
+```
+┌─────────────────────────────────────────────────────┐
+│  Pacing Analysis: Hero Ad v3                        │
+│  Target: TikTok Product Ad (15s)                    │
+│  Match Score: 64/100                                │
+│  ═══════════════════════════════════════════════════ │
+│                                                     │
+│  Cuts/min:  Current: 10.2  |  Target: 16-24  [LOW]  │
+│  Avg shot:  Current: 4.2s  |  Target: 1.0-2.0s      │
+│  Max shot:  Current: 8.1s  |  Target: 3.0s           │
+│                                                     │
+│  Energy Curves                                      │
+│  ┌─────────────────────────────────────────────────┐│
+│  │ 1.0 ┤                                          ││
+│  │     │     ╭─╮  TARGET                          ││
+│  │ 0.8 ┤   ╭╯  ╰╮    ╭──╮                        ││
+│  │     │  ╭╯    ╰╮  ╭╯  ╰─╮                      ││
+│  │ 0.6 ┤╭╯      ╰──╯      ╰╮                     ││
+│  │     ││                   ╰─╮                   ││
+│  │ 0.4 ┤│ CURRENT              ╰─                 ││
+│  │     ││  ╭───╮      ╭──╮                        ││
+│  │ 0.2 ┤╰─╯   ╰──────╯  ╰────                   ││
+│  │     │                                          ││
+│  │ 0.0 ┤──────────────────────────────            ││
+│  │     0s    3s    6s    9s   12s  15s             ││
+│  └─────────────────────────────────────────────────┘│
+│                                                     │
+│  Timeline Heatmap (pacing vs target)                │
+│  ┌─────────────────────────────────────────────────┐│
+│  │ ████████░░░░████████████░░░░░░░░████████████   ││
+│  │ [SLOW]  [OK]  [SLOW------]        [OK---]      ││
+│  │ 0s  2s  4s  6s  8s  10s 12s 14s               ││
+│  └─────────────────────────────────────────────────┘│
+│                                                     │
+│  Suggestions (3)                                    │
+│  ─────────────────────────────────────────────────  │
+│  1. Split clip at 0:02 (8.1s → 2x 4.0s)           │
+│     This is the longest shot. Break at the          │
+│     product angle change at 0:06.1.                 │
+│     [Apply]  [Preview]                              │
+│                                                     │
+│  2. Tighten clips in body (0:04 - 0:11)            │
+│     Trim 0.5-1.0s from each clip's tail.           │
+│     Reduces avg shot from 4.2s to 2.8s.            │
+│     [Apply]  [Preview]                              │
+│                                                     │
+│  3. Align 3 cuts to music beats                     │
+│     Shift cuts at 0:05.2, 0:08.7, 0:11.4 by        │
+│     1-3 frames to hit beats.                        │
+│     [Apply All]  [Review Each]                      │
+│                                                     │
+│  [Apply All Suggestions]  [Export Report]            │
+└─────────────────────────────────────────────────────┘
+```
+
+---
+
+### Edge Cases and Failure Modes
+
+**Very short sequences (< 5 seconds).** Pacing metrics like CPM become unreliable with very few clips. The analysis reports raw numbers but suppresses percentage-based comparisons. Suggestions focus on individual clips rather than statistical patterns.
+
+**Single-shot sequences.** A sequence with one continuous shot (common in podcasts, live recordings). CPM = 0, which is technically correct. The analysis shifts focus to internal rhythm (dialogue pace, subject movement) rather than cut-based pacing.
+
+**Mixed content types in one sequence.** A YouTube video with a high-energy intro (TikTok-paced), a conversational middle section (podcast-paced), and a fast outro (ad-paced). Section-aware analysis is critical here. The system detects sections via content analysis, markers, or energy curve inflection points, then applies section-appropriate benchmarks.
+
+**Speed-ramped clips.** Clips with variable speed (slow-mo sections) distort pacing metrics. A 2-second clip played at 50% speed occupies 4 seconds on the timeline. The analysis uses timeline duration (what the viewer experiences), not source duration.
+
+**B-roll on V2 over interviews on V1.** B-roll inserts create visual cuts without disrupting the dialogue flow. The pacing analysis distinguishes between V1 cuts (structural pacing) and V2 cuts (visual interest) and reports both. Platform benchmarks apply to the composite experience (what the viewer sees), which includes B-roll cuts.
+
+**No music track.** Music-driven pacing features are disabled. The analysis focuses on cut frequency and energy curve without beat alignment. The system does not suggest adding music unless the user asks.
+
+**BPM detection failure.** Some music has irregular rhythm (ambient, classical, sound design). BPM detection returns low confidence. The system reports: "Music has irregular or unclear rhythm (BPM confidence: 23%). Beat alignment analysis is not reliable for this track." Suggestions skip beat-alignment adjustments.
+
+---
+
+### Integration with Existing Systems
+
+**Content analysis:** The pacing analysis uses results from `media-analyze-content-batch` to classify clips (dialogue, B-roll, product shot) and to determine section boundaries. Content type affects pacing expectations: interview clips naturally hold longer than B-roll.
+
+**LUFS analysis:** The energy curve uses `sequence-analyze-lufs-adaptive` for the audio energy component. This tool is already part of the audio analysis pipeline.
+
+**Audio peaks:** Beat detection for music-driven pacing uses `media-audio-peaks` and `media-audio-envelope`, the same tools used for multicam sync and audio repair.
+
+**Sequence operations:** Re-cut suggestions are applied via `sequence-clips-update` (for trim adjustments), `sequence-clips-remove` (for clip removal), and `sequence-clips-add` (for split clips and B-roll inserts). The agent follows the Video Editing Guidelines for all timeline modifications.
+
+**Template Marketplace (Feature 2):** Workflow templates include pacing guidance in their `editing_instructions`. The pacing analysis validates whether the built sequence matches the template's pacing expectations.
+
+#### API Endpoints
+
+| Endpoint | Method | Purpose |
+|----------|--------|---------|
+| `/pacing/analyze` | POST | Analyze pacing for a sequence (returns PacingAnalysis) |
+| `/pacing/compare` | POST | Compare sequence pacing against a target profile |
+| `/pacing/benchmarks` | GET | List available platform benchmark profiles |
+| `/pacing/templates` | GET/POST | List or create user pacing templates |
+| `/pacing/suggest` | POST | Generate re-cut suggestions for a sequence + target profile |
+| `/pacing/apply` | POST | Apply a set of pacing suggestions to a sequence |
+| `/pacing/beats` | POST | Detect beats in a music track (returns BeatGrid) |
+| `/pacing/energy` | GET | Get the energy curve for a sequence |
+| `/pacing/heatmap` | POST | Generate pacing heatmap image for a sequence + target |
+
+
+---
+
+
+## Feature 20: Automated Social Media Repurposing
+
+One-click repurposing of a finished edit into platform-specific versions -- Instagram Reels, YouTube Shorts, TikTok, Twitter/X, LinkedIn, Facebook Reels -- each with smart reframing (subject-tracking crops for aspect ratio conversion), intelligent duration trimming (scene selection to fit platform time limits), platform-specific captions (burned-in for silent autoplay), and format-compliant encoding. The backend orchestrates the full pipeline: analyze source sequence, select scenes for each platform, reframe to target aspect ratio, add captions, validate against delivery specs, and render. The editor gets a complete set of platform-ready deliverables from a single source edit.
+
+### Why This Matters
+
+A single piece of video content must now be delivered in 5-8 platform-specific formats to maximize reach. A 3-minute product launch video for YouTube needs:
+- A 60-second Instagram Reel (9:16, captions for silent autoplay)
+- A 60-second YouTube Short (9:16, different optimization than Reels)
+- A 3-minute TikTok version (9:16, full length or trimmed)
+- A 2:20 Twitter/X clip (16:9, burned-in captions, hook-first)
+- A LinkedIn version (various ratios, professional tone, up to 10 min)
+- A Facebook Reel (9:16, 90 seconds max)
+
+Creating each version manually involves: duplicating the sequence, changing sequence settings, re-cropping every shot for the new aspect ratio, trimming for duration, adjusting caption positions, re-rendering, and exporting with platform-specific encoding settings. For a 10-clip sequence, this takes 1-2 hours per platform version -- 6-12 hours for full platform coverage. Most creators only publish to 1-2 platforms because repurposing is too time-consuming.
+
+The Automated Social Media Repurposing system reduces this to minutes. The editor finishes their primary edit, selects target platforms, and the system handles everything else: intelligent scene selection for duration trimming, subject-tracking reframing for aspect ratio changes, caption generation and placement, and platform-compliant encoding.
+
+---
+
+### Core Capabilities
+
+1. **Smart reframing**: Convert between aspect ratios (16:9 to 9:16, 1:1, 4:5) using subject tracking to keep the focal point centered. Not a blind center-crop -- the system tracks faces, products, text, and action to determine the optimal crop window for each frame region.
+
+2. **Intelligent scene selection**: When the source exceeds a platform's duration limit, select the most impactful scenes to fit within the limit. Uses content analysis scores, pacing data, and a priority system (hook first, CTA last, highest-engagement body content in between).
+
+3. **Platform-specific captions**: Generate burned-in captions optimized for each platform's silent autoplay behavior. Position captions in the safe zone (above platform UI elements), style for mobile readability (large text, high contrast, short phrases).
+
+4. **Format-compliant encoding**: Render each version with the exact codec, bitrate, resolution, frame rate, and container that each platform requires for optimal processing and quality.
+
+5. **Batch mode**: Repurpose multiple source edits simultaneously. A campaign with 5 hero videos can be repurposed to 6 platforms each, producing 30 deliverables in a single batch operation.
+
+6. **Preview all versions**: Display all platform versions simultaneously in a grid view for side-by-side comparison before final render.
+
+7. **Platform-aware optimization**: Each platform version is optimized for that platform's algorithm and viewer behavior. TikTok versions front-load the hook. LinkedIn versions include a text intro frame. Twitter/X versions lead with the most shareable moment.
+
+---
+
+### Platform Specification Registry
+
+```python
+@dataclass
+class PlatformSpec:
+    """Complete specification for a social media platform delivery."""
+
+    platform: str                        # "instagram_reels", "youtube_shorts", "tiktok", etc.
+    display_name: str                    # "Instagram Reels"
+    aspect_ratio: Fraction               # 9/16, 16/9, 1/1, 4/5
+    width: int                           # Target width in pixels
+    height: int                          # Target height in pixels
+    max_duration_seconds: float          # Platform maximum
+    min_duration_seconds: float          # Platform minimum
+    recommended_duration: tuple[float, float]  # Sweet spot range
+    fps: list[int]                       # Allowed frame rates
+    preferred_fps: int                   # Optimal frame rate
+    max_file_size_mb: float              # Upload limit
+    codec: str                           # "h264" or "h265"
+    max_bitrate_mbps: float
+    audio_codec: str                     # "aac"
+    audio_sample_rate: int               # 44100 or 48000
+    audio_channels: int                  # 1 or 2
+    container: str                       # "mp4"
+
+    # Captions
+    caption_recommended: bool            # Whether platform benefits from burned-in captions
+    caption_safe_zone: tuple[float, float, float, float]  # (top, right, bottom, left) margins
+    caption_position: str                # "bottom_center", "center", etc.
+
+    # Platform UI zones to avoid
+    ui_zones: list[tuple[str, float, float, float, float]]  # (name, x, y, w, h) normalized
+
+    # Content optimization
+    hook_window_seconds: float           # How long before viewers decide to keep watching
+    optimal_hook_style: str              # "visual_impact", "question", "bold_statement"
+    silent_autoplay: bool                # Whether videos autoplay without sound
+    loop_friendly: bool                  # Whether the platform loops short videos
+
+    # Encoding presets
+    encoding_flags: list[str]            # ffmpeg flags for optimal encoding
+
+
+# Built-in platform specs
+PLATFORMS = {
+    "instagram_reels": PlatformSpec(
+        platform="instagram_reels",
+        display_name="Instagram Reels",
+        aspect_ratio=Fraction(9, 16),
+        width=1080, height=1920,
+        max_duration_seconds=90,
+        min_duration_seconds=3,
+        recommended_duration=(15, 30),
+        fps=[30, 60], preferred_fps=30,
+        max_file_size_mb=250,
+        codec="h264",
+        max_bitrate_mbps=25,
+        audio_codec="aac",
+        audio_sample_rate=44100,
+        audio_channels=2,
+        container="mp4",
+        caption_recommended=True,
+        caption_safe_zone=(0.05, 0.10, 0.25, 0.05),  # 25% bottom margin for UI
+        caption_position="center",
+        ui_zones=[
+            ("like_buttons", 0.88, 0.35, 0.12, 0.30),
+            ("caption_area", 0.0, 0.75, 1.0, 0.25),
+            ("username", 0.0, 0.70, 0.60, 0.05),
+        ],
+        hook_window_seconds=1.5,
+        optimal_hook_style="visual_impact",
+        silent_autoplay=True,
+        loop_friendly=True,
+        encoding_flags=["-movflags", "+faststart", "-pix_fmt", "yuv420p"],
+    ),
+
+    "youtube_shorts": PlatformSpec(
+        platform="youtube_shorts",
+        display_name="YouTube Shorts",
+        aspect_ratio=Fraction(9, 16),
+        width=1080, height=1920,
+        max_duration_seconds=60,
+        min_duration_seconds=15,
+        recommended_duration=(30, 60),
+        fps=[30, 60], preferred_fps=30,
+        max_file_size_mb=256,
+        codec="h264",
+        max_bitrate_mbps=30,
+        audio_codec="aac",
+        audio_sample_rate=48000,
+        audio_channels=2,
+        container="mp4",
+        caption_recommended=True,
+        caption_safe_zone=(0.05, 0.05, 0.20, 0.05),
+        caption_position="bottom_center",
+        ui_zones=[
+            ("subscribe_button", 0.75, 0.75, 0.25, 0.08),
+            ("description", 0.0, 0.82, 0.75, 0.18),
+        ],
+        hook_window_seconds=2.0,
+        optimal_hook_style="question",
+        silent_autoplay=True,
+        loop_friendly=True,
+        encoding_flags=["-movflags", "+faststart", "-pix_fmt", "yuv420p"],
+    ),
+
+    "tiktok": PlatformSpec(
+        platform="tiktok",
+        display_name="TikTok",
+        aspect_ratio=Fraction(9, 16),
+        width=1080, height=1920,
+        max_duration_seconds=600,
+        min_duration_seconds=3,
+        recommended_duration=(15, 60),
+        fps=[30, 60], preferred_fps=30,
+        max_file_size_mb=287,
+        codec="h264",
+        max_bitrate_mbps=25,
+        audio_codec="aac",
+        audio_sample_rate=44100,
+        audio_channels=2,
+        container="mp4",
+        caption_recommended=True,
+        caption_safe_zone=(0.05, 0.10, 0.15, 0.05),
+        caption_position="center",
+        ui_zones=[
+            ("action_buttons", 0.85, 0.30, 0.15, 0.40),
+            ("caption_area", 0.0, 0.80, 0.80, 0.20),
+            ("music_ticker", 0.0, 0.92, 1.0, 0.08),
+        ],
+        hook_window_seconds=1.0,
+        optimal_hook_style="visual_impact",
+        silent_autoplay=True,
+        loop_friendly=True,
+        encoding_flags=["-movflags", "+faststart", "-pix_fmt", "yuv420p"],
+    ),
+
+    "twitter_x": PlatformSpec(
+        platform="twitter_x",
+        display_name="Twitter/X",
+        aspect_ratio=Fraction(16, 9),
+        width=1920, height=1080,
+        max_duration_seconds=140,
+        min_duration_seconds=1,
+        recommended_duration=(15, 45),
+        fps=[30, 60], preferred_fps=30,
+        max_file_size_mb=512,
+        codec="h264",
+        max_bitrate_mbps=25,
+        audio_codec="aac",
+        audio_sample_rate=44100,
+        audio_channels=2,
+        container="mp4",
+        caption_recommended=True,
+        caption_safe_zone=(0.05, 0.05, 0.10, 0.05),
+        caption_position="bottom_center",
+        ui_zones=[],
+        hook_window_seconds=3.0,
+        optimal_hook_style="bold_statement",
+        silent_autoplay=True,
+        loop_friendly=False,
+        encoding_flags=["-movflags", "+faststart", "-pix_fmt", "yuv420p"],
+    ),
+
+    "linkedin": PlatformSpec(
+        platform="linkedin",
+        display_name="LinkedIn",
+        aspect_ratio=Fraction(16, 9),  # Also supports 1:1 and 9:16
+        width=1920, height=1080,
+        max_duration_seconds=600,
+        min_duration_seconds=3,
+        recommended_duration=(30, 120),
+        fps=[30], preferred_fps=30,
+        max_file_size_mb=200,
+        codec="h264",
+        max_bitrate_mbps=20,
+        audio_codec="aac",
+        audio_sample_rate=48000,
+        audio_channels=2,
+        container="mp4",
+        caption_recommended=True,
+        caption_safe_zone=(0.05, 0.05, 0.10, 0.05),
+        caption_position="bottom_center",
+        ui_zones=[],
+        hook_window_seconds=3.0,
+        optimal_hook_style="bold_statement",
+        silent_autoplay=True,
+        loop_friendly=False,
+        encoding_flags=["-movflags", "+faststart", "-pix_fmt", "yuv420p"],
+    ),
+
+    "facebook_reels": PlatformSpec(
+        platform="facebook_reels",
+        display_name="Facebook Reels",
+        aspect_ratio=Fraction(9, 16),
+        width=1080, height=1920,
+        max_duration_seconds=90,
+        min_duration_seconds=3,
+        recommended_duration=(15, 30),
+        fps=[30], preferred_fps=30,
+        max_file_size_mb=250,
+        codec="h264",
+        max_bitrate_mbps=25,
+        audio_codec="aac",
+        audio_sample_rate=44100,
+        audio_channels=2,
+        container="mp4",
+        caption_recommended=True,
+        caption_safe_zone=(0.05, 0.10, 0.20, 0.05),
+        caption_position="center",
+        ui_zones=[
+            ("action_buttons", 0.88, 0.40, 0.12, 0.25),
+            ("caption_area", 0.0, 0.80, 0.80, 0.20),
+        ],
+        hook_window_seconds=1.5,
+        optimal_hook_style="visual_impact",
+        silent_autoplay=True,
+        loop_friendly=True,
+        encoding_flags=["-movflags", "+faststart", "-pix_fmt", "yuv420p"],
+    ),
+}
+```
+
+---
+
+### Repurposing Pipeline
+
+The repurposing pipeline has five stages: analysis, scene selection, reframing, caption generation, and encoding.
+
+```
+┌──────────┐    ┌───────────┐    ┌───────────┐    ┌──────────┐    ┌──────────┐
+│  Source   │    │  Scene    │    │  Smart    │    │ Caption  │    │ Platform │
+│ Analysis │───>│ Selection │───>│ Reframe   │───>│ Generate │───>│ Encode   │
+│          │    │ (per      │    │ (aspect   │    │ (burn-in │    │ (codec,  │
+│ content, │    │  platform │    │  ratio    │    │  styled  │    │  bitrate │
+│ pacing,  │    │  + time   │    │  convert  │    │  for     │    │  format) │
+│ sections │    │  limit)   │    │  + crop)  │    │  mobile) │    │          │
+└──────────┘    └───────────┘    └───────────┘    └──────────┘    └──────────┘
+                     │                                                │
+                     │         ┌──────────────┐                      │
+                     ╰────────>│  QC Validate │<─────────────────────╯
+                               │  (per-platform│
+                               │   spec check) │
+                               └──────────────┘
+```
+
+#### Stage 1: Source Analysis
+
+Analyze the source sequence to understand its content, structure, and identify the most valuable scenes for repurposing.
+
+```python
+@dataclass
+class SourceAnalysis:
+    """Analysis of the source sequence for repurposing decisions."""
+
+    sequence_id: str
+    total_duration_seconds: float
+    source_aspect_ratio: Fraction        # Original aspect ratio (usually 16:9)
+    source_resolution: tuple[int, int]
+
+    # Section detection
+    sections: list[ContentSection]
+
+    # Per-clip analysis
+    clip_scores: list[ClipScore]
+
+    # Transcript (for caption generation)
+    transcript_available: bool
+    transcript_path: str | None
+
+    # Music track info
+    has_music: bool
+    music_track_path: str | None
+
+    # Overall content metrics
+    content_type: str                    # "product_ad", "interview", "explainer", etc.
+    primary_subject: str | None          # Main subject description
+    key_moments: list[KeyMoment]         # Highlights suitable for short-form
+
+
+@dataclass
+class ContentSection:
+    """A semantically distinct section of the source sequence."""
+
+    name: str                            # "hook", "intro", "body_1", "body_2", "cta", "outro"
+    start_seconds: float
+    end_seconds: float
+    duration_seconds: float
+    importance: float                    # 0.0-1.0, how important for repurposed versions
+    content_summary: str                 # Brief description of what happens
+    clip_count: int
+    has_dialogue: bool
+    has_product_shot: bool
+    energy_score: float                  # Average energy in this section
+
+
+@dataclass
+class ClipScore:
+    """Per-clip scoring for scene selection."""
+
+    clip_id: str
+    position_seconds: float
+    duration_seconds: float
+    section: str                         # Which section this clip belongs to
+
+    # Scoring dimensions (each 0.0-1.0)
+    visual_impact: float                 # How visually striking
+    content_importance: float            # How important to the narrative
+    engagement_potential: float          # Likely to hold attention
+    standalone_clarity: float            # Whether this clip makes sense out of context
+    product_visibility: float            # How prominent the product/subject is
+
+    # Composite score
+    overall_score: float                 # Weighted composite
+
+    # Reframing suitability
+    reframe_difficulty: str              # "easy" (subject centered), "moderate", "hard" (wide shot, multiple subjects)
+    subject_positions: list[tuple[float, float, float, float]]  # Bounding boxes of key subjects
+
+
+@dataclass
+class KeyMoment:
+    """A highlight moment suitable for short-form content."""
+
+    start_seconds: float
+    end_seconds: float
+    duration_seconds: float
+    type: str                            # "hook", "reveal", "reaction", "quote", "demo", "cta"
+    description: str
+    score: float                         # 0.0-1.0, how suitable for standalone use
+    standalone: bool                     # Whether this moment works without context
+```
+
+#### Stage 2: Scene Selection
+
+For each target platform, select the optimal subset of scenes that fits within the duration limit while maximizing impact.
+
+```python
+@dataclass
+class SceneSelection:
+    """The selected scenes for a specific platform version."""
+
+    platform: str
+    target_duration_seconds: float       # Target duration for this platform
+    selected_clips: list[SelectedClip]
+    total_selected_duration: float
+    selection_strategy: str              # "full" (no trimming needed), "trim_tail",
+                                         # "best_moments", "section_priority"
+
+    # What was cut
+    omitted_sections: list[str]          # Sections that were dropped
+    omitted_clip_ids: list[str]          # Specific clips that were dropped
+    trimming_notes: str                  # Explanation of what was cut and why
+
+
+@dataclass
+class SelectedClip:
+    clip_id: str
+    original_position: float             # Position in source sequence
+    new_position: float                  # Position in platform version
+    original_duration: float
+    trimmed_duration: float              # May be shorter if trimmed for time
+    trim_start_delta: float              # How much was trimmed from start
+    trim_end_delta: float                # How much was trimmed from end
+    section: str
+```
+
+**Selection algorithm:**
+
+1. **Check if trimming is needed.** If source duration <= platform max, use the full sequence (may still need reframing and captions).
+
+2. **Section priority selection.** Assign priorities based on platform and content type:
+
+   | Section | Product Ad Priority | Explainer Priority | Interview Priority |
+   |---------|-------------------|-------------------|-------------------|
+   | Hook | 1 (must include) | 1 (must include) | 2 |
+   | Intro | 3 | 2 | 1 (must include) |
+   | Body | 2 | 2 | 2 |
+   | CTA | 1 (must include) | 3 | 4 |
+   | Outro | 4 (cut first) | 4 (cut first) | 3 |
+
+3. **Progressive trimming.** Starting from the lowest-priority sections:
+   a. Remove the lowest-priority section entirely
+   b. Check if remaining duration fits the target
+   c. If not, tighten the next lowest section (trim individual clips by 10-20%)
+   d. If still over, remove the next lowest section
+   e. Repeat until within duration target
+
+4. **Best-moments fallback.** If section-based trimming cannot produce a coherent version within the time limit (e.g., a 10-minute video compressed to 60 seconds), switch to best-moments selection: pick the top-scoring clips from `ClipScore`, ordered by their original timeline position, until the duration is filled. Ensure the first clip is hook-suitable and the last clip is CTA-suitable.
+
+5. **Gap filling.** If the selected scenes leave awkward jumps (cutting from middle of a sentence, abrupt topic change), add 0.5-1.0 second transition clips or insert a brief visual transition (dip to black, cross dissolve) to smooth the edit.
+
+#### Stage 3: Smart Reframing
+
+Convert between aspect ratios using subject-tracking crops.
+
+**Reframing strategies:**
+
+| Source | Target | Strategy |
+|--------|--------|----------|
+| 16:9 → 9:16 | Portrait | Subject-tracking vertical crop. Track the primary subject (face, product) and position the crop window to keep it centered. For wide shots with multiple subjects, use the highest-scored subject as the anchor. |
+| 16:9 → 1:1 | Square | Center-crop with subject bias. Default to center crop but shift if the subject is off-center. Less aggressive than portrait -- most 16:9 content has subjects in the center third. |
+| 16:9 → 4:5 | Tall | Mild center-crop with subject bias. Minimal reframing needed (only 11% width reduction). |
+| 9:16 → 16:9 | Landscape | Fit with blurred background (pillarbox with the original video centered and a zoomed, blurred version behind it). Subject tracking is not needed. |
+| 9:16 → 1:1 | Square | Fit within square with blurred top/bottom bars, or crop if subject is centered. |
+
+**Subject tracking implementation:**
+
+```python
+@dataclass
+class ReframeJob:
+    """A reframing operation for one platform version."""
+
+    source_sequence_id: str
+    platform: str
+    source_aspect: Fraction              # Original aspect ratio
+    target_aspect: Fraction              # Target aspect ratio
+    target_width: int
+    target_height: int
+
+    # Per-clip reframing decisions
+    clip_reframes: list[ClipReframe]
+
+    # Global settings
+    strategy: str                        # "subject_track", "center_crop", "fit_blur"
+    interpolation: str                   # "smooth" (ease between positions), "cut" (snap)
+    motion_smoothing: float              # 0.0-1.0 (how much to smooth camera movement)
+
+
+@dataclass
+class ClipReframe:
+    clip_id: str
+    source_path: str
+    source_width: int
+    source_height: int
+
+    # Subject tracking data
+    subject_track: list[SubjectFrame] | None  # Frame-by-frame subject position
+    dominant_subject_bbox: tuple[float, float, float, float]  # Normalized avg position
+
+    # Crop window (normalized 0.0-1.0 relative to source)
+    crop_x: AnimatableFloat              # Left edge of crop (can be keyframed for tracking)
+    crop_y: AnimatableFloat              # Top edge of crop
+    crop_width: float                    # Width of crop (constant for aspect ratio)
+    crop_height: float                   # Height of crop (constant for aspect ratio)
+
+    # Transform to apply in sequence
+    transform: Transform                 # Scale and position to fit crop into target canvas
+
+
+@dataclass
+class SubjectFrame:
+    """Subject position at a specific frame."""
+    timestamp_seconds: float
+    bbox: tuple[float, float, float, float]  # (x, y, w, h) normalized
+    confidence: float
+```
+
+**Subject tracking pipeline:**
+
+1. For each clip that needs reframing, extract a representative frame every 0.5 seconds
+2. Use `media-track-by-frames` or `media-analyze-content-batch` to detect subject positions
+3. For clips with detected faces, use face bounding boxes as the tracking anchor
+4. For clips without faces (product shots, B-roll), use the region with the highest visual saliency
+5. Smooth the tracking data with a low-pass filter to avoid jittery crop movement
+6. Compute the optimal crop window that keeps the subject within the center 60% of the frame
+
+**Reframing via ffmpeg:**
+```bash
+# Subject-tracking crop: 16:9 to 9:16 with keyframed position
+./ffmpeg -i source_clip.mp4 \
+  -vf "crop=ih*9/16:ih:x='if(lt(t,2),400,if(lt(t,5),400+(t-2)*50,550))':0,scale=1080:1920" \
+  -c:v libx264 -preset medium -crf 18 \
+  reframed_clip.mp4
+```
+
+For smooth tracking with many keyframes, the crop position is written as a complex expression or applied via a filter script file.
+
+#### Stage 4: Caption Generation
+
+Generate burned-in captions optimized for each platform's silent autoplay behavior.
+
+**Caption pipeline:**
+1. Use the existing transcript (from `media-transcript-get-batch` or `sequence-transcript-get`) as the caption source
+2. If no transcript exists, generate one for the repurposed version
+3. Segment the transcript into caption phrases (max 2 lines, max 35 characters per line for mobile readability)
+4. Style captions per platform:
+
+```python
+@dataclass
+class PlatformCaptionStyle:
+    platform: str
+    font_family: str
+    font_weight: str
+    font_size: int                       # Points (scaled to platform resolution)
+    fill_color: str                      # Hex
+    stroke_color: str
+    stroke_width: float
+    background_color: str | None
+    background_opacity: float
+    background_padding: float
+    background_corner_radius: float
+    position_x: float                    # Normalized (0.0-1.0)
+    position_y: float                    # Normalized (0.0-1.0)
+    max_width_fraction: float            # Max width as fraction of frame width
+    animation: str                       # "none", "word_highlight", "fade_in", "pop"
+
+
+# Default caption styles per platform
+CAPTION_STYLES = {
+    "instagram_reels": PlatformCaptionStyle(
+        platform="instagram_reels",
+        font_family="Inter", font_weight="Bold", font_size=54,
+        fill_color="#FFFFFF", stroke_color="#000000", stroke_width=2,
+        background_color="#000000", background_opacity=0.6,
+        background_padding=0.15, background_corner_radius=0.1,
+        position_x=0.5, position_y=0.65,  # Above UI zone
+        max_width_fraction=0.85, animation="word_highlight",
+    ),
+    "tiktok": PlatformCaptionStyle(
+        platform="tiktok",
+        font_family="Inter", font_weight="ExtraBold", font_size=58,
+        fill_color="#FFFFFF", stroke_color="#000000", stroke_width=3,
+        background_color=None, background_opacity=0,
+        background_padding=0, background_corner_radius=0,
+        position_x=0.5, position_y=0.55,  # Higher to avoid UI
+        max_width_fraction=0.80, animation="pop",
+    ),
+    # ... other platforms
+}
+```
+
+5. Position captions within the platform's safe zone (avoiding UI overlay areas)
+6. Burn captions into the video during the encoding stage using ffmpeg's `drawtext` or `subtitles` filter
+
+#### Stage 5: Platform Encoding
+
+Render each version with platform-specific encoding settings.
+
+```bash
+# Instagram Reels encoding
+./ffmpeg -i reframed_with_captions.mp4 \
+  -c:v libx264 -preset slow -crf 20 \
+  -maxrate 25M -bufsize 50M \
+  -vf "scale=1080:1920" \
+  -c:a aac -b:a 128k -ar 44100 -ac 2 \
+  -movflags +faststart \
+  -pix_fmt yuv420p \
+  -t 90 \
+  output_instagram_reels.mp4
+
+# YouTube Shorts encoding (higher quality ceiling)
+./ffmpeg -i reframed_with_captions.mp4 \
+  -c:v libx264 -preset slow -crf 18 \
+  -maxrate 30M -bufsize 60M \
+  -vf "scale=1080:1920" \
+  -c:a aac -b:a 256k -ar 48000 -ac 2 \
+  -movflags +faststart \
+  -pix_fmt yuv420p \
+  -t 60 \
+  output_youtube_shorts.mp4
+
+# Twitter/X encoding (smaller file, 16:9)
+./ffmpeg -i source_with_captions.mp4 \
+  -c:v libx264 -preset slow -crf 22 \
+  -maxrate 25M -bufsize 50M \
+  -vf "scale=1920:1080" \
+  -c:a aac -b:a 128k -ar 44100 -ac 2 \
+  -movflags +faststart \
+  -pix_fmt yuv420p \
+  -t 140 \
+  output_twitter.mp4
+```
+
+---
+
+### Repurposing Job Model
+
+```python
+@dataclass
+class RepurposeJob:
+    """A complete repurposing job for one or more platforms."""
+
+    id: str                              # UUID v4
+    source_sequence_id: str
+    source_sequence_name: str
+    workspace_id: str
+    platforms: list[str]                 # Target platforms
+    status: str                          # "analyzing", "selecting", "reframing",
+                                         # "captioning", "encoding", "complete", "failed"
+    created_at: datetime
+    completed_at: datetime | None
+
+    # Per-platform results
+    platform_results: dict[str, PlatformResult]
+
+    # Options
+    caption_style: str                   # "auto" (platform default), "custom"
+    custom_caption_style: PlatformCaptionStyle | None
+    include_captions: bool               # Whether to burn in captions
+    scene_selection_mode: str            # "auto", "manual" (user picks scenes)
+    reframe_strategy: str                # "subject_track", "center_crop", "fit_blur"
+    output_directory: str                # Where to save rendered files
+
+
+@dataclass
+class PlatformResult:
+    """Result for a single platform version."""
+
+    platform: str
+    status: str                          # "pending", "processing", "complete", "failed"
+    output_path: str | None              # Path to rendered file
+    duration_seconds: float | None       # Final duration
+    file_size_bytes: int | None
+
+    # Pipeline stage results
+    scene_selection: SceneSelection | None
+    reframe_job: ReframeJob | None
+
+    # QC results
+    qc_passed: bool | None
+    qc_issues: list[str]                 # Any QC failures
+
+    # Derivative sequence (if created in NLE)
+    derivative_sequence_id: str | None   # Sequence created in the NLE
+
+    error: str | None
+```
+
+---
+
+### Per-NLE Implementation
+
+The repurposing pipeline runs primarily in the backend (analysis, reframing, captions, encoding are all backend operations). The NLE-specific work is (a) reading the source sequence, (b) optionally creating derivative sequences in the NLE, and (c) displaying the preview/results UI.
+
+#### Premiere Pro
+
+**Source reading:** Read the active sequence via UXP API + `.prproj` inspection for complete clip data including effects and transforms.
+
+**Derivative sequences:** For each platform version, the system can create a derivative sequence in Premiere rather than rendering externally:
+1. Duplicate the source sequence via `app.project.importSequences()` with a modified `.prproj` containing the new sequence settings (resolution, frame rate)
+2. Apply reframing transforms to each clip via ExtendScript (position, scale)
+3. Add caption track via `.prproj` edit
+4. The editor can then render from Premiere using their preferred export settings
+
+This approach preserves Premiere effects and allows further manual editing of each platform version. However, it is slower than direct rendering and requires ExtendScript for clip transforms.
+
+**Export shortcut:** If the user just wants rendered files (not editable sequences), the system renders via the backend pipeline (ffmpeg) which is faster and does not require Premiere to be responsive during rendering.
+
+#### DaVinci Resolve
+
+**Source reading:** Read the current timeline via `project.GetCurrentTimeline()` and the scripting API for clip data.
+
+**Derivative timelines:** Resolve supports creating multiple timelines from the same media:
+1. Create a new timeline via `mediaPool.CreateTimelineFromClips(name, clips)` with the target resolution
+2. Set timeline properties: `timeline.SetSetting("useCustomSettings", "1")`, `timeline.SetSetting("timelineResolutionWidth", str(width))`
+3. Apply reframing via Resolve's scripting API or Fusion compositions
+
+**Resolve-specific advantage:** Resolve's Fusion page can create reframing macros that track subjects in real time. For users with Resolve Studio, the built-in Smart Reframe feature can be triggered programmatically, potentially producing better results than ffmpeg-based reframing.
+
+**Deliver page integration:** Resolve's Deliver page supports multiple render jobs with different settings. The system can configure Deliver page presets for each platform and queue them:
+```python
+project.SetRenderSettings({
+    "TargetDir": output_dir,
+    "CustomName": f"{sequence_name}_instagram_reels",
+    "FormatWidth": 1080,
+    "FormatHeight": 1920,
+    "FrameRate": "30",
+})
+project.AddRenderJob()
+```
+
+#### Final Cut Pro
+
+**Source reading:** Export FCPXML and parse for sequence structure and clip data.
+
+**Derivative projects:** Generate FCPXML files for each platform version:
+1. Create a new FCPXML with modified project settings (resolution, frame rate)
+2. Include the selected clips with reframing transforms applied via `<adjust-transform>`
+3. Include captions as `<caption>` elements positioned per platform specs
+4. The user imports each FCPXML as a new project in their FCP library
+
+**FCP-specific considerations:**
+- FCP's Smart Conform feature (built-in since FCP 10.4.9) can automatically reframe clips to different aspect ratios. For users with FCP, the system can suggest using Smart Conform instead of external reframing, noting that FCP's built-in feature uses Apple's ML-based subject tracking.
+- FCP's Share destinations can be configured for each platform. The system can generate a Compressor `.cmprstng` file with platform-specific encoding settings.
+
+---
+
+### Preview UI
+
+The preview interface shows all platform versions simultaneously in a responsive grid:
+
+```
+┌─────────────────────────────────────────────────────┐
+│  Repurpose: Hero Ad v3                              │
+│  Source: 2:45 (16:9, 1920x1080)                     │
+│  ═══════════════════════════════════════════════════ │
+│                                                     │
+│  Target Platforms:                                  │
+│  [x] Instagram Reels  [x] YouTube Shorts            │
+│  [x] TikTok           [x] Twitter/X                 │
+│  [x] LinkedIn          [ ] Facebook Reels            │
+│                                                     │
+│  Options:                                           │
+│  Captions: [Burned-in ▼]  Reframe: [Smart Track ▼] │
+│                                                     │
+│  Preview (scrub all versions simultaneously):       │
+│  ┌─────────┐ ┌─────────┐ ┌─────────┐ ┌─────────┐  │
+│  │ ░░░░░░░ │ │ ░░░░░░░ │ │ ░░░░░░░ │ │░░░░░░░░░│  │
+│  │ ░IG ░░░ │ │ ░YT ░░░ │ │ ░TT ░░░ │ │░░░░░░░░░│  │
+│  │ ░Reel░░ │ │ ░Short░ │ │ ░░░░░░░ │ │░Twitter░│  │
+│  │ ░░░░░░░ │ │ ░░░░░░░ │ │ ░░░░░░░ │ │░░░░░░░░░│  │
+│  │ ░░░░░░░ │ │ ░░░░░░░ │ │ ░░░░░░░ │ │         │  │
+│  │ 9:16    │ │ 9:16    │ │ 9:16    │ │ 16:9    │  │
+│  │ 0:30    │ │ 0:45    │ │ 1:00    │ │ 0:45    │  │
+│  └─────────┘ └─────────┘ └─────────┘ └─────────┘  │
+│                                                     │
+│  ┌─────────────┐                                    │
+│  │░░░░░░░░░░░░░│                                    │
+│  │░░LinkedIn░░░│                                    │
+│  │░░░░░░░░░░░░░│                                    │
+│  │ 16:9, 2:00  │                                    │
+│  └─────────────┘                                    │
+│                                                     │
+│  Scene Selection: Auto ▼                            │
+│  ─────────────────────────────────────────────────  │
+│  IG Reels: Hook (0:00-0:02) + Body 1 (0:02-0:20)  │
+│            + CTA (0:20-0:30)                        │
+│  YT Shorts: Hook + Body 1 + Body 2 + CTA          │
+│  TikTok: Full edit (trimmed to 1:00)               │
+│  Twitter: Hook + Body 1 highlights + CTA           │
+│  LinkedIn: Full edit (2:00)                         │
+│                                                     │
+│  [Render All]  [Customize Selections]               │
+│                                                     │
+│  Estimated time: 3 minutes for 5 versions           │
+└─────────────────────────────────────────────────────┘
+```
+
+**Synchronized scrubbing:** When the user scrubs the timeline in any preview, all previews scrub to the corresponding position (normalized by each version's duration). This lets the editor verify that all versions tell a coherent story despite different durations.
+
+**Per-platform customization:** Clicking on any platform preview opens an editor where the user can:
+- Adjust scene selection (add/remove clips)
+- Override reframing (manually adjust crop position)
+- Change caption style
+- Set platform-specific metadata (title, description, hashtags -- stored in the render output's metadata)
+
+---
+
+### Batch Mode
+
+For campaigns with multiple source edits, the batch mode processes all of them:
+
+```python
+@dataclass
+class BatchRepurposeJob:
+    id: str
+    workspace_id: str
+    source_sequences: list[str]          # Sequence IDs to repurpose
+    platforms: list[str]                 # Target platforms (same for all sequences)
+    options: dict                        # Shared options (caption style, reframe strategy)
+    jobs: list[RepurposeJob]             # One job per source sequence
+    status: str                          # "processing", "complete", "partial_failure"
+    total_outputs: int                   # sequences × platforms
+    completed_outputs: int
+    failed_outputs: int
+    output_directory: str
+```
+
+**Output directory structure:**
+```
+renders/repurpose/
+├── hero_ad_v3/
+│   ├── instagram_reels/
+│   │   └── Hero_Ad_v3_IG_Reels_1080x1920.mp4
+│   ├── youtube_shorts/
+│   │   └── Hero_Ad_v3_YT_Shorts_1080x1920.mp4
+│   ├── tiktok/
+│   │   └── Hero_Ad_v3_TikTok_1080x1920.mp4
+│   ├── twitter_x/
+│   │   └── Hero_Ad_v3_Twitter_1920x1080.mp4
+│   └── linkedin/
+│       └── Hero_Ad_v3_LinkedIn_1920x1080.mp4
+├── product_demo/
+│   ├── instagram_reels/
+│   │   └── ...
+│   └── ...
+└── manifest.json                        # Metadata for all outputs
+```
+
+The manifest includes per-file metadata: platform, duration, resolution, file size, QC pass/fail, caption language, and a link to the source sequence.
+
+---
+
+### Edge Cases and Failure Modes
+
+**Source is already in target aspect ratio.** If the source is already 9:16 and the target is 9:16, skip reframing. Apply only duration trimming, captions, and encoding. The system detects this and avoids unnecessary processing.
+
+**Source is shorter than platform minimum.** Some platforms have minimum durations (YouTube Shorts: 15 seconds). If the source is 10 seconds, the system warns: "Your edit is 10 seconds. YouTube Shorts requires at least 15 seconds. I can: (a) extend the last clip's hold duration, (b) add a 5-second intro/title card, or (c) skip YouTube Shorts."
+
+**No suitable hook.** If the source edit does not have a clear hook (first section is a slow fade-in or a long establishing shot), the system for TikTok/Reels versions may reorder content -- placing the most visually impactful moment first, then segueing to the original narrative order. This is flagged to the user: "I moved the product reveal to the beginning for TikTok (hook optimization). The YouTube version keeps your original order."
+
+**Wide shots with no clear subject.** Landscape establishing shots, drone footage, and multi-person scenes are difficult to reframe to portrait. The system detects these via content analysis and applies the "fit with blurred background" strategy instead of cropping. The user is notified: "3 clips are wide landscapes that cannot be cropped to 9:16 without losing context. Using blurred letterbox framing for these."
+
+**Captions with speaker changes.** For multi-speaker content (interviews, panels), the caption system preserves speaker identification. In portrait reframing, this is critical -- the viewer may not see the speaker's face clearly in the crop. The system adds speaker labels to caption segments: "[Host] What makes this product special? [Guest] The material is..."
+
+**Music licensing implications.** The system does not modify or check music licensing. It does flag when a platform version uses only a portion of a music track, which may affect licensing (some licenses require using the full track). The user is notified: "The Instagram Reels version uses 30 seconds of the 2:45 music track. Verify your license covers partial use."
+
+**Encoding failures.** If ffmpeg fails during encoding (codec compatibility, file corruption, disk space), the system reports the specific failure per platform and offers to retry with fallback encoding settings (lower bitrate, different codec). Successfully rendered versions are preserved even if other platform versions fail.
+
+---
+
+### Integration with Existing Systems
+
+**QC and Delivery Specs (Feature: Automated QC and Delivery Specs):** Each platform version is validated against its corresponding delivery spec before marking as complete. If QC fails (e.g., loudness off-target), the repurposing pipeline applies auto-fixes (loudness normalization, caption repositioning) and re-renders. QC results are included in the manifest.
+
+**Pacing Analysis (Feature 19):** The scene selection algorithm uses pacing analysis data to ensure that the trimmed version has appropriate pacing for the target platform. When a 3-minute YouTube video is trimmed to a 30-second Reel, the pacing analysis verifies that the resulting cut rate matches the Instagram Reels benchmark profile.
+
+**Caption system:** Burned-in captions use the same caption rendering pipeline as the sequence caption system. Caption styles from the workspace's BRIEF.md or template presets are applied automatically.
+
+**Audio Repair (Feature 16):** If the source sequence has known audio issues (detected but not yet repaired), the repurposing pipeline can apply audio repairs during encoding, producing cleaner platform versions without modifying the source.
+
+**Content analysis:** Scene selection relies heavily on `media-analyze-content-batch` results for scoring clips and identifying key moments. The repurposing system requires that the source footage has been analyzed before repurposing can begin. If analysis is missing, the system triggers it as the first pipeline stage.
+
+**Workspace output:** All rendered platform versions are stored in the workspace's `renders/repurpose/` directory. The workspace structure remains clean: source media in `source/`, sequences in `sequences/`, repurposed deliverables in `renders/`.
+
+#### API Endpoints
+
+| Endpoint | Method | Purpose |
+|----------|--------|---------|
+| `/repurpose/analyze` | POST | Analyze source sequence for repurposing (returns SourceAnalysis) |
+| `/repurpose/plan` | POST | Generate a repurposing plan for selected platforms |
+| `/repurpose/preview` | POST | Generate preview frames for all platform versions |
+| `/repurpose/render` | POST | Execute the full repurposing pipeline (returns job ID) |
+| `/repurpose/batch` | POST | Batch repurpose multiple sequences (returns batch job ID) |
+| `/repurpose/platforms` | GET | List available platform specs |
+| `/repurpose/customize` | POST | Override scene selection or reframing for a specific platform |
+| `/repurpose/status/{id}` | GET | Get repurposing job status and results |
+
+
+---
+
+
+## Section Deep-Dives and Improvements
+
+The following sections expand existing parts of the plan with deeper technical detail, edge case coverage, and implementation specifics.
+
+---
+
+## Improvement 1: Premiere Plugin — Deep UXP DOM API Coverage
+
+### UXP DOM Object Hierarchy
+
+The UXP DOM for Premiere Pro exposes a JavaScript object model rooted at `require("premierepro")`. The hierarchy is strictly tree-structured — every object is reachable by traversal from the root `app` object. This section documents every class, property, and method relevant to the plugin, organized by the object hierarchy.
+
+```
+app (Application)
+├── project (Project)
+│   ├── rootItem (ProjectItem — root bin)
+│   │   ├── children[] (ProjectItem[])
+│   │   │   ├── type: BIN | CLIP | FILE | ROOT
+│   │   │   ├── name: string
+│   │   │   ├── nodeId: string (persistent UUID)
+│   │   │   ├── treePath: string (bin-delimited path)
+│   │   │   ├── getMediaPath() → string | undefined
+│   │   │   ├── createBin(name) → ProjectItem
+│   │   │   ├── moveBin(newParent) → bool
+│   │   │   ├── renameBin(name) → bool
+│   │   │   ├── deleteBin() → bool
+│   │   │   ├── getProjectMetadata() → string (XML)
+│   │   │   ├── setXMPMetadata(schema, fieldName, value) → bool
+│   │   │   ├── setScaleToFrameSize() → void
+│   │   │   ├── setOverrideFrameRate(fps) → bool
+│   │   │   ├── getOutPoint() → Time
+│   │   │   ├── setOutPoint(time) → void
+│   │   │   └── getColorLabel() → int
+│   │   └── ...
+│   ├── sequences (SequenceCollection)
+│   │   ├── numSequences: int
+│   │   ├── [index] → Sequence
+│   │   └── createSequence(name, presetPath) → Sequence
+│   ├── activeSequence (Sequence | null)
+│   ├── importFiles(paths[], suppressUI?, targetBin?) → bool
+│   ├── importSequences(projectPath, sequences[]?) → bool
+│   ├── save() → bool
+│   ├── closeDocument() → bool
+│   ├── path: string
+│   ├── name: string
+│   └── addEventListener(event, callback) → void
+├── encoder (Encoder)
+│   ├── encodeSequence(seq, outputPath, presetPath, workAreaType) → string
+│   ├── launchEncoder() → bool
+│   └── getExporters() → ExporterInfo[]
+└── version: string
+```
+
+### Sequence Object — Complete Property and Method Reference
+
+```python
+@dataclass
+class UXPSequenceCapability:
+    """Documents what the UXP Sequence object exposes and what is missing."""
+
+    # === READABLE PROPERTIES (all versions 25.6+) ===
+    name: str                    # sequence.name — read/write
+    sequenceID: str              # sequence.sequenceID — UUID, read-only
+    frameSizeHorizontal: int     # sequence.frameSizeHorizontal — pixels, read-only
+    frameSizeVertical: int       # sequence.frameSizeVertical — pixels, read-only
+    timebase: str                # sequence.timebase — ticks-per-frame string, read-only
+    zeroPoint: str               # sequence.zeroPoint — start TC in ticks, read-only
+    end: str                     # sequence.end — end TC in ticks, read-only
+    videoTracks: list            # sequence.videoTracks — TrackCollection, read-only
+    audioTracks: list            # sequence.audioTracks — TrackCollection, read-only
+
+    # === TRACK ACCESS ===
+    # sequence.videoTracks.numTracks → int
+    # sequence.videoTracks[i] → Track
+    # Track.clips → ClipCollection (read-only)
+    # Track.clips.numClips → int
+    # Track.clips[i] → TrackItem
+    # Track.name → string
+    # Track.id → int (0-based)
+
+    # === TRACK ITEM (CLIP) ACCESS ===
+    # clip.name → string (read-only)
+    # clip.start → Time (read-only in UXP — this is the key limitation)
+    # clip.end → Time (read-only)
+    # clip.inPoint → Time (read-only — cannot set trim)
+    # clip.outPoint → Time (read-only — cannot set trim)
+    # clip.type → string ("Video" | "Audio")
+    # clip.mediaType → string
+    # clip.projectItem → ProjectItem (back-reference to source)
+    # clip.nodeId → string (persistent clip UUID)
+    # clip.isAdjustmentLayer() → bool
+    # clip.isSelected() → bool
+
+    # === MARKER ACCESS (full CRUD in 25.6+) ===
+    # sequence.markers → MarkerCollection
+    # sequence.markers.numMarkers → int
+    # sequence.markers.createMarker(seconds) → Marker
+    # marker.name → string (read/write)
+    # marker.comments → string (read/write)
+    # marker.start → Time (read/write)
+    # marker.end → Time (read/write)
+    # marker.type → string (read/write)
+    # marker.getColorByIndex() → int
+    # marker.setColorByIndex(idx) → void
+
+    # === WHAT UXP CANNOT DO (as of PPro 26.x) ===
+    missing_clip_insertion: bool = True     # No insertClip / overwriteClip
+    missing_clip_timing_write: bool = True  # clip.start, clip.end are read-only
+    missing_clip_properties: bool = True    # No volume, speed, opacity writes
+    missing_clip_transform: bool = True     # No Motion component access
+    missing_transitions: bool = True        # No transition CRUD
+    missing_captions: bool = True           # No caption track API
+    missing_effects: bool = True            # No effect application or parameterization
+    missing_linking: bool = True            # No clip link/unlink
+    missing_multicam: bool = True           # No multicam creation
+```
+
+### TickTime — Premiere's Internal Time Type
+
+Every time value in UXP uses the `Time` object, which wraps Premiere's tick-based system. The plugin must handle conversions precisely.
+
+```javascript
+// Reading a time value from UXP
+const clipStart = clip.start;            // Returns a Time object
+const startTicks = clipStart.ticks;      // BigInt — e.g., 2540160000000n (10 seconds)
+const startSecs = clipStart.seconds;     // number — e.g., 10.0
+
+// Creating a time value for UXP
+const { TickTime } = require("premierepro");
+const time = new TickTime();
+time.ticks = BigInt(254016000000) * BigInt(10);  // 10 seconds
+
+// CRITICAL: Ticks-per-second constant
+const TICKS_PER_SECOND = 254016000000n;
+
+// Frame-accurate time construction
+function secondsToTicks(seconds, fps) {
+    const frameNum = Math.round(seconds * fps);
+    const ticksPerFrame = TICKS_PER_SECOND * 1001n / 30000n;  // for 29.97fps
+    return frameNum * ticksPerFrame;
+}
+```
+
+### Capability Matrix — UXP vs ExtendScript vs .prproj
+
+| Operation | UXP DOM (25.6+) | UXP DOM (26.0+) | ExtendScript | .prproj Generation |
+|---|---|---|---|---|
+| Read project structure | Full | Full | Full | Full (offline) |
+| Enumerate sequences | Full | Full | Full | Full |
+| Read clip timing | Full (read-only) | Full (read-only) | Full (read/write) | Full |
+| Read clip source path | Via `projectItem.getMediaPath()` | Same | Via `projectItem.getMediaPath()` | Via `MediaFilePath` XML |
+| Insert clip on timeline | **None** | **None** | `sequence.insertClip()` | `add_clip_with_media` op |
+| Set clip in/out points | **None** | **None** | `clip.inPoint.seconds = N` | `update_clip_timing` op |
+| Set clip volume | **None** | **None** | `clip.components[1].properties[0].setValue()` | `update_clip_volume` op |
+| Set clip speed | **None** | **None** | `clip.speed = N` (uniform only) | `update_clip_speed` op |
+| Set clip opacity | **None** | **None** | `clip.components[0].properties[N].setValue()` | Via motion component XML |
+| Set clip transform | **None** | **None** | `clip.components[0].properties[0-5]` | `update_clip_motion` op |
+| Add transition | **None** | **None** | `qe.project.getVideoTransitionByName()` | `add_video_transition` op |
+| Create marker | Full CRUD | Full CRUD | Full CRUD | `add_marker` op |
+| Add caption | **None** | **None** | **None** | `add_caption` op |
+| Import media files | `importFiles(paths[])` | Same | Same | `import_media` op |
+| Import sequences from .prproj | `importSequences(path)` | Same | Same | N/A |
+| Create bin | `rootItem.createBin()` | Same | Same | `create_bin` op |
+| Subscribe to events | Partial (ProjectChanged) | Full (SequenceActivated, ClipChanged) | **None** | N/A |
+| Multicam operations | **None** | **None** | Partial (no multicam flag) | Full (`set_multicam` op) |
+| Link/unlink clips | **None** | **None** | Partial (unreliable) | Full (`link_clips` op) |
+
+### Version-Specific Behaviors (PPro 24.x through 26.x)
+
+```python
+@dataclass
+class PremiereVersionBehavior:
+    """Per-version behavioral differences that affect plugin operation."""
+    version: str
+    uxp_panel_support: bool
+    uxp_api_stability: str          # "beta" | "stable"
+    extendscript_available: bool
+    event_subscriptions: list[str]
+    known_bugs: list[str]
+
+PREMIERE_VERSIONS = {
+    "24.0-24.6": PremiereVersionBehavior(
+        version="24.x",
+        uxp_panel_support=False,
+        uxp_api_stability="none",
+        extendscript_available=True,
+        event_subscriptions=[],
+        known_bugs=[
+            "ExtendScript clip.speed silently clips to [0.01, 10000] range",
+            "importFiles() with suppressUI=true still shows dialog on DPX sequences",
+        ],
+    ),
+    "25.0-25.5": PremiereVersionBehavior(
+        version="25.0-25.5",
+        uxp_panel_support=True,
+        uxp_api_stability="beta",
+        extendscript_available=True,
+        event_subscriptions=["ProjectChanged"],
+        known_bugs=[
+            "UXP panel crashes on display scaling > 200% (Windows only)",
+            "sequence.videoTracks returns stale data after undo operation",
+            "Marker creation via UXP silently fails if sequence has > 10000 markers",
+        ],
+    ),
+    "25.6-25.x": PremiereVersionBehavior(
+        version="25.6+",
+        uxp_panel_support=True,
+        uxp_api_stability="stable",
+        extendscript_available=True,
+        event_subscriptions=["ProjectChanged", "SequenceActivated"],
+        known_bugs=[
+            "getMediaPath() returns empty string for After Effects Dynamic Link clips",
+            "Marker color index 7 (purple) renders as color index 0 (green) in UI",
+        ],
+    ),
+    "26.0+": PremiereVersionBehavior(
+        version="26.0+",
+        uxp_panel_support=True,
+        uxp_api_stability="stable",
+        extendscript_available=True,
+        event_subscriptions=["ProjectChanged", "SequenceActivated", "ClipChanged",
+                             "SelectionChanged", "TimeChanged"],
+        known_bugs=[
+            "Event listener leak: removeEventListener() does not detach callback"
+            " if registered with anonymous function — use named function references",
+        ],
+    ),
+}
+```
+
+### Hybrid Read Strategy: UXP for Structure, ExtendScript for Properties
+
+The optimal read strategy combines UXP (fast, non-blocking) for structural data with targeted ExtendScript calls (blocking but feature-complete) for clip properties that UXP cannot access.
+
+```javascript
+async function readTimelineHybrid(sequence) {
+    // Step 1: UXP reads structure (non-blocking, <50ms)
+    const structure = await readTimelineUXP(sequence);
+
+    // Step 2: ExtendScript reads properties (blocking, ~2ms per clip)
+    const properties = await ExtendScriptBridge.execute("readClipProperties.jsx", {
+        sequenceId: sequence.sequenceID,
+        clipNodeIds: structure.tracks.flatMap(t => t.clips.map(c => c.node_id)),
+    });
+
+    // Step 3: Merge property data into structural data
+    for (const track of structure.tracks) {
+        for (const clip of track.clips) {
+            const props = properties[clip.node_id];
+            if (props) {
+                clip.volume_db = props.volume_db;
+                clip.speed = props.speed;
+                clip.opacity = props.opacity;
+                clip.transform = props.transform;
+            }
+        }
+    }
+    return structure;
+}
+```
+
+---
+
+## Improvement 2: FCPXML Generator — Multicam Compound Clip Algorithm
+
+### Multicam Data Model in FCPXML
+
+FCPXML multicam clips operate as a three-layer structure: the multicam resource definition (declaring available angles), the mc-clip usage in the spine (selecting which angle is active per segment), and the underlying mc-source/mc-angle pairing that maps angles to source media.
+
+```python
+@dataclass
+class MulticamResource:
+    """Represents a <multicam> element in FCPXML <resources>."""
+    resource_id: str              # e.g., "r10"
+    name: str                     # e.g., "Interview Multicam"
+    format_ref: str               # Must match a <format> resource
+    tc_start: RationalTime        # Timecode start (typically 0s)
+    tc_format: str                # "NDF" or "DF"
+    angles: list['MulticamAngle']
+
+@dataclass
+class MulticamAngle:
+    """Represents an <mc-angle> inside a <multicam> resource."""
+    angle_id: str                 # Stable identifier: "angle-1"
+    name: str                     # Human-readable: "A-Cam Wide"
+    clips: list['MulticamAngleClip']
+
+@dataclass
+class MulticamAngleClip:
+    """A clip placed within a multicam angle."""
+    asset_ref: str                # Reference to <asset> in <resources>
+    offset: RationalTime          # Position within the multicam timeline
+    start: RationalTime           # Source in-point
+    duration: RationalTime        # Duration within the angle
+    audio_role: str | None        # e.g., "dialogue.dialogue-1"
+
+@dataclass
+class MulticamClipUsage:
+    """Represents an <mc-clip> in the spine — one segment of the multicam edit."""
+    multicam_ref: str             # Reference to <multicam> resource ID
+    name: str
+    offset: RationalTime          # Position on the parent timeline
+    start: RationalTime           # Position within the multicam resource timeline
+    duration: RationalTime
+    video_angle_id: str           # Active video angle
+    audio_angle_id: str           # Active audio angle (can differ from video)
+```
+
+### Construction Algorithm
+
+The algorithm takes an abstract multicam definition (synced source clips with angle names) and cut points (where the active angle switches) and produces valid FCPXML.
+
+```python
+def generate_multicam_fcpxml(
+    angles: list[dict],           # [{"name": "A-Cam", "asset_ref": "r2", ...}]
+    cut_points: list[dict],       # [{"time_seconds": 0, "video_angle": "A-Cam", "audio_angle": "A-Cam"}]
+    sequence_format: str,
+    frame_rate: FrameRate,
+    multicam_name: str = "Multicam",
+) -> tuple[str, list[str]]:
+
+    # Step 1: Generate stable angle IDs
+    angle_id_map = {}
+    for i, angle in enumerate(angles):
+        angle_id_map[angle["name"]] = f"angle-{i + 1}"
+
+    # Step 2: Build <multicam> resource
+    multicam_id = generate_resource_id()
+    mc_lines = [
+        f'<multicam id="{multicam_id}" name="{xml_escape(multicam_name)}"'
+        f' tcStart="0s" tcFormat="NDF" format="{sequence_format}">',
+    ]
+    for angle in angles:
+        aid = angle_id_map[angle["name"]]
+        offset_rt = seconds_to_rational(angle.get("offset", 0), frame_rate)
+        start_rt = seconds_to_rational(angle.get("start", 0), frame_rate)
+        duration_rt = seconds_to_rational(angle["duration"], frame_rate)
+        mc_lines.append(f'    <mc-angle name="{xml_escape(angle["name"])}" angleID="{aid}">')
+        clip_line = (f'        <asset-clip ref="{angle["asset_ref"]}"'
+                     f' offset="{offset_rt}" start="{start_rt}" duration="{duration_rt}"')
+        if angle.get("audio_role"):
+            clip_line += f' audioRole="{angle["audio_role"]}"'
+        clip_line += '/>'
+        mc_lines.append(clip_line)
+        mc_lines.append('    </mc-angle>')
+    mc_lines.append('</multicam>')
+
+    # Step 3: Build <mc-clip> segments from cut points
+    mc_clips = []
+    sorted_cuts = sorted(cut_points, key=lambda c: c["time_seconds"])
+    max_end = max(a.get("offset", 0) + a["duration"] for a in angles)
+
+    for i, cut in enumerate(sorted_cuts):
+        if i + 1 < len(sorted_cuts):
+            seg_duration = sorted_cuts[i + 1]["time_seconds"] - cut["time_seconds"]
+        else:
+            seg_duration = max_end - cut["time_seconds"]
+
+        offset_rt = seconds_to_rational(cut["time_seconds"], frame_rate)
+        start_rt = seconds_to_rational(cut["time_seconds"], frame_rate)
+        duration_rt = seconds_to_rational(seg_duration, frame_rate)
+        v_angle = angle_id_map[cut["video_angle"]]
+        a_angle = angle_id_map[cut["audio_angle"]]
+
+        mc_clips.append(
+            f'<mc-clip ref="{multicam_id}" name="{xml_escape(multicam_name)}"'
+            f' offset="{offset_rt}" start="{start_rt}" duration="{duration_rt}"'
+            f' videoAngleID="{v_angle}" audioAngleID="{a_angle}"/>'
+        )
+    return ("\n".join(mc_lines), mc_clips)
+```
+
+### Complete FCPXML Multicam Example
+
+Three-angle multicam with four switch points. Audio stays on A-Cam; video switches between all three.
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE fcpxml>
+<fcpxml version="1.11">
+    <resources>
+        <format id="r1" name="FFVideoFormat1080p2997"
+                frameDuration="1001/30000s" width="1920" height="1080"
+                colorSpace="1-1-1 (Rec. 709)"/>
+        <asset id="r2" name="A-Cam Wide" uid="ACAM-001"
+               src="file:///Users/editor/Media/acam_wide.mov"
+               start="0s" duration="36036000/30000s"
+               hasVideo="1" hasAudio="1" format="r1"
+               audioSources="1" audioChannels="2" audioRate="48000"/>
+        <asset id="r3" name="B-Cam Close" uid="BCAM-001"
+               src="file:///Users/editor/Media/bcam_close.mov"
+               start="0s" duration="36036000/30000s"
+               hasVideo="1" hasAudio="1" format="r1"
+               audioSources="1" audioChannels="2" audioRate="48000"/>
+        <asset id="r4" name="Screen Capture" uid="SCRN-001"
+               src="file:///Users/editor/Media/screen_cap.mov"
+               start="0s" duration="36036000/30000s"
+               hasVideo="1" hasAudio="0" format="r1"/>
+
+        <multicam id="r10" name="Interview Multicam"
+                  tcStart="0s" tcFormat="NDF" format="r1">
+            <mc-angle name="A-Cam Wide" angleID="angle-1">
+                <asset-clip ref="r2" offset="0s" start="0s"
+                            duration="36036000/30000s"
+                            audioRole="dialogue.dialogue-1"/>
+            </mc-angle>
+            <mc-angle name="B-Cam Close" angleID="angle-2">
+                <asset-clip ref="r3" offset="2002000/30000s" start="0s"
+                            duration="34034000/30000s"
+                            audioRole="dialogue.dialogue-2"/>
+            </mc-angle>
+            <mc-angle name="Screen Capture" angleID="angle-3">
+                <asset-clip ref="r4" offset="0s" start="0s"
+                            duration="36036000/30000s"/>
+            </mc-angle>
+        </multicam>
+    </resources>
+    <library>
+        <event name="Multicam Output">
+            <project name="Interview Edit" uid="PROJ-MC-001">
+                <sequence format="r1" duration="36036000/30000s"
+                          tcStart="0s" tcFormat="NDF"
+                          audioLayout="stereo" audioRate="48k">
+                    <spine>
+                        <mc-clip ref="r10" name="Interview Multicam"
+                                 offset="0s" start="0s"
+                                 duration="30030000/30000s"
+                                 videoAngleID="angle-1" audioAngleID="angle-1"/>
+                        <mc-clip ref="r10" name="Interview Multicam"
+                                 offset="30030000/30000s" start="30030000/30000s"
+                                 duration="15015000/30000s"
+                                 videoAngleID="angle-2" audioAngleID="angle-1"/>
+                        <mc-clip ref="r10" name="Interview Multicam"
+                                 offset="45045000/30000s" start="45045000/30000s"
+                                 duration="15015000/30000s"
+                                 videoAngleID="angle-3" audioAngleID="angle-1"/>
+                        <mc-clip ref="r10" name="Interview Multicam"
+                                 offset="60060000/30000s" start="60060000/30000s"
+                                 duration="60060000/30000s"
+                                 videoAngleID="angle-1" audioAngleID="angle-1"/>
+                    </spine>
+                </sequence>
+            </project>
+        </event>
+    </library>
+</fcpxml>
+```
+
+### Edge Cases
+
+**Mixed frame rates across angles:** When angles have different native frame rates (A-Cam at 23.976, B-Cam at 29.97), the `<multicam>` resource declares one format matching the output timeline rate. FCP conforms each angle on import. The generator emits a warning when mixed rates are detected.
+
+```python
+@dataclass
+class MixedRateMulticamStrategy:
+    timeline_rate: FrameRate
+    angle_rates: dict[str, FrameRate]
+
+    def validate(self) -> list[str]:
+        warnings = []
+        for angle_name, rate in self.angle_rates.items():
+            if rate != self.timeline_rate:
+                warnings.append(
+                    f"Angle '{angle_name}' is {rate.display} fps but timeline is "
+                    f"{self.timeline_rate.display} fps — FCP will conform on import."
+                )
+        return warnings
+```
+
+**Audio-only angles:** Declare the angle's asset with `hasVideo="0"`. The angle can be selected as `audioAngleID` but never as `videoAngleID`. The generator validates this constraint and rejects invalid angle selection.
+
+**Sync drift correction:** When angles were not genlocked, they drift over time. The FCPXML multicam format has no built-in drift correction. The workaround splits long angles into shorter sub-clips with progressively adjusted offsets:
+
+```xml
+<mc-angle name="B-Cam (drift-corrected)" angleID="angle-2">
+    <asset-clip ref="r3" offset="0s" start="0s"
+                duration="54054000/30000s"/>
+    <asset-clip ref="r3" offset="54054000/30000s"
+                start="54056002/30000s"
+                duration="54054000/30000s"/>
+</mc-angle>
+```
+
+**Dropped frames within an angle:** If a camera dropped frames, pad the angle's end with a gap element so all angles have matching total duration:
+
+```xml
+<mc-angle name="B-Cam (dropped frames)" angleID="angle-2">
+    <asset-clip ref="r3" offset="0s" start="0s"
+                duration="35035000/30000s"/>
+    <gap offset="35035000/30000s" duration="1001000/30000s"/>
+</mc-angle>
+```
+
+**Angle selection validation:** The generator must verify that every `videoAngleID` and `audioAngleID` in the cut points references a valid angle. Audio-only angles cannot be selected for video. Video-only angles (no audio source) selected for audio produce silence — the generator emits a warning.
+
+---
+
+## Improvement 3: UI/UX — Comprehensive Error State Designs
+
+### Error Taxonomy
+
+Every error falls into one of four categories with distinct visual treatment and recovery behavior.
+
+```python
+from enum import Enum
+from dataclasses import dataclass, field
+
+class ErrorCategory(Enum):
+    NETWORK = "network"       # Backend unreachable, API timeout, rate limiting
+    NLE = "nle"               # Project not open, sequence locked, media offline
+    USER = "user"             # Invalid input, unsupported format, missing config
+    SYSTEM = "system"         # Disk full, out of memory, GPU unavailable
+
+class ErrorSeverity(Enum):
+    INFO = "info"             # Non-blocking, informational
+    WARNING = "warning"       # Degraded but functional
+    ERROR = "error"           # Operation failed, retry possible
+    CRITICAL = "critical"     # Cannot continue, requires user action
+
+class ErrorDisplay(Enum):
+    INLINE = "inline"         # Embedded within the triggering component
+    TOAST = "toast"           # Transient notification, auto-dismisses
+    BANNER = "banner"         # Persistent bar at top of panel
+    MODAL = "modal"           # Blocking dialog requiring user action
+
+@dataclass
+class ErrorState:
+    category: ErrorCategory
+    severity: ErrorSeverity
+    display: ErrorDisplay
+    code: str                        # Machine-readable: "BACKEND_UNREACHABLE"
+    title: str                       # Short: "Can't reach the backend"
+    message: str                     # Detailed explanation
+    recovery_actions: list[dict]     # [{"label": "Retry", "action": "retry"}]
+    auto_retry: bool = False
+    retry_interval_ms: int = 0
+    max_retries: int = 0
+    dismissible: bool = True
+    escalation: str | None = None    # Next step if retries exhausted
+```
+
+### Network Errors
+
+| Error | Code | Display | Recovery | Auto-Retry |
+|---|---|---|---|---|
+| Backend not running | `BACKEND_NOT_RUNNING` | Banner (persistent) | "Start Backend" button; "Retry" polls health | Yes, 2s for 30s |
+| Backend health timeout | `BACKEND_TIMEOUT` | Banner | "Retry"; "Settings" to change port | Yes, 5s for 60s |
+| WebSocket disconnected | `WS_DISCONNECTED` | Banner (thin, amber) | Auto-reconnect with backoff; "Reconnect Now" | Yes, 1s-30s backoff |
+| Chat API timeout | `CHAT_TIMEOUT` | Inline (in chat) | "Retry" resends; "Cancel" abandons | No |
+| LLM rate limited (429) | `LLM_RATE_LIMITED` | Toast (amber) | Countdown timer; auto-retries | Yes, respects Retry-After |
+| LLM server error (500/503) | `LLM_SERVER_ERROR` | Inline (in chat) | "Retry" button | Yes, 3 retries at 5s |
+| Cloud auth expired | `CLOUD_AUTH_EXPIRED` | Modal | "Re-authorize" opens OAuth flow | No |
+| Cloud quota exceeded | `CLOUD_QUOTA_EXCEEDED` | Toast (red) | Links to provider billing | No |
+
+**Backend unreachable — visual layout:**
+```
++--------------------------------------------------+
+| ! Backend not reachable                    [x]   |
+| The backend server is not responding on port     |
+| 9427. Starting automatically...                  |
+|                                                  |
+| ====------------ Attempt 3 of 15                |
+|                                                  |
+| [Start Manually]  [Change Port]  [View Logs]    |
++--------------------------------------------------+
+```
+Background: `#3A2A00` (dark amber tint). Border-left: 3px solid `#FF9500`. Auto-dismisses when backend responds.
+
+### NLE Errors
+
+| Error | Code | Display | Recovery |
+|---|---|---|---|
+| No project open | `NLE_NO_PROJECT` | Banner (blue) | "Open a project in [NLE] to get started" |
+| No active sequence | `NLE_NO_SEQUENCE` | Inline (context bar) | "Select a sequence in [NLE] to begin" |
+| Sequence locked | `NLE_SEQ_LOCKED` | Modal | "Locked by [user]. Wait or duplicate." |
+| Media offline | `NLE_MEDIA_OFFLINE` | Inline (inspector) | "Relink" opens file picker; "Skip" ignores |
+| ExtendScript failed | `ES_EXECUTION_FAILED` | Inline (chat) | Falls to .prproj fallback automatically |
+| ExtendScript timeout | `ES_TIMEOUT` | Toast (amber) | "Retrying with file-based method..." |
+| Premiere version too old | `PPRO_VERSION_OLD` | Modal (one-time) | "Update to 25.6+" |
+| FCPXML import rejected | `FCPXML_REJECTED` | Inline (chat) | Shows FCP error + offers manual export |
+| Resolve Free detected | `RESOLVE_FREE` | Banner (one-time) | Lists limitations, links to Studio |
+
+### User Errors
+
+| Error | Code | Display | Recovery |
+|---|---|---|---|
+| Invalid input | `INPUT_INVALID` | Inline (below field) | Red text: "Enter a valid timecode (HH:MM:SS:FF)" |
+| Unsupported format | `FORMAT_UNSUPPORTED` | Toast (amber) | Lists supported formats |
+| Missing API key | `API_KEY_MISSING` | Inline (agent message) | "Add one in Settings" + button |
+| Workspace not found | `WORKSPACE_NOT_FOUND` | Inline (chat) | "Create it?" + button |
+| File not found | `FILE_NOT_FOUND` | Inline (chat) | Agent shows path, suggests alternatives |
+| Sequence validation failed | `SEQUENCE_INVALID` | Inline (chat) | Explains specific validation error |
+
+### System Errors
+
+| Error | Code | Display | Recovery |
+|---|---|---|---|
+| Disk full (<1 GB) | `DISK_FULL` | Banner (red, persistent) | Blocks renders, shows free space |
+| Disk low (<5 GB) | `DISK_LOW` | Banner (amber) | Warning only |
+| Out of memory | `OOM` | Modal | "Close other applications and retry" |
+| Backend crash | `BACKEND_CRASH` | Banner (red) | Auto-relaunches backend |
+| ffmpeg missing | `FFMPEG_MISSING` | Modal (critical) | "Reinstall the plugin" |
+| GPU unavailable | `GPU_UNAVAILABLE` | Toast (amber) | "Falling back to CPU rendering" |
+| Permission denied | `PERMISSION_DENIED` | Inline (chat) | Links to System Settings |
+
+### Degraded Mode UI
+
+When the backend is partially available (LLM API down, cloud unreachable), the plugin enters degraded mode showing what still works.
+
+```python
+@dataclass
+class DegradedModeState:
+    backend_reachable: bool = True
+    llm_available: bool = True
+    analysis_available: bool = True
+    transcription_available: bool = True
+    generation_available: bool = True
+    cloud_available: dict = field(default_factory=lambda: {
+        "dropbox": True, "gdrive": True, "frameio": True, "b2": True
+    })
+    nle_connected: bool = True
+
+    @property
+    def is_fully_operational(self) -> bool:
+        return all([self.backend_reachable, self.llm_available,
+                    self.analysis_available, self.nle_connected])
+
+    @property
+    def degraded_features(self) -> list[str]:
+        features = []
+        if not self.llm_available:
+            features.append("AI chat (can still build sequences from existing analysis)")
+        if not self.analysis_available:
+            features.append("Media analysis (API unreachable)")
+        if not self.transcription_available:
+            features.append("Transcription (API unreachable)")
+        for svc, ok in self.cloud_available.items():
+            if not ok:
+                features.append(f"Cloud storage: {svc}")
+        return features
+```
+
+**Degraded mode banner:** Background `rgba(255, 149, 0, 0.06)`, left border 2px `#FF9500`. Shows "Running with limited features" + expandable feature list. Auto-recovers with green "All systems operational" toast when services return.
+
+### Error Copy Guidelines
+
+1. Lead with what happened, not why. "Can't reach the backend" not "Connection refused on localhost:9427."
+2. Suggest the next step. Every error has at least one recovery action.
+3. Avoid jargon. "The AI service is busy" not "HTTP 429 Too Many Requests."
+4. Be specific about impact. "Analysis unavailable. I can still edit sequences."
+5. Match NLE terminology. "Media offline" for Premiere/Resolve, "Missing media" for FCP.
+6. Never blame the user. "That format isn't supported yet" not "You uploaded an invalid file."
+7. Include error codes for support in muted footer text.
+
+### Retry Behavior Specifications
+
+```python
+@dataclass
+class RetryPolicy:
+    category: ErrorCategory
+    auto_retry: bool
+    initial_delay_ms: int
+    max_delay_ms: int
+    backoff_multiplier: float
+    max_attempts: int
+    jitter: bool
+
+RETRY_POLICIES = {
+    ErrorCategory.NETWORK: RetryPolicy(
+        category=ErrorCategory.NETWORK, auto_retry=True,
+        initial_delay_ms=1000, max_delay_ms=30000,
+        backoff_multiplier=2.0, max_attempts=10, jitter=True,
+    ),
+    ErrorCategory.NLE: RetryPolicy(
+        category=ErrorCategory.NLE, auto_retry=False,
+        initial_delay_ms=0, max_delay_ms=0,
+        backoff_multiplier=1.0, max_attempts=1, jitter=False,
+    ),
+    ErrorCategory.USER: RetryPolicy(
+        category=ErrorCategory.USER, auto_retry=False,
+        initial_delay_ms=0, max_delay_ms=0,
+        backoff_multiplier=1.0, max_attempts=1, jitter=False,
+    ),
+    ErrorCategory.SYSTEM: RetryPolicy(
+        category=ErrorCategory.SYSTEM, auto_retry=True,
+        initial_delay_ms=5000, max_delay_ms=60000,
+        backoff_multiplier=2.0, max_attempts=5, jitter=False,
+    ),
+}
+```
+
+---
+
+## Improvement 4: Security — Full Threat Model (STRIDE)
+
+### System Components Under Analysis
+
+The STRIDE model is applied to six components: the local backend server, the NLE plugin (all three variants), the WebSocket connection, API key storage, cloud integrations, and the media processing pipeline.
+
+### Threat Matrix
+
+```python
+from dataclasses import dataclass
+from enum import Enum
+
+class STRIDECategory(Enum):
+    SPOOFING = "S"
+    TAMPERING = "T"
+    REPUDIATION = "R"
+    INFORMATION_DISCLOSURE = "I"
+    DENIAL_OF_SERVICE = "D"
+    ELEVATION_OF_PRIVILEGE = "E"
+
+class Likelihood(Enum):
+    LOW = 1
+    MEDIUM = 2
+    HIGH = 3
+
+class Impact(Enum):
+    LOW = 1
+    MEDIUM = 2
+    HIGH = 3
+    CRITICAL = 4
+
+@dataclass
+class Threat:
+    id: str
+    category: STRIDECategory
+    component: str
+    description: str
+    likelihood: Likelihood
+    impact: Impact
+    risk_score: int             # likelihood.value * impact.value
+    mitigation: str
+    residual_risk: str
+```
+
+### Component 1: Backend Server (localhost FastAPI)
+
+| ID | STRIDE | Threat | L | I | Risk | Mitigation |
+|---|---|---|---|---|---|---|
+| B-S1 | Spoofing | Another local process impersonates the backend on the same port | Low | High | 3 | Bind to 127.0.0.1 only. Plugin validates backend identity via a shared per-session token generated at launch and passed as an environment variable. Token rotates on every backend restart. |
+| B-T1 | Tampering | Local malware intercepts and modifies REST/WS payloads between plugin and backend | Low | Critical | 4 | All communication is localhost — no network transit. OS process isolation protects IPC. If paranoid mode is enabled in settings, encrypt payloads with a per-session AES-256-GCM key derived from the shared token. |
+| B-T2 | Tampering | Malicious media file exploits ffmpeg vulnerability during analysis | Medium | High | 6 | Run ffmpeg with `--max-muxing-queue-size` limits. Validate media headers before processing. Use the bundled ffmpeg binary (controlled version) rather than system ffmpeg. Monitor for CVEs in bundled ffmpeg version. |
+| B-R1 | Repudiation | User disputes that the agent performed a destructive action | Low | Medium | 2 | All file operations are logged with timestamps, paths, and operation types in the audit trail. `.prproj` backups are created before modification. Log entries include the user message that triggered the action. |
+| B-I1 | Info Disclosure | API keys leaked through log files or crash reports | Medium | Critical | 8 | Never log API key values — log only key presence/absence and first 4 characters. Crash reports strip all strings matching API key patterns. Log files stored in user-only-readable directory (`chmod 700`). |
+| B-I2 | Info Disclosure | LLM conversation contains sensitive content sent to cloud API | High | Medium | 6 | Document that conversation content is sent to the LLM provider. Offer a "sensitive mode" that strips file paths and media metadata before sending to the LLM. Never send raw media bytes to the LLM — only analysis summaries. |
+| B-D1 | DoS | Large media file causes backend OOM during analysis preprocessing | Medium | Medium | 4 | Enforce memory limits on ffmpeg subprocesses (`ulimit -v`). Limit concurrent analysis jobs to 2. Monitor backend memory usage and kill analysis if it exceeds 1 GB per job. |
+| B-D2 | DoS | Rapid WebSocket messages flood the backend event loop | Low | Medium | 2 | Rate-limit incoming WebSocket messages to 100/second per connection. Drop excess messages with a warning. Debounce state-sync messages from the plugin (300ms window). |
+| B-E1 | Elevation | Backend process gains write access to files outside workspace directories | Low | Critical | 4 | Path validation layer rejects all write operations targeting paths outside the workspace root and temp directory. Allowlist checked at the I/O layer, not at the API layer — defense in depth. |
+
+### Component 2: NLE Plugin
+
+| ID | STRIDE | Threat | L | I | Risk | Mitigation |
+|---|---|---|---|---|---|---|
+| P-S1 | Spoofing | Rogue plugin impersonates the agent plugin to intercept user input | Low | High | 3 | **Premiere**: UXP plugin ID is unique and signed. Adobe Exchange validates identity. **Resolve**: Python module path is fixed. **FCP**: App Store code signing and notarization. |
+| P-T1 | Tampering | Malicious UXP plugin modifies DOM or intercepts ExtendScript bridge calls | Low | High | 3 | UXP plugins run in isolated contexts. ExtendScript bridge uses the `"main"` engine which is shared, but script injection requires another extension to also use `"main"`. Mitigate by validating ExtendScript results against expected structure. |
+| P-I1 | Info Disclosure | Plugin logs contain sensitive project paths or media filenames | Medium | Low | 2 | Log only relative paths within workspaces. Never log full filesystem paths in production builds. Debug builds (development only) may log full paths but are never distributed. |
+| P-D1 | DoS | ExtendScript bridge call hangs, blocking Premiere UI thread | Medium | Medium | 4 | 30-second timeout on all ExtendScript calls. Chunked batch operations with intermediate yields. If timeout triggers, kill the call and fall through to .prproj fallback. |
+
+### Component 3: WebSocket Connection
+
+| ID | STRIDE | Threat | L | I | Risk | Mitigation |
+|---|---|---|---|---|---|---|
+| W-S1 | Spoofing | Another local application connects to the backend WebSocket | Low | Medium | 2 | WebSocket handshake requires the per-session token in the `Sec-WebSocket-Protocol` header. Connections without valid token are rejected. |
+| W-T1 | Tampering | WebSocket messages modified in transit | Low | Low | 1 | Localhost-only — no network transit, no MITM surface. Messages are JSON with schema validation on receipt; malformed messages are dropped. |
+| W-I1 | Info Disclosure | WebSocket traffic visible to local network monitoring tools | Low | Medium | 2 | Bind to 127.0.0.1 only (not 0.0.0.0). Even with local sniffing tools, traffic stays on loopback. For high-security environments, offer WSS (TLS over localhost) with a self-signed cert. |
+| W-D1 | DoS | WebSocket reconnection storm after backend restart | Low | Low | 1 | Exponential backoff with jitter on reconnection (1s, 2s, 4s, 8s... max 30s). Maximum 1 connection per plugin instance. |
+
+### Component 4: API Key Storage
+
+| ID | STRIDE | Threat | L | I | Risk | Mitigation |
+|---|---|---|---|---|---|---|
+| K-S1 | Spoofing | Another application reads agent's Keychain entries | Low | Critical | 4 | Keychain ACL set to application-only access (`SecAccessControlCreateWithFlags` with `.applicationPassword`). Other apps get a system prompt if they attempt access. |
+| K-T1 | Tampering | Malware modifies stored API keys to redirect API calls | Low | Critical | 4 | Validate API keys on every backend startup with a lightweight test call. Log key validation failures. Alert user if a key that was previously valid now fails. |
+| K-I1 | Info Disclosure | API keys extracted from process memory | Medium | Critical | 8 | Keys held in memory only during backend lifetime. Memory is not swappable (`mlock()` on the key buffer on Linux/macOS). Keys zeroed on backend shutdown. Not a complete defense against root-level attackers — document as accepted residual risk. |
+| K-I2 | Info Disclosure | Keys visible in environment variables during backend launch | Medium | High | 6 | Do not pass API keys as environment variables. Backend reads keys from Keychain at runtime. The shared session token (low-value, rotates every restart) is the only env var. |
+
+### Component 5: Cloud Integrations
+
+| ID | STRIDE | Threat | L | I | Risk | Mitigation |
+|---|---|---|---|---|---|---|
+| C-S1 | Spoofing | MITM on cloud API calls intercepts OAuth tokens | Low | Critical | 4 | All cloud API calls use HTTPS with certificate pinning for major providers (Google, Dropbox, Frame.io). Reject self-signed certificates. |
+| C-T1 | Tampering | Uploaded files modified in transit to cloud storage | Low | High | 3 | HTTPS provides integrity. For critical uploads, compute SHA-256 before upload and verify against the provider's returned checksum (Dropbox content_hash, GDrive md5Checksum, B2 contentSha1). |
+| C-R1 | Repudiation | User disputes cloud operations performed on their behalf | Medium | Medium | 4 | Full audit trail via `caltools audit-log`. Every cloud operation logged with timestamp, service, action, resource path, and the user message that triggered it. Audit log is append-only, stored locally. |
+| C-I1 | Info Disclosure | OAuth tokens stored insecurely | Low | Critical | 4 | OAuth tokens stored in macOS Keychain alongside API keys. Same ACL protections. Token refresh handled by the backend — refresh tokens never leave Keychain except into process memory during refresh. |
+
+### Component 6: Media Processing Pipeline
+
+| ID | STRIDE | Threat | L | I | Risk | Mitigation |
+|---|---|---|---|---|---|---|
+| M-T1 | Tampering | Crafted media file exploits ffprobe/ffmpeg buffer overflow | Medium | High | 6 | Use bundled, version-controlled ffmpeg/ffprobe binaries. Subscribe to FFmpeg security announcements. Update bundled binaries within 72 hours of critical CVEs. Sandbox ffmpeg with resource limits (CPU time, memory, file size). |
+| M-T2 | Tampering | Generated .prproj or FCPXML contains malicious content | Low | High | 3 | All generated files are built programmatically from validated abstract models — no user-controlled strings injected into XML without escaping. XML output validated against DTD/schema before delivery. |
+| M-D1 | DoS | 100 GB media file exhausts disk during analysis preprocessing | Medium | Medium | 4 | Check available disk space before starting analysis. ffmpeg preprocessing uses streaming (pipe) mode, not temp files, where possible. Set max temp file size to 10 GB — abort if exceeded. |
+| M-E1 | Elevation | ffmpeg subprocess escapes sandbox | Low | Critical | 4 | On macOS, ffmpeg runs without special entitlements — inherits the backend's sandbox. On FCP (App Sandbox), ffmpeg must be bundled and codesigned. Never pass user-controlled strings directly to ffmpeg command line — use argument arrays, not shell interpolation. |
+
+### Risk Heat Map
+
+```
+           Impact
+         Low  Med  High  Crit
+    High              B-I2
+L   Med   P-I1  B-D1  B-T2  K-I1
+i                     M-T1  K-I2
+k   Low   W-T1  W-S1  P-S1  B-E1
+e         W-D1  B-D2  P-T1  K-S1
+l                B-R1  C-T1  C-S1
+i                     P-D1  K-T1
+h                     M-T2  C-I1
+o                           M-E1
+o   (Acceptable)  (Monitor) (Mitigate) (Critical)
+d
+```
+
+Threats scoring 6+ (Medium likelihood x High impact or higher) require active mitigation before initial release. Threats scoring 3-5 require documented mitigations. Threats scoring 1-2 are accepted risks with monitoring.
+
+---
+
+## Improvement 5: Testing — Test Data Strategy and Fixtures
+
+### Fixture Architecture
+
+Test data is organized into three tiers by size and purpose, each with distinct storage and CI/CD handling strategies.
+
+```python
+@dataclass
+class TestFixtureTier:
+    name: str
+    max_file_size: str
+    storage: str
+    ci_availability: str
+    example_use: str
+
+FIXTURE_TIERS = [
+    TestFixtureTier(
+        name="micro",
+        max_file_size="< 100 KB",
+        storage="Git repository (committed directly)",
+        ci_availability="Always available, cloned with repo",
+        example_use="Unit tests: minimal valid MP4, WAV, PNG for parser tests",
+    ),
+    TestFixtureTier(
+        name="standard",
+        max_file_size="1-50 MB",
+        storage="Git LFS (tracked in .gitattributes)",
+        ci_availability="Pulled on CI via LFS, cached between runs",
+        example_use="Integration tests: 10-second clips, multi-track sequences",
+    ),
+    TestFixtureTier(
+        name="large",
+        max_file_size="50 MB - 2 GB",
+        storage="Cloud storage (B2 bucket), downloaded on demand",
+        ci_availability="Downloaded only for nightly/weekly full test runs",
+        example_use="Stress tests: 1000-clip timelines, 4K ProRes, long-form content",
+    ),
+]
+```
+
+### Micro Fixtures: Synthetic Media Generation
+
+Micro fixtures are the smallest valid files that exercise parsers and data models. They are generated programmatically and committed to the repository.
+
+```python
+import subprocess
+import struct
+import os
+
+class MicroFixtureGenerator:
+    """Generates minimal valid media files for unit tests."""
+
+    @staticmethod
+    def generate_mp4(path: str, width: int = 64, height: int = 64,
+                     fps: float = 29.97, duration_seconds: float = 1.0,
+                     has_audio: bool = True) -> str:
+        """Generate a minimal valid MP4 file (~20-50 KB)."""
+        cmd = [
+            "./ffmpeg", "-y",
+            "-f", "lavfi", "-i", f"color=c=blue:s={width}x{height}:r={fps}:d={duration_seconds}",
+        ]
+        if has_audio:
+            cmd.extend([
+                "-f", "lavfi", "-i", f"sine=frequency=440:duration={duration_seconds}",
+                "-c:a", "aac", "-b:a", "32k",
+            ])
+        cmd.extend([
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "51",
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+            path,
+        ])
+        subprocess.run(cmd, check=True, capture_output=True)
+        return path
+
+    @staticmethod
+    def generate_wav(path: str, duration_seconds: float = 1.0,
+                     sample_rate: int = 48000, channels: int = 2) -> str:
+        """Generate a minimal valid WAV file (~190 KB per second)."""
+        cmd = [
+            "./ffmpeg", "-y",
+            "-f", "lavfi", "-i",
+            f"sine=frequency=440:duration={duration_seconds}:sample_rate={sample_rate}",
+            "-ac", str(channels), path,
+        ]
+        subprocess.run(cmd, check=True, capture_output=True)
+        return path
+
+    @staticmethod
+    def generate_png(path: str, width: int = 64, height: int = 64,
+                     color: str = "red") -> str:
+        """Generate a minimal valid PNG file (~200 bytes)."""
+        cmd = [
+            "./ffmpeg", "-y",
+            "-f", "lavfi", "-i", f"color=c={color}:s={width}x{height}:d=0.04",
+            "-frames:v", "1", path,
+        ]
+        subprocess.run(cmd, check=True, capture_output=True)
+        return path
+
+    @staticmethod
+    def generate_video_only_mp4(path: str, **kwargs) -> str:
+        """MP4 with no audio track."""
+        return MicroFixtureGenerator.generate_mp4(path, has_audio=False, **kwargs)
+
+# Fixture catalog — all committed to tests/fixtures/micro/
+MICRO_FIXTURES = {
+    "landscape_1080p.mp4":     {"width": 1920, "height": 1080, "fps": 29.97},
+    "portrait_1080x1920.mp4":  {"width": 1080, "height": 1920, "fps": 29.97},
+    "square_1080.mp4":         {"width": 1080, "height": 1080, "fps": 30},
+    "4k_landscape.mp4":        {"width": 3840, "height": 2160, "fps": 23.976},
+    "24fps_film.mp4":          {"width": 1920, "height": 1080, "fps": 24},
+    "25fps_pal.mp4":           {"width": 1920, "height": 1080, "fps": 25},
+    "59.94fps_hfr.mp4":        {"width": 1920, "height": 1080, "fps": 59.94},
+    "video_only.mp4":          {"width": 1920, "height": 1080, "has_audio": False},
+    "stereo_48k.wav":          {"sample_rate": 48000, "channels": 2},
+    "mono_44k.wav":            {"sample_rate": 44100, "channels": 1},
+    "thumbnail_16x9.png":      {"width": 1920, "height": 1080},
+    "thumbnail_9x16.png":      {"width": 1080, "height": 1920},
+}
+```
+
+### Synthetic .prproj Generation
+
+Generating valid `.prproj` files for testing uses the existing `prproj create` command. The test harness builds fixtures covering common and edge-case project structures.
+
+```python
+@dataclass
+class SyntheticPrprojSpec:
+    """Specification for a synthetic .prproj test fixture."""
+    name: str
+    description: str
+    sequences: list[dict]
+    media_files: list[str]      # Paths to micro fixture media
+    bins: list[dict]            # [{"name": "Footage", "children": ["clip1.mp4"]}]
+
+PRPROJ_FIXTURES = [
+    SyntheticPrprojSpec(
+        name="empty_project",
+        description="Project with no sequences or media",
+        sequences=[], media_files=[], bins=[],
+    ),
+    SyntheticPrprojSpec(
+        name="single_clip",
+        description="One sequence, one clip on V1",
+        sequences=[{"name": "Main", "clips": [
+            {"track": "V1", "source": "landscape_1080p.mp4",
+             "position": 0.0, "duration": 1.0}
+        ]}],
+        media_files=["landscape_1080p.mp4"], bins=[],
+    ),
+    SyntheticPrprojSpec(
+        name="multi_track",
+        description="3 video tracks, 2 audio tracks, 15 clips",
+        sequences=[{"name": "Edit", "clips": [
+            {"track": "V1", "source": "landscape_1080p.mp4",
+             "position": 0.0, "duration": 1.0},
+            {"track": "V1", "source": "landscape_1080p.mp4",
+             "position": 1.0, "duration": 1.0},
+            {"track": "V2", "source": "portrait_1080x1920.mp4",
+             "position": 0.5, "duration": 0.5},
+            # ... additional clips
+        ]}],
+        media_files=["landscape_1080p.mp4", "portrait_1080x1920.mp4"],
+        bins=[{"name": "Footage", "children": ["landscape_1080p.mp4"]}],
+    ),
+    SyntheticPrprojSpec(
+        name="with_transitions",
+        description="Sequence with cross dissolves between clips",
+        sequences=[{"name": "Cut", "clips": [
+            {"track": "V1", "source": "landscape_1080p.mp4",
+             "position": 0.0, "duration": 1.0},
+            {"track": "V1", "source": "landscape_1080p.mp4",
+             "position": 1.0, "duration": 1.0,
+             "transition_in": {"type": "cross_dissolve", "duration": 0.5}},
+        ]}],
+        media_files=["landscape_1080p.mp4"], bins=[],
+    ),
+    SyntheticPrprojSpec(
+        name="with_markers_captions",
+        description="Sequence with markers and captions",
+        sequences=[{"name": "Review", "markers": [
+            {"time": 0.5, "name": "Start", "color": 0},
+            {"time": 1.5, "name": "End", "color": 1},
+        ], "captions": [
+            {"time": 0.0, "duration": 1.0, "text": "Hello world"},
+        ]}],
+        media_files=["landscape_1080p.mp4"], bins=[],
+    ),
+]
+
+# Pathological fixtures — edge cases and stress tests
+PATHOLOGICAL_FIXTURES = [
+    SyntheticPrprojSpec(
+        name="stress_10000_clips",
+        description="10,000 clips on V1 — tests performance and memory",
+        sequences=[{"name": "Stress", "clips": [
+            {"track": "V1", "source": "landscape_1080p.mp4",
+             "position": i * 0.1, "duration": 0.1}
+            for i in range(10000)
+        ]}],
+        media_files=["landscape_1080p.mp4"], bins=[],
+    ),
+    SyntheticPrprojSpec(
+        name="nested_sequences",
+        description="Sequence containing nested sequence references (3 levels deep)",
+        sequences=[
+            {"name": "Inner", "clips": [
+                {"track": "V1", "source": "landscape_1080p.mp4",
+                 "position": 0.0, "duration": 1.0}]},
+            {"name": "Middle", "nested_sequences": ["Inner"]},
+            {"name": "Outer", "nested_sequences": ["Middle"]},
+        ],
+        media_files=["landscape_1080p.mp4"], bins=[],
+    ),
+    SyntheticPrprojSpec(
+        name="unicode_names",
+        description="Clips and bins with Unicode characters in names",
+        sequences=[{"name": "Montaje Final", "clips": [
+            {"track": "V1", "source": "landscape_1080p.mp4",
+             "position": 0.0, "duration": 1.0,
+             "name": "Entrevista con el Dr. Munoz"}
+        ]}],
+        media_files=["landscape_1080p.mp4"],
+        bins=[{"name": "Imagenes", "children": ["landscape_1080p.mp4"]}],
+    ),
+]
+```
+
+### Synthetic FCPXML Documents
+
+```python
+FCPXML_FIXTURES = {
+    "empty_timeline": """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE fcpxml>
+<fcpxml version="1.10">
+    <resources>
+        <format id="r1" name="FFVideoFormat1080p2997"
+                frameDuration="1001/30000s" width="1920" height="1080"/>
+    </resources>
+    <library><event name="Test">
+        <project name="Empty"><sequence format="r1" duration="0s"
+            tcStart="0s" tcFormat="NDF" audioLayout="stereo" audioRate="48k">
+            <spine/>
+        </sequence></project>
+    </event></library>
+</fcpxml>""",
+
+    "single_clip": """<!-- Single clip on spine, no connected clips -->""",
+    "connected_clips": """<!-- V1 clip with V2 overlay and A2 music bed -->""",
+    "multicam_two_angles": """<!-- Multicam with 2 angles and 3 switch points -->""",
+    "compound_clip": """<!-- Compound clip containing a sub-sequence -->""",
+    "captions_itt": """<!-- Timeline with iTT captions in two languages -->""",
+    "mixed_frame_rates": """<!-- Clips at 23.976, 29.97, and 60fps on one timeline -->""",
+    "gap_heavy": """<!-- Spine with more gaps than clips -->""",
+}
+```
+
+### CI/CD Strategy for Test Fixtures
+
+```python
+@dataclass
+class CITestMatrix:
+    """Defines which fixtures run in which CI context."""
+    tier: str
+    ci_context: str
+    trigger: str
+    max_duration: str
+
+CI_MATRIX = [
+    CITestMatrix("micro", "PR check", "Every pull request", "< 2 minutes"),
+    CITestMatrix("standard", "Merge check", "Every merge to main", "< 10 minutes"),
+    CITestMatrix("large", "Nightly", "Scheduled nightly build", "< 60 minutes"),
+    CITestMatrix("large", "Release", "Before each release tag", "< 120 minutes"),
+]
+```
+
+**Large fixture management:** Large fixtures (multi-GB media files) are stored in a Backblaze B2 bucket. The CI runner downloads them on demand using a cached content-addressable scheme:
+
+```bash
+# Download large fixture if not cached
+FIXTURE_HASH=$(sha256sum fixtures/manifest/4k_prores_10min.sha256 | cut -d' ' -f1)
+CACHE_PATH="$CI_CACHE_DIR/fixtures/$FIXTURE_HASH"
+if [ ! -f "$CACHE_PATH" ]; then
+    b2 download-file-by-name test-fixtures "4k_prores_10min.mov" "$CACHE_PATH"
+fi
+ln -s "$CACHE_PATH" tests/fixtures/large/4k_prores_10min.mov
+```
+
+### Fixture Validation
+
+Every fixture includes a sidecar JSON file with expected values for validation:
+
+```python
+@dataclass
+class FixtureExpectation:
+    """Expected values for a test fixture, used to validate round-trip fidelity."""
+    fixture_name: str
+    clip_count: int
+    track_layout: list[str]        # ["V1", "V2", "A1", "A2"]
+    total_duration_seconds: float
+    marker_count: int
+    transition_count: int
+    caption_count: int
+    expected_sources: list[str]    # Source file paths referenced
+    frame_rate: float
+    resolution: tuple[int, int]
+
+    # Round-trip tolerance
+    position_tolerance_frames: int = 1   # Allow 1-frame drift in round-trip
+    duration_tolerance_frames: int = 1
+```
+
+---
+
+## Improvement 6: DaVinci Resolve Plugin — Version-Specific Feature Matrix
+
+### API Availability by Resolve Version
+
+The DaVinci Resolve scripting API has evolved significantly across versions. Each major release adds new methods, and some releases change return types or parameter signatures. The plugin must detect the Resolve version at runtime and adapt its behavior accordingly.
+
+```python
+@dataclass
+class ResolveAPIMethod:
+    name: str
+    object: str                   # "Resolve", "Project", "MediaPool", "Timeline", etc.
+    min_version: str              # First version where this method exists
+    studio_only: bool             # Whether this requires Studio (paid) edition
+    return_type: str
+    known_bugs: list[str]
+    deprecated_in: str | None = None
+    replacement: str | None = None
+```
+
+### Complete Feature Matrix
+
+| API Method | Object | 18.0 | 18.1 | 18.5 | 18.6 | 19.0 | 19.1 | Studio Only | Notes |
+|---|---|---|---|---|---|---|---|---|---|
+| `GetProjectManager()` | Resolve | Y | Y | Y | Y | Y | Y | No | |
+| `GetMediaStorage()` | Resolve | Y | Y | Y | Y | Y | Y | No | |
+| `GetCurrentProject()` | ProjectManager | Y | Y | Y | Y | Y | Y | No | |
+| `GetProjectListInCurrentFolder()` | ProjectManager | Y | Y | Y | Y | Y | Y | No | |
+| `LoadProject(name)` | ProjectManager | Y | Y | Y | Y | Y | Y | No | |
+| `SaveProject()` | Project | Y | Y | Y | Y | Y | Y | No | |
+| `GetMediaPool()` | Project | Y | Y | Y | Y | Y | Y | No | |
+| `GetTimelineCount()` | Project | Y | Y | Y | Y | Y | Y | No | |
+| `GetTimelineByIndex(idx)` | Project | Y | Y | Y | Y | Y | Y | No | 1-based index |
+| `GetCurrentTimeline()` | Project | Y | Y | Y | Y | Y | Y | No | |
+| `SetCurrentTimeline(timeline)` | Project | Y | Y | Y | Y | Y | Y | No | |
+| `GetName()` | Project | Y | Y | Y | Y | Y | Y | No | |
+| `GetSetting(key)` | Project | Y | Y | Y | Y | Y | Y | No | |
+| `SetSetting(key, value)` | Project | Y | Y | Y | Y | Y | Y | No | |
+| `AddFolder(name)` | MediaPool | Y | Y | Y | Y | Y | Y | No | |
+| `ImportMedia(paths[])` | MediaPool | Y | Y | Y | Y | Y | Y | No | |
+| `ImportTimelineFromFile(path)` | MediaPool | - | Y | Y | Y | Y | Y | No | FCPXML, AAF, EDL |
+| `CreateEmptyTimeline(name)` | MediaPool | Y | Y | Y | Y | Y | Y | No | |
+| `CreateTimelineFromClips(name, clips[])` | MediaPool | Y | Y | Y | Y | Y | Y | No | |
+| `AppendToTimeline(clips[])` | MediaPool | Y | Y | Y | Y | Y | Y | No | |
+| `GetCurrentFolder()` | MediaPool | Y | Y | Y | Y | Y | Y | No | |
+| `SetCurrentFolder(folder)` | MediaPool | Y | Y | Y | Y | Y | Y | No | |
+| `GetRootFolder()` | MediaPool | - | - | Y | Y | Y | Y | No | |
+| `GetName()` | Timeline | Y | Y | Y | Y | Y | Y | No | |
+| `GetTrackCount(trackType)` | Timeline | Y | Y | Y | Y | Y | Y | No | |
+| `GetItemListInTrack(type, idx)` | Timeline | Y | Y | Y | Y | Y | Y | No | 1-based idx |
+| `AddMarker(frameId, ...)` | Timeline | Y | Y | Y | Y | Y | Y | No | |
+| `GetMarkers()` | Timeline | Y | Y | Y | Y | Y | Y | No | Returns dict |
+| `DeleteMarkerByCustomData(data)` | Timeline | - | Y | Y | Y | Y | Y | No | |
+| `DeleteMarkerAtFrame(frameId)` | Timeline | Y | Y | Y | Y | Y | Y | No | |
+| `ApplyGradeFromDRX(path, ...)` | Timeline | Y | Y | Y | Y | Y | Y | **Yes** | Color grading |
+| `GetCurrentVideoItem()` | Timeline | - | - | Y | Y | Y | Y | No | |
+| `GetCurrentClipThumbnailImage()` | Timeline | - | - | - | Y | Y | Y | No | |
+| `ExportCurrentFrameAsStill(path)` | Timeline | - | - | - | - | Y | Y | No | |
+| `GetStartFrame()` | Timeline | Y | Y | Y | Y | Y | Y | No | |
+| `GetEndFrame()` | Timeline | Y | Y | Y | Y | Y | Y | No | |
+| `SetStartTimecode(tc)` | Timeline | - | - | - | - | Y | Y | No | |
+| `GetSetting(key)` | Timeline | Y | Y | Y | Y | Y | Y | No | |
+| `SetSetting(key, value)` | Timeline | Y | Y | Y | Y | Y | Y | No | |
+| `InsertGeneratorIntoTimeline(name)` | Timeline | - | - | - | - | Y | Y | No | |
+| `InsertTitleIntoTimeline(name)` | Timeline | - | - | - | - | Y | Y | No | |
+| `GrabStill()` | Timeline | - | - | - | - | Y | Y | **Yes** | |
+| `GrabAllStills(duration)` | Timeline | - | - | - | - | - | Y | **Yes** | |
+| `GetName()` | TimelineItem | Y | Y | Y | Y | Y | Y | No | |
+| `GetDuration()` | TimelineItem | Y | Y | Y | Y | Y | Y | No | |
+| `GetStart()` | TimelineItem | Y | Y | Y | Y | Y | Y | No | |
+| `GetEnd()` | TimelineItem | Y | Y | Y | Y | Y | Y | No | |
+| `GetLeftOffset()` | TimelineItem | Y | Y | Y | Y | Y | Y | No | |
+| `GetRightOffset()` | TimelineItem | Y | Y | Y | Y | Y | Y | No | |
+| `GetMediaPoolItem()` | TimelineItem | Y | Y | Y | Y | Y | Y | No | |
+| `SetProperty(key, value)` | TimelineItem | - | - | Y | Y | Y | Y | No | |
+| `GetProperty(key)` | TimelineItem | - | - | Y | Y | Y | Y | No | |
+| `AddMarker(...)` | TimelineItem | Y | Y | Y | Y | Y | Y | No | |
+| `GetMarkers()` | TimelineItem | Y | Y | Y | Y | Y | Y | No | |
+| `DeleteMarkerAtFrame(frameId)` | TimelineItem | Y | Y | Y | Y | Y | Y | No | |
+| `AddFusionComp()` | TimelineItem | - | - | Y | Y | Y | Y | **Yes** | |
+| `GetFusionCompCount()` | TimelineItem | - | - | Y | Y | Y | Y | **Yes** | |
+| `GetFusionCompByIndex(idx)` | TimelineItem | - | - | Y | Y | Y | Y | **Yes** | |
+| `SetClipColor(color)` | TimelineItem | - | - | - | Y | Y | Y | No | |
+| `GetClipColor()` | TimelineItem | - | - | - | Y | Y | Y | No | |
+| `GetSourceAudioChannelMapping()` | TimelineItem | - | - | - | - | Y | Y | No | |
+
+### Studio vs. Free Limitations
+
+```python
+@dataclass
+class ResolveEditionDifferences:
+    """Features that differ between Resolve Free and Resolve Studio."""
+    feature: str
+    free: str
+    studio: str
+
+EDITION_DIFFERENCES = [
+    ResolveEditionDifferences("Max timeline resolution", "UHD (3840x2160)",
+                              "Up to 32K"),
+    ResolveEditionDifferences("GPU acceleration", "Single GPU",
+                              "Multi-GPU"),
+    ResolveEditionDifferences("Collaboration (multi-user project)", "No", "Yes"),
+    ResolveEditionDifferences("Scripting API: DRX grade import", "No",
+                              "ApplyGradeFromDRX()"),
+    ResolveEditionDifferences("Scripting API: Fusion comp access", "No",
+                              "AddFusionComp(), GetFusionComp*()"),
+    ResolveEditionDifferences("Scripting API: Still grab", "No",
+                              "GrabStill(), GrabAllStills()"),
+    ResolveEditionDifferences("Neural Engine (AI features)", "No",
+                              "Magic Mask, Speed Warp, SuperScale"),
+    ResolveEditionDifferences("Hardware decode: H.265 10-bit", "No", "Yes"),
+    ResolveEditionDifferences("Noise reduction (spatial/temporal)", "No", "Yes"),
+    ResolveEditionDifferences("HDR grading tools", "No", "Yes"),
+    ResolveEditionDifferences("Fairlight audio: bus routing", "Limited", "Full"),
+]
+```
+
+### Compatibility Layer Design
+
+The plugin uses an adapter that detects the Resolve version at runtime and exposes a unified interface.
+
+```python
+class ResolveVersionAdapter:
+    """Abstracts version-specific API differences."""
+
+    def __init__(self, resolve_instance):
+        self._resolve = resolve_instance
+        self._version = self._detect_version()
+        self._is_studio = self._detect_studio()
+
+    def _detect_version(self) -> tuple[int, int]:
+        """Returns (major, minor) version tuple."""
+        # Resolve does not expose version via scripting API directly.
+        # Detection strategy:
+        # 1. Try calling methods introduced in later versions
+        # 2. If they exist, version >= that release
+        # 3. Fall back to checking the application bundle version
+        project = self._resolve.GetProjectManager().GetCurrentProject()
+        if project is None:
+            # No project open — use bundle detection
+            return self._detect_from_bundle()
+
+        timeline = project.GetCurrentTimeline()
+        if timeline and hasattr(timeline, 'ExportCurrentFrameAsStill'):
+            return (19, 0)
+        if timeline and hasattr(timeline, 'GetCurrentClipThumbnailImage'):
+            return (18, 6)
+        if hasattr(self._resolve.GetProjectManager(), 'GetRootFolder'):
+            return (18, 5)
+        return (18, 0)  # Baseline
+
+    def _detect_studio(self) -> bool:
+        """Detect whether Resolve Studio is installed."""
+        # Try a Studio-only method
+        try:
+            project = self._resolve.GetProjectManager().GetCurrentProject()
+            if project:
+                timeline = project.GetCurrentTimeline()
+                if timeline:
+                    # GrabStill is Studio-only
+                    result = timeline.GrabStill()
+                    return result is not None
+        except Exception:
+            pass
+        return False
+
+    def get_root_folder(self):
+        """GetRootFolder() — available 18.5+, fallback for earlier."""
+        if self._version >= (18, 5):
+            return self._resolve.GetProjectManager().GetCurrentProject() \
+                       .GetMediaPool().GetRootFolder()
+        else:
+            # Workaround: navigate to root by iterating SetCurrentFolder
+            pool = self._resolve.GetProjectManager().GetCurrentProject().GetMediaPool()
+            # No reliable way to get root in 18.0 — return current folder
+            return pool.GetCurrentFolder()
+
+    def get_clip_property(self, item, key: str):
+        """GetProperty/SetProperty — available 18.5+."""
+        if self._version >= (18, 5):
+            return item.GetProperty(key)
+        else:
+            # Pre-18.5: no GetProperty. Return None for unsupported properties.
+            return None
+
+    def import_timeline(self, path: str):
+        """ImportTimelineFromFile — available 18.1+."""
+        if self._version >= (18, 1):
+            pool = self._resolve.GetProjectManager().GetCurrentProject().GetMediaPool()
+            return pool.ImportTimelineFromFile(path)
+        else:
+            raise UnsupportedVersionError(
+                f"Timeline import requires Resolve 18.1+. Detected: {self._version}"
+            )
+
+    @property
+    def capabilities(self) -> dict[str, bool]:
+        """Returns a capability map for the current version."""
+        return {
+            "import_timeline": self._version >= (18, 1),
+            "root_folder": self._version >= (18, 5),
+            "clip_properties": self._version >= (18, 5),
+            "clip_color": self._version >= (18, 6),
+            "thumbnail": self._version >= (18, 6),
+            "frame_export": self._version >= (19, 0),
+            "generator_insert": self._version >= (19, 0),
+            "title_insert": self._version >= (19, 0),
+            "fusion_comp": self._version >= (18, 5) and self._is_studio,
+            "grade_import": self._is_studio,
+            "still_grab": self._version >= (19, 0) and self._is_studio,
+        }
+```
+
+### Known Bugs by Version
+
+```python
+RESOLVE_KNOWN_BUGS = {
+    (18, 0): [
+        "GetItemListInTrack() returns empty list for audio tracks on M1 Macs",
+        "AddMarker() silently fails if frameId is negative",
+        "ImportMedia() hangs on files with spaces in path on Windows",
+    ],
+    (18, 1): [
+        "ImportTimelineFromFile() rejects FCPXML with DTD declaration on Windows",
+        "DeleteMarkerByCustomData() deletes all markers if customData is empty string",
+    ],
+    (18, 5): [
+        "GetProperty('Speed') returns string '1.0' instead of float 1.0",
+        "SetProperty('Pan') has no effect — Fairlight pan not writable via scripting",
+        "GetRootFolder() returns None if no project is currently open",
+    ],
+    (18, 6): [
+        "GetCurrentClipThumbnailImage() returns JPEG bytes but documentation says PNG",
+        "SetClipColor('') clears color but GetClipColor() returns 'Default' not ''",
+    ],
+    (19, 0): [
+        "InsertTitleIntoTimeline() ignores the current playhead position on first call",
+        "ExportCurrentFrameAsStill() always exports PNG regardless of file extension",
+        "GrabStill() crashes Resolve if called during render (Studio only)",
+    ],
+    (19, 1): [
+        "GrabAllStills() duration parameter is in frames, not seconds, "
+        "despite documentation saying seconds",
+    ],
+}
+```
+
+### Handling Pre-Release/Beta Versions
+
+Resolve beta versions are identified by a build number suffix (e.g., `19.1.0b3`). The plugin treats beta versions as the corresponding release version but logs a warning and disables features that are known to be unstable in beta builds.
+
+```python
+def parse_resolve_version(version_string: str) -> tuple[int, int, bool]:
+    """Parse version string like '19.1.0b3' into (19, 1, is_beta=True)."""
+    import re
+    match = re.match(r'(\d+)\.(\d+)\.?\d*\s*(b\d+)?', version_string)
+    if not match:
+        return (18, 0, False)  # Conservative fallback
+    major = int(match.group(1))
+    minor = int(match.group(2))
+    is_beta = match.group(3) is not None
+    return (major, minor, is_beta)
+```
+
+---
+
+## Improvement 7: Performance — GPU Acceleration Strategy
+
+### Operations Benefiting from GPU Acceleration
+
+Not all operations benefit equally from GPU offloading. The following analysis identifies which pipeline stages gain meaningful speedup, which are memory-bound rather than compute-bound, and which must remain CPU-only due to API constraints.
+
+```python
+@dataclass
+class GPUAccelerableOperation:
+    operation: str
+    cpu_baseline: str            # Time for typical workload on CPU
+    gpu_expected: str            # Expected time with GPU acceleration
+    speedup_factor: str          # Expected improvement
+    memory_requirement: str      # VRAM needed
+    framework: str               # Metal, CUDA, VideoToolbox, etc.
+    priority: str                # P0 = must-have, P1 = should-have, P2 = nice-to-have
+
+GPU_OPERATIONS = [
+    GPUAccelerableOperation(
+        operation="Video decode (analysis preprocessing)",
+        cpu_baseline="~2x realtime for 1080p H.264",
+        gpu_expected="~10x realtime via hardware decoder",
+        speedup_factor="5x",
+        memory_requirement="~200 MB",
+        framework="VideoToolbox (macOS), NVDEC (NVIDIA)",
+        priority="P0",
+    ),
+    GPUAccelerableOperation(
+        operation="Thumbnail generation (batch)",
+        cpu_baseline="~100ms per frame (ffmpeg software decode)",
+        gpu_expected="~20ms per frame (hardware decode + resize)",
+        speedup_factor="5x",
+        memory_requirement="~100 MB",
+        framework="VideoToolbox + vImage / Metal Performance Shaders",
+        priority="P0",
+    ),
+    GPUAccelerableOperation(
+        operation="Waveform rendering (audio visualization)",
+        cpu_baseline="~500ms per minute of audio",
+        gpu_expected="~50ms per minute (parallel sample reduction)",
+        speedup_factor="10x",
+        memory_requirement="~50 MB",
+        framework="Metal compute shaders",
+        priority="P1",
+    ),
+    GPUAccelerableOperation(
+        operation="Color analysis (RGB adaptive keyframes)",
+        cpu_baseline="~2s per minute of video",
+        gpu_expected="~200ms per minute (parallel pixel histogramming)",
+        speedup_factor="10x",
+        memory_requirement="~300 MB",
+        framework="Metal Performance Shaders / Compute",
+        priority="P1",
+    ),
+    GPUAccelerableOperation(
+        operation="Luma analysis (brightness keyframes)",
+        cpu_baseline="~1.5s per minute of video",
+        gpu_expected="~150ms per minute",
+        speedup_factor="10x",
+        memory_requirement="~200 MB",
+        framework="Metal Performance Shaders",
+        priority="P1",
+    ),
+    GPUAccelerableOperation(
+        operation="Sequence render (final export compositing)",
+        cpu_baseline="~0.5x realtime for 1080p",
+        gpu_expected="~3x realtime for 1080p",
+        speedup_factor="6x",
+        memory_requirement="~500 MB - 2 GB",
+        framework="Metal (compositing) + VideoToolbox (encode)",
+        priority="P0",
+    ),
+    GPUAccelerableOperation(
+        operation="AI inference (local models — Whisper, LLaVA)",
+        cpu_baseline="~5x realtime for Whisper base",
+        gpu_expected="~20x realtime on Apple Silicon GPU",
+        speedup_factor="4x",
+        memory_requirement="~1-4 GB",
+        framework="Core ML / Metal Performance Shaders",
+        priority="P2",
+    ),
+    GPUAccelerableOperation(
+        operation="Frame differencing (scene detection)",
+        cpu_baseline="~3s per minute",
+        gpu_expected="~300ms per minute",
+        speedup_factor="10x",
+        memory_requirement="~200 MB",
+        framework="Metal compute shaders",
+        priority="P2",
+    ),
+]
+```
+
+### Framework Selection by Platform
+
+| Framework | Platform | Strengths | Weaknesses | Used For |
+|---|---|---|---|---|
+| Metal | macOS (Apple Silicon + AMD) | Native, lowest overhead, best for FCP integration, unified memory on Apple Silicon | macOS only, no Windows | Compositing, color analysis, waveform rendering, local ML |
+| VideoToolbox | macOS | Hardware H.264/H.265/ProRes decode/encode, zero-copy with Metal | macOS only, limited codec control | Video decode during analysis, thumbnail generation, encode during render |
+| Core ML | macOS | Optimized for Apple Neural Engine + GPU, model format conversion | macOS only, limited model support | Local Whisper, local image understanding |
+| CUDA | Windows/Linux (NVIDIA) | Highest performance for ML, mature ecosystem | NVIDIA only, large runtime | ML inference on Windows, Resolve GPU ecosystem compatibility |
+| OpenCL | Cross-platform | Widest hardware support | Performance lags Metal/CUDA, deprecated on macOS | Fallback for non-Apple-Silicon Macs, Windows AMD GPUs |
+
+**Decision: Metal-first, VideoToolbox for media codec operations, CPU fallback for all paths.**
+
+The plugin targets macOS as the primary platform (FCP is macOS-only, Premiere and Resolve are cross-platform but the agent backend runs on the user's machine). Metal provides the best integration with Apple Silicon's unified memory architecture and avoids the overhead of copying data between CPU and GPU memory pools.
+
+### GPU Capability Detection
+
+```python
+@dataclass
+class GPUCapability:
+    name: str
+    vendor: str                    # "Apple", "AMD", "NVIDIA", "Intel"
+    vram_mb: int                   # 0 for unified memory (Apple Silicon)
+    unified_memory: bool           # True for Apple Silicon
+    metal_family: str | None       # "Apple8", "Common3", etc.
+    metal_supported: bool
+    videotoolbox_supported: bool
+    coreml_supported: bool
+    compute_units: int | None      # Apple Silicon GPU cores
+    neural_engine_cores: int | None
+
+def detect_gpu() -> GPUCapability:
+    """Detect GPU capabilities using system_profiler on macOS."""
+    import subprocess, json
+    result = subprocess.run(
+        ["system_profiler", "SPDisplaysDataType", "-json"],
+        capture_output=True, text=True
+    )
+    data = json.loads(result.stdout)
+    display_info = data["SPDisplaysDataType"][0]
+
+    # Determine if Apple Silicon (unified memory)
+    chip_result = subprocess.run(
+        ["sysctl", "-n", "machdep.cpu.brand_string"],
+        capture_output=True, text=True
+    )
+    is_apple_silicon = "Apple" in chip_result.stdout
+
+    return GPUCapability(
+        name=display_info.get("sppci_model", "Unknown"),
+        vendor="Apple" if is_apple_silicon else display_info.get("sppci_vendor", ""),
+        vram_mb=0 if is_apple_silicon else parse_vram(display_info.get("sppci_vram", "0")),
+        unified_memory=is_apple_silicon,
+        metal_family=display_info.get("sppci_metal_family"),
+        metal_supported="sppci_metal_support" in display_info,
+        videotoolbox_supported=True,  # All modern macOS GPUs
+        coreml_supported=is_apple_silicon,
+        compute_units=get_gpu_core_count() if is_apple_silicon else None,
+        neural_engine_cores=get_neural_engine_cores() if is_apple_silicon else None,
+    )
+```
+
+### Memory Management for GPU Buffers
+
+On Apple Silicon with unified memory, GPU and CPU share the same physical memory. Buffer allocation must be coordinated to avoid pressuring the system, especially when the NLE is also using the GPU heavily.
+
+```python
+@dataclass
+class GPUMemoryBudget:
+    """Adaptive memory budget that respects concurrent NLE GPU usage."""
+    total_system_memory_mb: int
+    gpu_memory_limit_mb: int        # Self-imposed limit for our operations
+    current_allocation_mb: int = 0
+
+    @classmethod
+    def create(cls, gpu: GPUCapability) -> 'GPUMemoryBudget':
+        if gpu.unified_memory:
+            # Apple Silicon: share system RAM with GPU
+            import os
+            total = os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES') // (1024*1024)
+            # Budget: 10% of system RAM for our GPU work, max 2 GB
+            # This leaves headroom for the NLE's GPU usage
+            limit = min(total * 10 // 100, 2048)
+        else:
+            # Discrete GPU: use up to 25% of VRAM
+            limit = min(gpu.vram_mb * 25 // 100, 2048)
+        return cls(total_system_memory_mb=total if gpu.unified_memory else gpu.vram_mb,
+                   gpu_memory_limit_mb=limit)
+
+    def can_allocate(self, size_mb: int) -> bool:
+        return (self.current_allocation_mb + size_mb) <= self.gpu_memory_limit_mb
+
+    def allocate(self, size_mb: int) -> bool:
+        if not self.can_allocate(size_mb):
+            return False
+        self.current_allocation_mb += size_mb
+        return True
+
+    def release(self, size_mb: int):
+        self.current_allocation_mb = max(0, self.current_allocation_mb - size_mb)
+```
+
+### Batch Sizing Based on VRAM
+
+```python
+def calculate_batch_size(operation: str, gpu: GPUCapability,
+                         budget: GPUMemoryBudget) -> int:
+    """Determine how many items to process per GPU batch."""
+    # Per-item memory estimates (MB)
+    MEMORY_PER_ITEM = {
+        "thumbnail_1080p": 8,         # 1920x1080x4 bytes = ~8 MB
+        "thumbnail_4k": 32,           # 3840x2160x4 bytes = ~32 MB
+        "color_histogram_frame": 12,  # Frame + histogram buffers
+        "waveform_segment": 2,        # Audio samples + output buffer
+        "compose_layer": 16,          # Per-layer compositing buffer
+    }
+    per_item = MEMORY_PER_ITEM.get(operation, 16)
+    available = budget.gpu_memory_limit_mb - budget.current_allocation_mb
+    batch = max(1, available // per_item)
+    return min(batch, 64)  # Cap at 64 to avoid command buffer overhead
+
+```
+
+### NLE GPU Coexistence
+
+When the plugin runs inside an NLE that is also using the GPU, contention can cause dropped frames in playback or slow plugin operations. The strategy is cooperative: detect NLE GPU activity and throttle plugin GPU work.
+
+```python
+@dataclass
+class NLEGPUCoexistenceStrategy:
+    nle: str
+    detection_method: str
+    throttle_behavior: str
+
+NLE_GPU_STRATEGIES = [
+    NLEGPUCoexistenceStrategy(
+        nle="Premiere Pro",
+        detection_method="Monitor Mercury Playback Engine GPU mode via project settings. "
+                         "If GPU acceleration is enabled, reduce plugin GPU batch sizes by 50%.",
+        throttle_behavior="Defer GPU-intensive analysis to moments when the timeline is idle "
+                          "(no active playback). Detect playback state via UXP event subscription.",
+    ),
+    NLEGPUCoexistenceStrategy(
+        nle="DaVinci Resolve",
+        detection_method="Resolve uses GPU aggressively for real-time color grading. "
+                         "Check if the user is on the Color page via scripting API. "
+                         "If on Color page, suspend all plugin GPU operations.",
+        throttle_behavior="Queue GPU work and process during Edit/Deliver page activity only. "
+                          "Resolve's GPU usage is lower on the Edit page.",
+    ),
+    NLEGPUCoexistenceStrategy(
+        nle="Final Cut Pro",
+        detection_method="FCP uses Metal extensively for timeline rendering. The Workflow "
+                         "Extension runs in a separate process with its own Metal device. "
+                         "Use MTLDevice.recommendedMaxWorkingSetSize to cap allocations.",
+        throttle_behavior="The extension's Metal device is separate from FCP's. Limit "
+                          "to 512 MB working set. Use MTLDevice.currentAllocatedSize "
+                          "for monitoring.",
+    ),
+]
+```
+
+---
+
+## Improvement 8: Distribution — Auto-Update Deep-Dive
+
+### Update Channel Architecture
+
+```python
+@dataclass
+class UpdateChannel:
+    name: str
+    stability: str
+    audience: str
+    update_frequency: str
+    rollback_enabled: bool
+    telemetry_level: str
+
+UPDATE_CHANNELS = [
+    UpdateChannel(
+        name="stable",
+        stability="Release-quality, fully tested",
+        audience="All users (default)",
+        update_frequency="Every 2-4 weeks",
+        rollback_enabled=True,
+        telemetry_level="Errors only (opt-in)",
+    ),
+    UpdateChannel(
+        name="beta",
+        stability="Feature-complete, undergoing final testing",
+        audience="Users who opt-in via Settings > Updates > Beta Channel",
+        update_frequency="Weekly",
+        rollback_enabled=True,
+        telemetry_level="Errors + feature usage (opt-in)",
+    ),
+    UpdateChannel(
+        name="nightly",
+        stability="Latest development build, may have known issues",
+        audience="Internal team + external testers with access code",
+        update_frequency="Daily (automated from main branch CI)",
+        rollback_enabled=True,
+        telemetry_level="Full diagnostic (required for access)",
+    ),
+]
+```
+
+### Update Discovery
+
+```python
+@dataclass
+class UpdateDiscoveryConfig:
+    poll_interval_seconds: int = 86400   # 24 hours for stable
+    poll_interval_beta: int = 14400      # 4 hours for beta
+    poll_interval_nightly: int = 3600    # 1 hour for nightly
+    push_via_websocket: bool = True      # Backend can notify plugin of available update
+    check_on_launch: bool = True         # Check immediately on backend startup
+    check_url: str = "https://updates.wideframe.com/api/v1/check"
+    # Request payload: {"channel": "stable", "current_version": "2.3.1",
+    #                   "platform": "darwin-arm64", "nle": "premiere"}
+    # Response: {"available": true, "version": "2.4.0",
+    #            "release_notes_url": "...", "download_url": "...",
+    #            "sha256": "...", "signature": "...", "size_bytes": 45000000,
+    #            "min_os_version": "13.0", "required": false,
+    #            "delta_from": {"2.3.1": {"url": "...", "size_bytes": 8000000}}}
+```
+
+### Update Packaging
+
+**Full downloads** are complete installer packages. **Differential (delta) updates** contain only changed files, reducing download size by 70-90%.
+
+```python
+@dataclass
+class UpdatePackage:
+    version: str
+    channel: str
+    platform: str                 # "darwin-arm64", "darwin-x86_64", "win-x64"
+    full_size_bytes: int
+    delta_from: dict[str, int]    # {previous_version: delta_size_bytes}
+    sha256_full: str
+    sha256_delta: dict[str, str]
+    signature: str                # Ed25519 signature of the package
+    signed_by: str                # "Wideframe Inc." — verified against pinned public key
+    min_os_version: str
+    release_notes: str
+    breaking_changes: list[str]
+    required: bool                # Force update (security patches)
+
+@dataclass
+class DeltaUpdateManifest:
+    """Manifest for a differential update — lists files to add, modify, delete."""
+    from_version: str
+    to_version: str
+    files_added: list[dict]       # [{"path": "backend/lib/new.py", "sha256": "..."}]
+    files_modified: list[dict]    # [{"path": "backend/main.py", "sha256": "...",
+                                  #   "patch_type": "bsdiff"}]
+    files_deleted: list[str]      # ["backend/lib/old.py"]
+    post_update_script: str | None  # Migration script to run after file patching
+```
+
+### Update Installation — Per-Component Strategy
+
+The system has three updatable components with different update mechanisms:
+
+**Backend server:**
+
+```python
+@dataclass
+class BackendUpdateStrategy:
+    can_hot_reload: bool = False      # Backend requires restart for code changes
+    graceful_shutdown_timeout_s: int = 10
+    state_preservation: str = "Conversation history persisted to disk before shutdown"
+    migration_on_restart: str = "Database migrations run automatically on next launch"
+
+    # Installation steps:
+    # 1. Download new backend package to temp directory
+    # 2. Verify SHA-256 and Ed25519 signature
+    # 3. Signal current backend to save state and shut down (SIGTERM)
+    # 4. Wait for graceful shutdown (up to 10s)
+    # 5. Replace backend directory contents (atomic rename of parent dir)
+    # 6. Start new backend version
+    # 7. Plugin reconnects via WebSocket (automatic, handled by reconnect logic)
+    # 8. Backend runs database migrations if needed
+    # Total downtime: 5-15 seconds
+```
+
+**Plugin UI (per-NLE):**
+
+| NLE | Update Mechanism | Requires NLE Restart | User Experience |
+|---|---|---|---|
+| Premiere Pro (UXP) | Replace plugin files in Extensions directory. UXP panels hot-reload when the panel is closed and reopened, but NOT during active use. | Close and reopen panel (not full NLE restart) | Plugin shows "Update available" banner. User closes panel, update applies, user reopens panel. |
+| DaVinci Resolve (Python) | Replace Python module files in Scripts directory. Resolve does not watch for script changes. | Restart Resolve to pick up new scripts | Plugin shows "Update available — restart Resolve to apply." |
+| Final Cut Pro (App Extension) | App Store handles updates. Direct-distribution uses Sparkle. Extension is embedded in host app — updating the app updates the extension. | Restart FCP to load new extension | Standard App Store update flow. Or: host app shows update badge, user clicks "Update", host app downloads and restarts. |
+
+### Rollback on Failure
+
+```python
+@dataclass
+class RollbackStrategy:
+    backup_location: str = "~/Library/Application Support/Wideframe/backups/"
+    max_backups: int = 3           # Keep last 3 versions for rollback
+    auto_rollback_triggers: list[str] = None
+
+    def __post_init__(self):
+        if self.auto_rollback_triggers is None:
+            self.auto_rollback_triggers = [
+                "Backend fails to start within 30 seconds after update",
+                "Backend crashes 3 times within 5 minutes of update",
+                "Plugin cannot establish WebSocket connection after update",
+                "Database migration fails (backend exits with code 2)",
+            ]
+
+    # Rollback steps:
+    # 1. Detect failure condition (crash loop, connection failure, migration error)
+    # 2. Log failure reason to rollback_log.json
+    # 3. Stop the failed backend
+    # 4. Restore previous version from backup (atomic directory rename)
+    # 5. Start restored backend
+    # 6. Plugin reconnects
+    # 7. Show user notification: "Update to vX.Y.Z failed. Rolled back to vA.B.C.
+    #    Error: [reason]. Contact support if this persists."
+    # 8. Mark the failed version as "blocked" — do not auto-update to it again
+    #    until a newer version is available
+```
+
+### Code Signing and Notarization (macOS)
+
+```python
+@dataclass
+class CodeSigningRequirements:
+    component: str
+    signing_identity: str
+    notarization_required: bool
+    hardened_runtime: bool
+    entitlements: list[str]
+    gatekeeper_behavior: str
+
+SIGNING_REQUIREMENTS = [
+    CodeSigningRequirements(
+        component="Backend server (bundled Python + dependencies)",
+        signing_identity="Developer ID Application: Wideframe Inc. (TEAMID)",
+        notarization_required=True,
+        hardened_runtime=True,
+        entitlements=["com.apple.security.cs.allow-unsigned-executable-memory",
+                      "com.apple.security.network.client",
+                      "com.apple.security.network.server"],
+        gatekeeper_behavior="Passes Gatekeeper on first launch. Without notarization: "
+                            "user sees 'cannot be opened because developer cannot be verified' "
+                            "and must go to System Settings > Privacy to allow.",
+    ),
+    CodeSigningRequirements(
+        component="UXP Plugin (Premiere)",
+        signing_identity="Adobe Exchange code signing certificate",
+        notarization_required=False,  # Adobe handles distribution
+        hardened_runtime=False,       # Runs inside Premiere's process
+        entitlements=[],
+        gatekeeper_behavior="N/A — loaded by Premiere, not Gatekeeper-checked independently.",
+    ),
+    CodeSigningRequirements(
+        component="FCP Workflow Extension (App Store)",
+        signing_identity="Apple Distribution: Wideframe Inc. (TEAMID)",
+        notarization_required=False,  # App Store review replaces notarization
+        hardened_runtime=True,
+        entitlements=["com.apple.security.app-sandbox",
+                      "com.apple.security.network.client",
+                      "com.apple.security.files.bookmarks.app-scope"],
+        gatekeeper_behavior="App Store apps are trusted by Gatekeeper automatically.",
+    ),
+    CodeSigningRequirements(
+        component="FCP Workflow Extension (direct distribution)",
+        signing_identity="Developer ID Application: Wideframe Inc. (TEAMID)",
+        notarization_required=True,
+        hardened_runtime=True,
+        entitlements=["com.apple.security.app-sandbox",
+                      "com.apple.security.network.client",
+                      "com.apple.security.files.bookmarks.app-scope"],
+        gatekeeper_behavior="Passes Gatekeeper with notarization ticket stapled to the app.",
+    ),
+    CodeSigningRequirements(
+        component="Bundled binaries (ffmpeg, ffprobe, jq, yt-dlp)",
+        signing_identity="Developer ID Application: Wideframe Inc. (TEAMID)",
+        notarization_required=True,
+        hardened_runtime=True,
+        entitlements=["com.apple.security.cs.allow-unsigned-executable-memory"],
+        gatekeeper_behavior="Must be individually signed and part of the notarized bundle. "
+                            "Unsigned binaries inside a signed app will be rejected by "
+                            "Gatekeeper on macOS 14+.",
+    ),
+]
+```
+
+### User Notification UX
+
+```
+Update available: v2.4.0
++--------------------------------------------------+
+| New version available                      [x]   |
+|                                                  |
+| v2.4.0 — What's new:                            |
+| - FCPXML multicam compound clip support          |
+| - Faster analysis (2x on Apple Silicon)          |
+| - 12 bug fixes                                   |
+|                                                  |
+| [Update Now]  [Remind Me Later]  [Release Notes] |
++--------------------------------------------------+
+```
+
+- "Update Now" downloads and applies in the background, then prompts to restart the affected component.
+- "Remind Me Later" snoozes the notification for 24 hours.
+- A small badge (blue dot) persists on the Settings icon in the sidebar until the update is applied or dismissed.
+- Required (security) updates show a red banner and cannot be dismissed — only snoozed for 4 hours.
+
+---
+
+## Improvement 9: Offline Mode — Local ML Models Roadmap
+
+### Current Cloud Dependency Map
+
+Every AI-powered feature currently requires a cloud API call. This section maps each capability to its cloud dependency, evaluates local alternatives, and defines the migration path.
+
+```python
+@dataclass
+class CloudDependency:
+    capability: str
+    current_provider: str
+    cloud_api: str
+    latency_typical: str
+    cost_per_unit: str
+    local_alternative: str | None
+    local_quality_vs_cloud: str        # "comparable", "slightly worse", "much worse"
+    local_model: str | None
+    local_hw_requirements: str | None
+    migration_priority: str            # P0 = immediate value, P1 = high value, P2 = future
+
+CLOUD_DEPENDENCIES = [
+    CloudDependency(
+        capability="Speech transcription",
+        current_provider="AssemblyAI / Gemini",
+        cloud_api="AssemblyAI v2, Gemini 2.5 Pro",
+        latency_typical="30-60s for 10 min audio",
+        cost_per_unit="$0.01/min (AssemblyAI), usage-based (Gemini)",
+        local_alternative="OpenAI Whisper (open-source)",
+        local_quality_vs_cloud="Comparable for English; slightly worse for non-English",
+        local_model="whisper-large-v3 (1.5 GB), whisper-medium (769 MB)",
+        local_hw_requirements="M1+ with 8 GB RAM (medium), 16 GB (large-v3)",
+        migration_priority="P0",
+    ),
+    CloudDependency(
+        capability="Media content analysis (visual understanding)",
+        current_provider="Google Gemini",
+        cloud_api="Gemini 2.5 Pro (multimodal)",
+        latency_typical="15-45s per clip (varies with duration)",
+        cost_per_unit="Usage-based (token pricing)",
+        local_alternative="Moondream 2B / LLaVA 7B",
+        local_quality_vs_cloud="Much worse — cloud models understand complex scenes, "
+                               "narrative, and editorial quality; local models identify objects",
+        local_model="moondream-2b-fp16 (4 GB), llava-v1.6-7b-q4 (4 GB)",
+        local_hw_requirements="M1+ with 16 GB RAM minimum",
+        migration_priority="P2",
+    ),
+    CloudDependency(
+        capability="LLM reasoning (agent chat, editing decisions)",
+        current_provider="Anthropic Claude",
+        cloud_api="Claude Opus 4",
+        latency_typical="200ms first token, 2-10s full response",
+        cost_per_unit="$15/M input tokens, $75/M output tokens",
+        local_alternative="Llama 3.1 8B / Mistral 7B (quantized)",
+        local_quality_vs_cloud="Much worse — local models lack the reasoning depth for "
+                               "complex editing decisions, multi-step planning, and "
+                               "nuanced creative judgment",
+        local_model="llama-3.1-8b-q4_K_M (4.7 GB), mistral-7b-instruct-q4 (4.1 GB)",
+        local_hw_requirements="M1 Pro+ with 32 GB RAM for usable quality",
+        migration_priority="P2",
+    ),
+    CloudDependency(
+        capability="Image generation",
+        current_provider="OpenAI (DALL-E 3) / Nano Banana",
+        cloud_api="gpt-image-2, Nano Banana 2",
+        latency_typical="5-15s per image",
+        cost_per_unit="$0.04-0.08 per image",
+        local_alternative="Stable Diffusion XL",
+        local_quality_vs_cloud="Comparable for simple images; worse for text-in-image "
+                               "and photorealistic content",
+        local_model="stable-diffusion-xl-base-1.0 (6.5 GB)",
+        local_hw_requirements="M1+ with 16 GB RAM, generation takes 15-45s on M1",
+        migration_priority="P1",
+    ),
+    CloudDependency(
+        capability="Video generation",
+        current_provider="Google Veo / OpenAI Sora",
+        cloud_api="Veo 3.1, Sora 2",
+        latency_typical="30-120s per clip",
+        cost_per_unit="$0.10-0.50 per generation",
+        local_alternative=None,
+        local_quality_vs_cloud="N/A — no viable local video generation models at "
+                               "production quality",
+        local_model=None,
+        local_hw_requirements=None,
+        migration_priority="N/A",
+    ),
+    CloudDependency(
+        capability="Voiceover generation (TTS)",
+        current_provider="ElevenLabs",
+        cloud_api="ElevenLabs TTS v2",
+        latency_typical="2-5s per sentence",
+        cost_per_unit="$0.18/1K characters",
+        local_alternative="Piper TTS / Coqui XTTS",
+        local_quality_vs_cloud="Worse — less natural prosody, fewer voice options, "
+                               "no voice cloning at comparable quality",
+        local_model="piper-en_US-lessac-medium (75 MB), xtts-v2 (1.8 GB)",
+        local_hw_requirements="Any modern Mac (Piper), M1+ with 8 GB (XTTS)",
+        migration_priority="P2",
+    ),
+    CloudDependency(
+        capability="Music generation",
+        current_provider="ElevenLabs",
+        cloud_api="ElevenLabs Music API",
+        latency_typical="15-30s per track",
+        cost_per_unit="Usage-based",
+        local_alternative="MusicGen (Meta)",
+        local_quality_vs_cloud="Slightly worse — shorter outputs, less stylistic control",
+        local_model="musicgen-medium (3.3 GB)",
+        local_hw_requirements="M1+ with 16 GB RAM",
+        migration_priority="P2",
+    ),
+]
+```
+
+### Local Model Management System
+
+```python
+@dataclass
+class LocalModel:
+    model_id: str                  # "whisper-large-v3"
+    display_name: str              # "Whisper Large v3 (Transcription)"
+    category: str                  # "transcription", "vision", "text", "image_gen"
+    size_bytes: int                # On-disk size
+    format: str                    # "coreml", "gguf", "safetensors"
+    min_ram_mb: int                # Minimum RAM to load
+    min_apple_silicon: str | None  # "M1", "M1 Pro", "M2", None (any)
+    download_url: str
+    sha256: str
+    license: str                   # "MIT", "Apache-2.0", "Llama 3.1 Community"
+    quality_tier: str              # "production", "acceptable", "experimental"
+
+@dataclass
+class ModelManager:
+    models_dir: str = "~/Library/Application Support/Wideframe/models/"
+    max_disk_usage_gb: float = 20.0
+    loaded_models: dict = None     # {model_id: loaded_instance}
+
+    # Model lifecycle:
+    # 1. User enables "Offline Transcription" in Settings
+    # 2. ModelManager checks disk space and hardware compatibility
+    # 3. Downloads model to models_dir with progress bar in UI
+    # 4. Verifies SHA-256 checksum
+    # 5. Converts to Core ML format if needed (one-time, cached)
+    # 6. Model available for use; cloud API remains primary, local is fallback
+    #
+    # Model loading:
+    # - Models are loaded into memory on first use, not at startup
+    # - Unloaded after 5 minutes of inactivity to free RAM
+    # - Only one large model (>4 GB) loaded at a time
+    # - Loading takes 2-10 seconds depending on model size
+
+    def available_models(self) -> list[LocalModel]:
+        """List models compatible with this hardware."""
+        gpu = detect_gpu()
+        ram_mb = get_total_ram_mb()
+        return [m for m in ALL_MODELS
+                if m.min_ram_mb <= ram_mb
+                and (m.min_apple_silicon is None
+                     or meets_silicon_requirement(gpu, m.min_apple_silicon))]
+```
+
+### Hardware Requirements by Model
+
+| Model | Size | Min RAM | Min Chip | Load Time | Inference Speed | Quality |
+|---|---|---|---|---|---|---|
+| whisper-base.en | 141 MB | 4 GB | Any Intel/M1 | <1s | 30x realtime | Acceptable for English |
+| whisper-medium | 769 MB | 8 GB | M1 | 2s | 10x realtime | Good |
+| whisper-large-v3 | 1.5 GB | 16 GB | M1 | 4s | 5x realtime | Production (English) |
+| moondream-2b | 4 GB | 8 GB | M1 | 3s | 2s per image | Basic object recognition |
+| llava-v1.6-7b-q4 | 4 GB | 16 GB | M1 Pro | 5s | 15 tok/s | Scene description |
+| llama-3.1-8b-q4 | 4.7 GB | 16 GB | M1 Pro | 6s | 20 tok/s | Simple editing chat |
+| sdxl-turbo | 6.5 GB | 16 GB | M1 | 8s | 15-45s per image | Good for thumbnails |
+| musicgen-medium | 3.3 GB | 16 GB | M1 Pro | 5s | ~1x realtime | Acceptable |
+| piper-en-lessac | 75 MB | 2 GB | Any | <1s | 100x realtime | Robotic but intelligible |
+
+### Hybrid Mode Architecture
+
+The default operating mode is hybrid: use cloud APIs for quality and capability, fall back to local models when cloud is unavailable or when the user prefers privacy.
+
+```python
+@dataclass
+class HybridModeConfig:
+    """Configuration for cloud/local model routing."""
+    transcription: str = "cloud_primary"   # "cloud_primary", "local_primary", "local_only"
+    analysis: str = "cloud_only"           # Vision models are too weak locally
+    chat: str = "cloud_only"               # Local LLMs cannot handle editing decisions
+    image_gen: str = "cloud_primary"
+    tts: str = "cloud_primary"
+
+    # Automatic fallback behavior:
+    # - If cloud API returns error (timeout, 500, rate limit):
+    #   1. If local model is downloaded and loaded: use it, show indicator
+    #   2. If local model is downloaded but not loaded: load it (2-10s), then use
+    #   3. If local model is not downloaded: show error, offer to download
+    # - If user sets "local_only": never call cloud API for that capability
+    # - If user sets "cloud_primary": try cloud first, fall back to local
+    # - If user sets "local_primary": try local first, use cloud if local fails
+
+class ModelRouter:
+    """Routes inference requests to cloud or local based on configuration."""
+
+    def __init__(self, config: HybridModeConfig, model_manager: ModelManager):
+        self.config = config
+        self.models = model_manager
+
+    async def transcribe(self, audio_path: str, **kwargs) -> dict:
+        mode = self.config.transcription
+        if mode == "local_only":
+            return await self._transcribe_local(audio_path, **kwargs)
+        elif mode == "local_primary":
+            try:
+                return await self._transcribe_local(audio_path, **kwargs)
+            except ModelNotAvailableError:
+                return await self._transcribe_cloud(audio_path, **kwargs)
+        else:  # cloud_primary
+            try:
+                return await self._transcribe_cloud(audio_path, **kwargs)
+            except CloudAPIError:
+                return await self._transcribe_local(audio_path, **kwargs)
+```
+
+### Quality Comparison: Cloud vs Local
+
+| Capability | Cloud Quality | Local Quality | Gap Analysis |
+|---|---|---|---|
+| English transcription | WER 3-5% (AssemblyAI) | WER 5-8% (Whisper large-v3) | Acceptable for most workflows. Speaker diarization is weaker locally. |
+| Non-English transcription | WER 5-10% (depends on language) | WER 10-20% (Whisper struggles with low-resource languages) | Significant gap for non-European languages. Cloud recommended. |
+| Content analysis | Understands narrative, identifies editorial quality, detects emotion | Identifies objects, counts people, basic scene description | Local is not a replacement — it is a basic fallback for "what is in this frame." |
+| Chat/reasoning | Complex multi-step editing plans, nuanced creative judgment | Simple Q&A, basic sequence operations, no creative judgment | Local LLMs cannot replace cloud for the core agent experience. |
+| Image generation | Photorealistic, accurate text, complex compositions | Good for simple graphics, struggles with text and faces | Local SDXL is viable for thumbnails and backgrounds, not for hero images. |
+
+### Privacy Mode
+
+For users who cannot send any data to cloud APIs (enterprise, government, medical content), a strict "Privacy Mode" disables all cloud API calls and uses only local models. The UI clearly communicates what is and is not available.
+
+```python
+@dataclass
+class PrivacyModeCapabilities:
+    """What works in full offline/privacy mode."""
+    available: list[str] = None
+    unavailable: list[str] = None
+
+    def __post_init__(self):
+        self.available = [
+            "Transcription (local Whisper — English-optimized)",
+            "Sequence building and editing (all operations)",
+            "Workspace management",
+            "NLE export (.prproj, FCPXML)",
+            "Media metadata extraction",
+            "Audio analysis (LUFS, peaks, waveforms)",
+            "Basic content description (local vision model)",
+        ]
+        self.unavailable = [
+            "AI chat (requires cloud LLM)",
+            "Detailed content analysis (requires cloud vision)",
+            "Image generation (requires cloud or large local model)",
+            "Video generation",
+            "Voiceover generation",
+            "Music generation",
+            "Cloud storage integrations",
+        ]
+```
+
+---
+
+## Improvement 10: Abstract Timeline Model — Keyframe Animation System
+
+### Keyframe Data Model
+
+The abstract timeline model needs a keyframe system that can represent animation curves for any animatable property, translate losslessly to each NLE's native keyframe format, and support complex patterns like speed ramps, Ken Burns effects, and audio ducking.
+
+```python
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any
+
+class InterpolationType(Enum):
+    LINEAR = "linear"            # Straight line between keyframes
+    HOLD = "hold"                # Step function — jump to next value instantly
+    BEZIER = "bezier"            # Cubic bezier curve with control handles
+    EASE_IN = "ease_in"          # Accelerating from hold (bezier shortcut)
+    EASE_OUT = "ease_out"        # Decelerating to hold (bezier shortcut)
+    EASE_IN_OUT = "ease_in_out"  # S-curve (bezier shortcut)
+
+class AnimatableProperty(Enum):
+    # Transform properties
+    POSITION_X = "position_x"
+    POSITION_Y = "position_y"
+    SCALE_X = "scale_x"
+    SCALE_Y = "scale_y"
+    SCALE_UNIFORM = "scale_uniform"  # Lock aspect ratio
+    ROTATION = "rotation"            # Degrees
+    ANCHOR_X = "anchor_x"
+    ANCHOR_Y = "anchor_y"
+    OPACITY = "opacity"              # 0.0 - 1.0
+
+    # Audio properties
+    VOLUME = "volume"                # dB
+    PAN = "pan"                      # -1.0 (left) to 1.0 (right)
+
+    # Speed properties
+    SPEED = "speed"                  # Multiplier: 1.0 = normal, 0.5 = half, 2.0 = double
+    TIME_REMAP = "time_remap"        # Source time in seconds (for variable speed)
+
+    # Color correction
+    EXPOSURE = "exposure"
+    CONTRAST = "contrast"
+    SATURATION = "saturation"
+    TEMPERATURE = "temperature"      # Kelvin offset
+    TINT = "tint"                    # Green-magenta offset
+    HIGHLIGHTS = "highlights"
+    SHADOWS = "shadows"
+    WHITES = "whites"
+    BLACKS = "blacks"
+
+@dataclass
+class BezierHandle:
+    """Control handle for a bezier keyframe, defining the curve shape."""
+    x: float    # Temporal offset (0.0 = at keyframe, 1.0 = at next keyframe)
+    y: float    # Value offset (0.0 = at keyframe value, 1.0 = at next keyframe value)
+
+@dataclass
+class Keyframe:
+    """A single keyframe in an animation curve."""
+    time_seconds: float              # Position on the clip's local timeline
+    value: float                     # Property value at this keyframe
+    interpolation: InterpolationType = InterpolationType.LINEAR
+
+    # Bezier handles (only used when interpolation == BEZIER)
+    # handle_out defines the curve leaving this keyframe toward the next
+    # handle_in defines the curve arriving at this keyframe from the previous
+    handle_out: BezierHandle | None = None
+    handle_in: BezierHandle | None = None
+
+    # Metadata
+    label: str | None = None         # Optional label for complex animations
+
+@dataclass
+class KeyframeTrack:
+    """A sequence of keyframes for a single property on a single clip."""
+    property: AnimatableProperty
+    keyframes: list[Keyframe] = field(default_factory=list)
+
+    def value_at(self, time: float) -> float:
+        """Evaluate the animation curve at a given time."""
+        if not self.keyframes:
+            return 0.0
+        if time <= self.keyframes[0].time_seconds:
+            return self.keyframes[0].value
+        if time >= self.keyframes[-1].time_seconds:
+            return self.keyframes[-1].value
+
+        # Find surrounding keyframes
+        for i in range(len(self.keyframes) - 1):
+            k0 = self.keyframes[i]
+            k1 = self.keyframes[i + 1]
+            if k0.time_seconds <= time <= k1.time_seconds:
+                t = ((time - k0.time_seconds) /
+                     (k1.time_seconds - k0.time_seconds))
+                return self._interpolate(k0, k1, t)
+        return self.keyframes[-1].value
+
+    def _interpolate(self, k0: Keyframe, k1: Keyframe, t: float) -> float:
+        if k0.interpolation == InterpolationType.HOLD:
+            return k0.value
+        elif k0.interpolation == InterpolationType.LINEAR:
+            return k0.value + (k1.value - k0.value) * t
+        elif k0.interpolation == InterpolationType.BEZIER:
+            return self._bezier_interpolate(k0, k1, t)
+        elif k0.interpolation == InterpolationType.EASE_IN:
+            return self._bezier_interpolate(k0, k1, t,
+                        BezierHandle(0.42, 0.0), BezierHandle(1.0, 1.0))
+        elif k0.interpolation == InterpolationType.EASE_OUT:
+            return self._bezier_interpolate(k0, k1, t,
+                        BezierHandle(0.0, 0.0), BezierHandle(0.58, 1.0))
+        elif k0.interpolation == InterpolationType.EASE_IN_OUT:
+            return self._bezier_interpolate(k0, k1, t,
+                        BezierHandle(0.42, 0.0), BezierHandle(0.58, 1.0))
+        return k0.value
+
+    def _bezier_interpolate(self, k0: Keyframe, k1: Keyframe, t: float,
+                            default_out: BezierHandle | None = None,
+                            default_in: BezierHandle | None = None) -> float:
+        """Cubic bezier interpolation between two keyframes."""
+        ho = k0.handle_out or default_out or BezierHandle(0.33, 0.0)
+        hi = k1.handle_in or default_in or BezierHandle(0.67, 1.0)
+        # De Casteljau's algorithm for cubic bezier
+        p0 = 0.0; p1 = ho.y; p2 = hi.y; p3 = 1.0
+        u = 1.0 - t
+        blend = (u*u*u*p0 + 3*u*u*t*p1 + 3*u*t*t*p2 + t*t*t*p3)
+        return k0.value + (k1.value - k0.value) * blend
+
+@dataclass
+class ClipAnimation:
+    """All keyframe tracks for a single clip."""
+    clip_id: str
+    tracks: list[KeyframeTrack] = field(default_factory=list)
+
+    def get_track(self, prop: AnimatableProperty) -> KeyframeTrack | None:
+        for t in self.tracks:
+            if t.property == prop:
+                return t
+        return None
+
+    def add_track(self, prop: AnimatableProperty) -> KeyframeTrack:
+        existing = self.get_track(prop)
+        if existing:
+            return existing
+        track = KeyframeTrack(property=prop)
+        self.tracks.append(track)
+        return track
+```
+
+### Per-NLE Keyframe Translation
+
+**Premiere Pro (ComponentParam keyframes):**
+
+Premiere stores keyframes as `ComponentParam` objects on clip components. Each component (Motion, Opacity, Volume, Speed) has properties, and each property has its own keyframe list.
+
+```python
+def animation_to_premiere_extendscript(anim: ClipAnimation, clip_node_id: str) -> str:
+    """Generate ExtendScript code to apply keyframes to a Premiere clip."""
+    script_lines = []
+
+    # Property mapping: abstract → Premiere component/property index
+    PREMIERE_PROPERTY_MAP = {
+        AnimatableProperty.POSITION_X: ("Motion", 0, "getChild(0)"),  # Position X
+        AnimatableProperty.POSITION_Y: ("Motion", 0, "getChild(1)"),  # Position Y
+        AnimatableProperty.SCALE_X: ("Motion", 1, None),    # Scale (uniform in PPro)
+        AnimatableProperty.ROTATION: ("Motion", 4, None),   # Rotation
+        AnimatableProperty.ANCHOR_X: ("Motion", 5, "getChild(0)"),
+        AnimatableProperty.ANCHOR_Y: ("Motion", 5, "getChild(1)"),
+        AnimatableProperty.OPACITY: ("Opacity", 0, None),
+        AnimatableProperty.VOLUME: ("Volume", 0, None),     # Audio level
+    }
+
+    PREMIERE_INTERP_MAP = {
+        InterpolationType.LINEAR: "kfInterpMode_Linear",
+        InterpolationType.HOLD: "kfInterpMode_Hold",
+        InterpolationType.BEZIER: "kfInterpMode_Bezier",
+        InterpolationType.EASE_IN: "kfInterpMode_Bezier",
+        InterpolationType.EASE_OUT: "kfInterpMode_Bezier",
+        InterpolationType.EASE_IN_OUT: "kfInterpMode_Bezier",
+    }
+
+    for track in anim.tracks:
+        mapping = PREMIERE_PROPERTY_MAP.get(track.property)
+        if not mapping:
+            continue
+        component_name, prop_idx, child_accessor = mapping
+
+        for kf in track.keyframes:
+            interp = PREMIERE_INTERP_MAP.get(kf.interpolation, "kfInterpMode_Linear")
+            script_lines.append(
+                f"setKeyframe('{clip_node_id}', '{component_name}', "
+                f"{prop_idx}, {kf.time_seconds}, {kf.value}, '{interp}');"
+            )
+
+    return "\n".join(script_lines)
+```
+
+**FCPXML keyframe elements:**
+
+FCP represents keyframes within `<param>` elements inside `<filter-video>` or `<adjust-transform>` using `<keyframe>` child elements.
+
+```python
+def animation_to_fcpxml(anim: ClipAnimation, frame_rate: FrameRate) -> list[str]:
+    """Generate FCPXML keyframe elements for a clip's animation."""
+    xml_parts = []
+
+    # Transform keyframes in FCPXML use <adjust-transform> with <param> children
+    transform_props = {
+        AnimatableProperty.POSITION_X, AnimatableProperty.POSITION_Y,
+        AnimatableProperty.SCALE_X, AnimatableProperty.SCALE_Y,
+        AnimatableProperty.ROTATION, AnimatableProperty.ANCHOR_X,
+        AnimatableProperty.ANCHOR_Y,
+    }
+
+    FCPXML_INTERP_MAP = {
+        InterpolationType.LINEAR: "linear",
+        InterpolationType.HOLD: "hold",
+        InterpolationType.BEZIER: "smooth",
+        InterpolationType.EASE_IN: "smooth",
+        InterpolationType.EASE_OUT: "smooth",
+        InterpolationType.EASE_IN_OUT: "smooth",
+    }
+
+    for track in anim.tracks:
+        if track.property in transform_props:
+            param_name = {
+                AnimatableProperty.POSITION_X: "positionX",
+                AnimatableProperty.POSITION_Y: "positionY",
+                AnimatableProperty.SCALE_X: "scaleX",
+                AnimatableProperty.SCALE_Y: "scaleY",
+                AnimatableProperty.ROTATION: "rotation",
+            }.get(track.property, track.property.value)
+
+            xml_parts.append(f'<param name="{param_name}">')
+            for kf in track.keyframes:
+                time_rt = seconds_to_rational(kf.time_seconds, frame_rate)
+                interp = FCPXML_INTERP_MAP.get(kf.interpolation, "linear")
+                xml_parts.append(
+                    f'    <keyframe time="{time_rt}" value="{kf.value}" '
+                    f'interp="{interp}"/>'
+                )
+            xml_parts.append('</param>')
+
+        elif track.property == AnimatableProperty.OPACITY:
+            xml_parts.append('<filter-video name="Opacity">')
+            xml_parts.append('    <param name="opacity">')
+            for kf in track.keyframes:
+                time_rt = seconds_to_rational(kf.time_seconds, frame_rate)
+                xml_parts.append(
+                    f'        <keyframe time="{time_rt}" value="{kf.value}"/>'
+                )
+            xml_parts.append('    </param>')
+            xml_parts.append('</filter-video>')
+
+        elif track.property == AnimatableProperty.VOLUME:
+            xml_parts.append('<filter-audio name="Volume">')
+            xml_parts.append('    <param name="amount">')
+            for kf in track.keyframes:
+                time_rt = seconds_to_rational(kf.time_seconds, frame_rate)
+                # FCP volume is in dB, same as abstract model
+                xml_parts.append(
+                    f'        <keyframe time="{time_rt}" value="{kf.value}dB"/>'
+                )
+            xml_parts.append('    </param>')
+            xml_parts.append('</filter-audio>')
+
+    return xml_parts
+```
+
+**DaVinci Resolve keyframes:**
+
+Resolve's Python scripting API has limited keyframe support. Keyframes for Fusion compositions can be set via the Fusion scripting interface (Studio only). Timeline item properties (volume, speed) can be set as static values but not keyframed via the Python API. Complex keyframe animation for Resolve must go through FCPXML import.
+
+```python
+def animation_to_resolve_strategy(anim: ClipAnimation) -> dict:
+    """Determine the best strategy to apply keyframes in Resolve."""
+    strategies = {}
+    for track in anim.tracks:
+        if track.property == AnimatableProperty.VOLUME and len(track.keyframes) == 1:
+            # Single keyframe = static value, settable via Python API
+            strategies[track.property] = {
+                "method": "python_api",
+                "call": f"SetProperty('Volume', {track.keyframes[0].value})",
+            }
+        elif track.property in (AnimatableProperty.POSITION_X, AnimatableProperty.POSITION_Y,
+                                 AnimatableProperty.SCALE_X, AnimatableProperty.ROTATION):
+            # Transform keyframes require Fusion comp (Studio only)
+            strategies[track.property] = {
+                "method": "fusion_comp",
+                "requires_studio": True,
+                "fallback": "fcpxml_import",
+            }
+        else:
+            # Everything else goes through FCPXML import
+            strategies[track.property] = {
+                "method": "fcpxml_import",
+            }
+    return strategies
+```
+
+### Complex Animation Patterns
+
+**Ken Burns effect (animated pan and zoom on a still image):**
+
+```python
+def ken_burns_effect(
+    clip_id: str,
+    duration_seconds: float,
+    start_scale: float = 1.0,
+    end_scale: float = 1.3,
+    start_position: tuple[float, float] = (0.0, 0.0),
+    end_position: tuple[float, float] = (50.0, -30.0),
+    easing: InterpolationType = InterpolationType.EASE_IN_OUT,
+) -> ClipAnimation:
+    """Generate a Ken Burns pan-and-zoom animation."""
+    anim = ClipAnimation(clip_id=clip_id)
+
+    for prop, start_val, end_val in [
+        (AnimatableProperty.SCALE_UNIFORM, start_scale, end_scale),
+        (AnimatableProperty.POSITION_X, start_position[0], end_position[0]),
+        (AnimatableProperty.POSITION_Y, start_position[1], end_position[1]),
+    ]:
+        track = anim.add_track(prop)
+        track.keyframes = [
+            Keyframe(time_seconds=0.0, value=start_val, interpolation=easing),
+            Keyframe(time_seconds=duration_seconds, value=end_val,
+                     interpolation=InterpolationType.HOLD),
+        ]
+    return anim
+```
+
+**Audio ducking with keyframed volume:**
+
+```python
+def audio_duck_keyframes(
+    clip_id: str,
+    duck_regions: list[tuple[float, float]],  # [(start_s, end_s), ...]
+    normal_volume_db: float = 0.0,
+    ducked_volume_db: float = -12.0,
+    fade_duration_seconds: float = 0.3,
+) -> ClipAnimation:
+    """Generate volume keyframes for music ducking under dialogue."""
+    anim = ClipAnimation(clip_id=clip_id)
+    track = anim.add_track(AnimatableProperty.VOLUME)
+
+    for start, end in sorted(duck_regions):
+        # Fade down
+        track.keyframes.append(Keyframe(
+            time_seconds=start - fade_duration_seconds,
+            value=normal_volume_db,
+            interpolation=InterpolationType.EASE_OUT,
+        ))
+        track.keyframes.append(Keyframe(
+            time_seconds=start,
+            value=ducked_volume_db,
+            interpolation=InterpolationType.HOLD,
+        ))
+        # Hold ducked level
+        track.keyframes.append(Keyframe(
+            time_seconds=end,
+            value=ducked_volume_db,
+            interpolation=InterpolationType.EASE_IN,
+        ))
+        # Fade up
+        track.keyframes.append(Keyframe(
+            time_seconds=end + fade_duration_seconds,
+            value=normal_volume_db,
+            interpolation=InterpolationType.HOLD,
+        ))
+    return anim
+```
+
+**Speed ramp with bezier curves:**
+
+```python
+def speed_ramp_keyframes(
+    clip_id: str,
+    ramp_points: list[tuple[float, float]],  # [(time_s, speed_multiplier), ...]
+) -> ClipAnimation:
+    """Generate speed ramp keyframes with smooth bezier transitions."""
+    anim = ClipAnimation(clip_id=clip_id)
+    track = anim.add_track(AnimatableProperty.SPEED)
+
+    for time_s, speed in ramp_points:
+        track.keyframes.append(Keyframe(
+            time_seconds=time_s,
+            value=speed,
+            interpolation=InterpolationType.BEZIER,
+            handle_out=BezierHandle(0.33, 0.0),
+            handle_in=BezierHandle(0.67, 1.0),
+        ))
+    return anim
+```
+
+### Keyframe Validation and Simplification
+
+```python
+def validate_keyframes(track: KeyframeTrack) -> list[str]:
+    """Validate a keyframe track for common errors."""
+    errors = []
+    if len(track.keyframes) < 1:
+        errors.append(f"Track {track.property.value}: no keyframes")
+        return errors
+
+    for i, kf in enumerate(track.keyframes):
+        # Time must be non-negative
+        if kf.time_seconds < 0:
+            errors.append(f"Keyframe {i}: negative time {kf.time_seconds}")
+        # Keyframes must be in chronological order
+        if i > 0 and kf.time_seconds <= track.keyframes[i-1].time_seconds:
+            errors.append(f"Keyframe {i}: time {kf.time_seconds} not after "
+                         f"previous {track.keyframes[i-1].time_seconds}")
+        # Bezier handles must be present for bezier interpolation
+        if kf.interpolation == InterpolationType.BEZIER:
+            if kf.handle_out is None and i < len(track.keyframes) - 1:
+                errors.append(f"Keyframe {i}: bezier interpolation but no handle_out")
+        # Value range validation per property
+        if track.property == AnimatableProperty.OPACITY:
+            if not (0.0 <= kf.value <= 1.0):
+                errors.append(f"Keyframe {i}: opacity {kf.value} outside [0, 1]")
+        if track.property == AnimatableProperty.SPEED:
+            if kf.value <= 0:
+                errors.append(f"Keyframe {i}: speed must be positive, got {kf.value}")
+    return errors
+
+
+def simplify_keyframes(track: KeyframeTrack, tolerance: float = 0.001) -> KeyframeTrack:
+    """Remove redundant keyframes that don't affect the animation curve."""
+    if len(track.keyframes) <= 2:
+        return track
+
+    simplified = [track.keyframes[0]]
+    for i in range(1, len(track.keyframes) - 1):
+        prev = simplified[-1]
+        curr = track.keyframes[i]
+        next_kf = track.keyframes[i + 1]
+
+        # If curr is on the line between prev and next, it is redundant
+        if (prev.interpolation == InterpolationType.LINEAR and
+            curr.interpolation == InterpolationType.LINEAR):
+            t = ((curr.time_seconds - prev.time_seconds) /
+                 (next_kf.time_seconds - prev.time_seconds))
+            expected = prev.value + (next_kf.value - prev.value) * t
+            if abs(curr.value - expected) < tolerance:
+                continue  # Skip this keyframe
+        simplified.append(curr)
+    simplified.append(track.keyframes[-1])
+
+    return KeyframeTrack(property=track.property, keyframes=simplified)
+
+
+def resample_keyframes(track: KeyframeTrack, target_fps: float,
+                       source_fps: float) -> KeyframeTrack:
+    """Resample keyframes when changing frame rates."""
+    if source_fps == target_fps:
+        return track
+
+    ratio = source_fps / target_fps
+    resampled = KeyframeTrack(property=track.property)
+    for kf in track.keyframes:
+        new_time = kf.time_seconds  # Time in seconds is frame-rate-independent
+        # But snap to nearest frame boundary at target fps
+        frame_at_target = round(new_time * target_fps)
+        snapped_time = frame_at_target / target_fps
+        resampled.keyframes.append(Keyframe(
+            time_seconds=snapped_time,
+            value=kf.value,
+            interpolation=kf.interpolation,
+            handle_out=kf.handle_out,
+            handle_in=kf.handle_in,
+        ))
+    return resampled
+```
+
+---
 
 ## Summary
 
