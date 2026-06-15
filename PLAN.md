@@ -20410,6 +20410,5937 @@ def resample_keyframes(track: KeyframeTrack, target_fps: float,
 
 ---
 
+
+---
+
+## Infrastructure and Operations
+
+The following sections cover infrastructure, packaging, CI/CD, persistence, API evolution, authentication, accessibility, workflows, error handling, configuration, and telemetry.
+
+---
+
+## Section 1: Installer and Packaging Pipeline
+
+The system ships as a single macOS `.pkg` installer that deploys the backend server, all three NLE plugins, and supporting binaries to their correct locations. This section covers the packaging architecture, code signing chain, notarization workflow, and uninstall/upgrade semantics.
+
+### Package Format Decision
+
+| Format | Pros | Cons | Verdict |
+|--------|------|------|---------|
+| `.pkg` (flat package) | Multi-component install with pre/post scripts; supports MDM/`installer` CLI; per-component conditional installation; receipt-based tracking | Less visual polish than DMG drag-install; requires Installer.app | **Chosen** |
+| `.dmg` (disk image) | Familiar drag-to-Applications UX; simple for single-app bundles | Cannot install to multiple directories (plugins go to 3 different NLE-specific paths); no scripted post-install; no MDM support | Rejected |
+| `.app` bundle (direct) | Simplest distribution; double-click to run | Cannot deploy files outside the `.app` container; plugins must live in NLE-specific directories | Rejected for installer; used for the FCP host app sub-component |
+
+### Component Packages
+
+The `.pkg` is a **distribution package** (`.dist` script) wrapping multiple **component packages**. Each component package installs one subsystem and can be individually toggled in the Installer UI's "Customize" view.
+
+```python
+from dataclasses import dataclass, field
+
+@dataclass
+class ComponentPackage:
+    identifier: str
+    version: str
+    install_location: str
+    requires: list[str] = field(default_factory=list)
+    optional: bool = False
+    size_mb: float = 0.0
+    description: str = ""
+
+COMPONENT_PACKAGES = [
+    ComponentPackage(
+        identifier="com.wideframe.backend",
+        version="1.0.0",
+        install_location="~/Library/Application Support/Wideframe/backend/",
+        requires=[],
+        optional=False,
+        size_mb=85.0,
+        description="Core backend server, bundled Python runtime, ffmpeg, ffprobe, jq, yt-dlp",
+    ),
+    ComponentPackage(
+        identifier="com.wideframe.premiere-plugin",
+        version="1.0.0",
+        install_location="~/Library/Application Support/Adobe/UXP/Plugins/External/com.wideframe.premiere-agent/",
+        requires=["com.wideframe.backend"],
+        optional=True,
+        size_mb=2.5,
+        description="UXP panel for Adobe Premiere Pro 25.6+",
+    ),
+    ComponentPackage(
+        identifier="com.wideframe.resolve-plugin",
+        version="1.0.0",
+        install_location="~/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Scripts/Comp/Wideframe/",
+        requires=["com.wideframe.backend"],
+        optional=True,
+        size_mb=4.0,
+        description="Python bridge + companion app for DaVinci Resolve Studio 18.5+",
+    ),
+    ComponentPackage(
+        identifier="com.wideframe.fcp-extension",
+        version="1.0.0",
+        install_location="/Applications/Wideframe Agent.app",
+        requires=["com.wideframe.backend"],
+        optional=True,
+        size_mb=12.0,
+        description="Workflow Extension host app for Final Cut Pro 10.8+ (direct distribution)",
+    ),
+]
+```
+
+### Directory Layout After Installation
+
+```
+~/Library/Application Support/Wideframe/
+├── backend/
+│   ├── wideframe-backend              # PyInstaller-frozen single binary (or embedded Python)
+│   ├── bin/
+│   │   ├── ffmpeg                     # Bundled, signed, notarized
+│   │   ├── ffprobe
+│   │   ├── jq
+│   │   └── yt-dlp
+│   ├── lib/                           # Python stdlib + vendored dependencies
+│   ├── version.json                   # {"version": "1.0.0", "build": 4527, "channel": "stable"}
+│   └── migrations/                    # Alembic migration scripts
+│
+├── config.toml                        # User preferences (created on first run, never overwritten)
+├── backend.pid                        # PID file (runtime only)
+├── data/
+│   ├── wideframe.db                   # SQLite database
+│   └── blobs/                         # Large JSON blobs (analysis, transcripts)
+├── logs/                              # Structured JSONL logs
+├── sessions/                          # Chat session history
+├── backups/                           # Previous backend versions for rollback
+│   ├── 0.9.0/
+│   └── 0.9.1/
+└── cache/                             # Ephemeral caches (cleared safely)
+
+~/Library/Application Support/Adobe/UXP/Plugins/External/
+└── com.wideframe.premiere-agent/
+    ├── manifest.json
+    ├── plugin/
+    │   ├── index.html
+    │   ├── index.js
+    │   ├── styles/
+    │   ├── components/
+    │   ├── core/
+    │   ├── extendscript/
+    │   └── models/
+    └── icons/
+
+~/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Scripts/Comp/Wideframe/
+├── __init__.py
+├── bridge.py
+├── config/
+└── src/
+
+/Applications/
+└── Wideframe Agent.app                # FCP host app containing the Workflow Extension
+    └── Contents/
+        ├── PlugIns/
+        │   └── FCPAgentExtension.appex
+        ├── MacOS/
+        │   └── FCPAgent
+        └── Resources/
+```
+
+### PackageBuild Workflow
+
+The `.pkg` is assembled using Apple's `pkgbuild` (component packages) and `productbuild` (distribution package).
+
+```bash
+#!/bin/bash
+# build-installer.sh — Assembles the distribution .pkg
+set -euo pipefail
+
+VERSION="${1:?Usage: build-installer.sh <version>}"
+BUILD_DIR="build/installer"
+COMPONENT_DIR="${BUILD_DIR}/components"
+OUTPUT_PKG="dist/Wideframe-${VERSION}.pkg"
+
+mkdir -p "${COMPONENT_DIR}" "dist"
+
+# --- Step 1: Build each component package ---
+
+# Backend
+pkgbuild \
+  --identifier "com.wideframe.backend" \
+  --version "${VERSION}" \
+  --root "build/backend-payload/" \
+  --install-location "$HOME/Library/Application Support/Wideframe/backend/" \
+  --scripts "installer/scripts/backend/" \
+  "${COMPONENT_DIR}/backend.pkg"
+
+# Premiere plugin
+pkgbuild \
+  --identifier "com.wideframe.premiere-plugin" \
+  --version "${VERSION}" \
+  --root "build/premiere-payload/" \
+  --install-location "$HOME/Library/Application Support/Adobe/UXP/Plugins/External/com.wideframe.premiere-agent/" \
+  "${COMPONENT_DIR}/premiere.pkg"
+
+# Resolve plugin
+pkgbuild \
+  --identifier "com.wideframe.resolve-plugin" \
+  --version "${VERSION}" \
+  --root "build/resolve-payload/" \
+  --install-location "$HOME/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Scripts/Comp/Wideframe/" \
+  --scripts "installer/scripts/resolve/" \
+  "${COMPONENT_DIR}/resolve.pkg"
+
+# FCP host app (installs to /Applications)
+pkgbuild \
+  --identifier "com.wideframe.fcp-extension" \
+  --version "${VERSION}" \
+  --root "build/fcp-payload/" \
+  --install-location "/Applications/" \
+  --component "build/fcp-payload/Wideframe Agent.app" \
+  "${COMPONENT_DIR}/fcp.pkg"
+
+# --- Step 2: Build distribution package ---
+
+productbuild \
+  --distribution "installer/distribution.xml" \
+  --package-path "${COMPONENT_DIR}" \
+  --resources "installer/resources/" \
+  --sign "Developer ID Installer: Wideframe Inc. (TEAMID)" \
+  "${OUTPUT_PKG}"
+
+echo "Built: ${OUTPUT_PKG}"
+```
+
+### Preinstall and Postinstall Scripts
+
+```python
+@dataclass
+class InstallerScript:
+    phase: str           # "preinstall" or "postinstall"
+    component: str
+    actions: list[str]
+
+INSTALLER_SCRIPTS = [
+    InstallerScript(
+        phase="preinstall",
+        component="backend",
+        actions=[
+            "Check if backend is currently running (read backend.pid, check process)",
+            "If running: send SIGTERM for graceful shutdown, wait up to 10s",
+            "Back up current backend/ directory to backups/{old_version}/",
+            "Verify disk space: require 200MB free minimum",
+        ],
+    ),
+    InstallerScript(
+        phase="postinstall",
+        component="backend",
+        actions=[
+            "Set executable permissions on wideframe-backend and bin/* (chmod 755)",
+            "Remove quarantine attributes: xattr -dr com.apple.quarantine .",
+            "Install LaunchAgent plist to ~/Library/LaunchAgents/com.wideframe.backend.plist",
+            "Run database migrations: ./wideframe-backend --migrate",
+            "Write version.json with installed version and build number",
+            "If previous config.toml exists: preserve it (never overwrite user config)",
+            "If no config.toml: copy default config template",
+        ],
+    ),
+    InstallerScript(
+        phase="postinstall",
+        component="resolve",
+        actions=[
+            "Detect installed Resolve versions by scanning /Applications/ and ~/Applications/",
+            "For each detected version: symlink the plugin into the correct Scripts directory",
+            "Set Python file permissions (chmod 644 for .py, 755 for directories)",
+        ],
+    ),
+]
+```
+
+### Code Signing and Notarization
+
+The signing pipeline requires two Apple Developer ID certificates:
+
+1. **Developer ID Application** — signs binaries, frameworks, `.app` bundles, `.appex` extensions
+2. **Developer ID Installer** — signs the `.pkg` distribution package
+
+```bash
+#!/bin/bash
+# sign-and-notarize.sh — Signs all components and notarizes the .pkg
+set -euo pipefail
+
+VERSION="${1:?Usage: sign-and-notarize.sh <version>}"
+PKG_PATH="dist/Wideframe-${VERSION}.pkg"
+IDENTITY_APP="Developer ID Application: Wideframe Inc. (TEAMID)"
+IDENTITY_INST="Developer ID Installer: Wideframe Inc. (TEAMID)"
+
+# --- Sign individual binaries (hardened runtime required for notarization) ---
+
+for binary in build/backend-payload/bin/{ffmpeg,ffprobe,jq,yt-dlp}; do
+  codesign --force --options runtime --timestamp \
+    --sign "${IDENTITY_APP}" \
+    --entitlements "signing/entitlements/binary.entitlements" \
+    "${binary}"
+done
+
+codesign --force --options runtime --timestamp \
+  --sign "${IDENTITY_APP}" \
+  --entitlements "signing/entitlements/backend.entitlements" \
+  "build/backend-payload/wideframe-backend"
+
+# Sign the FCP host app and embedded extension
+codesign --force --deep --options runtime --timestamp \
+  --sign "${IDENTITY_APP}" \
+  --entitlements "signing/entitlements/fcp-extension.entitlements" \
+  "build/fcp-payload/Wideframe Agent.app/Contents/PlugIns/FCPAgentExtension.appex"
+
+codesign --force --deep --options runtime --timestamp \
+  --sign "${IDENTITY_APP}" \
+  --entitlements "signing/entitlements/fcp-host.entitlements" \
+  "build/fcp-payload/Wideframe Agent.app"
+
+# --- Build and sign the .pkg (already signed in build-installer.sh via productbuild --sign) ---
+
+# --- Notarize ---
+
+xcrun notarytool submit "${PKG_PATH}" \
+  --apple-id "${APPLE_ID}" \
+  --team-id "TEAMID" \
+  --password "${APP_SPECIFIC_PASSWORD}" \
+  --wait \
+  --timeout 30m
+
+# Staple the notarization ticket to the .pkg
+xcrun stapler staple "${PKG_PATH}"
+
+# Verify
+xcrun stapler validate "${PKG_PATH}"
+spctl --assess --type install "${PKG_PATH}"
+
+echo "Signed, notarized, and stapled: ${PKG_PATH}"
+```
+
+### Gatekeeper and Quarantine Handling
+
+When a user downloads the `.pkg` from the web, macOS applies the `com.apple.quarantine` extended attribute. On first open, Gatekeeper checks the code signature and notarization ticket. With proper signing and stapling, the installer opens without any warning dialog.
+
+**Edge cases:**
+- **User downloads via curl/wget**: Quarantine attribute may not be set. The installer still works because Gatekeeper checks the signature regardless.
+- **User copies from USB/network share**: Quarantine is not set. macOS 14+ still checks notarization via online lookup if the stapled ticket is absent. The stapled ticket ensures offline verification works.
+- **Embedded binaries (ffmpeg, etc.)**: Each must be individually signed with hardened runtime. Unsigned binaries inside a signed package trigger Gatekeeper rejection on macOS 14+. The postinstall script also strips quarantine from installed binaries as a belt-and-suspenders measure.
+
+### Uninstaller
+
+The system includes an uninstall script (`/Applications/Wideframe Agent.app/Contents/Resources/uninstall.sh`) and a GUI uninstall option in the FCP host app's menu (Help > Uninstall Wideframe).
+
+```python
+@dataclass
+class UninstallBehavior:
+    path: str
+    action: str  # "remove", "preserve", "ask"
+    reason: str
+
+UNINSTALL_MANIFEST = [
+    # Always removed
+    UninstallBehavior("~/Library/Application Support/Wideframe/backend/", "remove", "Application binaries"),
+    UninstallBehavior("~/Library/Application Support/Adobe/UXP/Plugins/External/com.wideframe.premiere-agent/", "remove", "Premiere plugin"),
+    UninstallBehavior("~/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Scripts/Comp/Wideframe/", "remove", "Resolve plugin"),
+    UninstallBehavior("/Applications/Wideframe Agent.app", "remove", "FCP host app"),
+    UninstallBehavior("~/Library/LaunchAgents/com.wideframe.backend.plist", "remove", "LaunchAgent"),
+    UninstallBehavior("~/Library/Application Support/Wideframe/cache/", "remove", "Ephemeral cache"),
+    UninstallBehavior("~/Library/Application Support/Wideframe/logs/", "remove", "Log files"),
+    UninstallBehavior("~/Library/Application Support/Wideframe/backend.pid", "remove", "PID file"),
+    UninstallBehavior("~/Library/Application Support/Wideframe/backups/", "remove", "Version backups"),
+
+    # Always preserved
+    UninstallBehavior("~/Documents/Wideframe/", "preserve", "User workspaces — never deleted by uninstaller"),
+    UninstallBehavior("~/Library/Application Support/Wideframe/config.toml", "preserve", "User preferences"),
+
+    # User chooses
+    UninstallBehavior("~/Library/Application Support/Wideframe/data/", "ask", "Database, analysis cache, transcripts — ask user"),
+    UninstallBehavior("~/Library/Application Support/Wideframe/sessions/", "ask", "Chat history — ask user"),
+]
+```
+
+The uninstaller also removes Keychain entries (`com.wideframe.*`) and package receipts (`pkgutil --forget com.wideframe.*`).
+
+### NLE Version Detection at Install Time
+
+The preinstall script for each NLE plugin checks for a compatible version before allowing installation:
+
+```bash
+#!/bin/bash
+# installer/scripts/premiere/preinstall
+# Exit 0 = allow install, exit non-zero = abort with message
+
+PREMIERE_PATH=$(mdfind "kMDItemCFBundleIdentifier == 'com.adobe.PremierePro'" | head -1)
+
+if [ -z "${PREMIERE_PATH}" ]; then
+  echo "Adobe Premiere Pro not found. The Premiere plugin will be installed but"
+  echo "will not function until Premiere Pro 25.6 or later is installed."
+  exit 0  # Allow install anyway — user may install Premiere later
+fi
+
+PREMIERE_VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" \
+  "${PREMIERE_PATH}/Contents/Info.plist" 2>/dev/null)
+
+MAJOR=$(echo "${PREMIERE_VERSION}" | cut -d. -f1)
+
+if [ "${MAJOR}" -lt 25 ]; then
+  echo "WARNING: Premiere Pro ${PREMIERE_VERSION} detected. The Wideframe plugin"
+  echo "requires Premiere Pro 25.6 or later. The plugin will be installed but may"
+  echo "not load correctly on this version."
+fi
+
+exit 0
+```
+
+### Upgrade vs Fresh Install
+
+```
+Upgrade Detection Flow:
+┌─────────────────────┐
+│ Installer launches  │
+└──────────┬──────────┘
+           │
+           ▼
+┌──────────────────────────────────┐     ┌─────────────────────────┐
+│ Check for existing installation  │────▶│ No existing install      │
+│ (pkgutil --pkg-info              │     │ → Fresh install path     │
+│  com.wideframe.backend)          │     │ → Create default config  │
+└──────────┬───────────────────────┘     │ → Initialize database   │
+           │ Existing install found      │ → Install LaunchAgent   │
+           ▼                             └─────────────────────────┘
+┌──────────────────────────────────┐
+│ Read installed version from      │
+│ version.json                     │
+│ Compare with installer version   │
+└──────────┬───────────────────────┘
+           │
+           ▼
+┌──────────────────────────────────┐
+│ Upgrade path:                    │
+│ 1. Graceful shutdown of backend  │
+│ 2. Back up current installation  │
+│ 3. Preserve config.toml          │
+│ 4. Preserve data/ directory      │
+│ 5. Replace backend binaries      │
+│ 6. Run database migrations       │
+│ 7. Restart backend               │
+└──────────────────────────────────┘
+```
+
+### Silent Install for Enterprise (MDM)
+
+```bash
+# Silent install via command line (suitable for Jamf, Mosyle, Kandji, Munki)
+sudo installer -pkg "Wideframe-1.0.0.pkg" -target / -allowUntrusted
+
+# Install only specific components (requires choice changes XML)
+sudo installer -pkg "Wideframe-1.0.0.pkg" -target / \
+  -applyChoiceChangesXML "installer/choices-premiere-only.xml"
+```
+
+```xml
+<!-- installer/choices-premiere-only.xml — Install backend + Premiere only -->
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "...">
+<plist version="1.0">
+<array>
+  <dict>
+    <key>choiceIdentifier</key>  <string>com.wideframe.resolve-plugin</string>
+    <key>choiceAttribute</key>   <string>selected</string>
+    <key>attributeSetting</key>  <integer>0</integer>
+  </dict>
+  <dict>
+    <key>choiceIdentifier</key>  <string>com.wideframe.fcp-extension</string>
+    <key>choiceAttribute</key>   <string>selected</string>
+    <key>attributeSetting</key>  <integer>0</integer>
+  </dict>
+</array>
+</plist>
+```
+
+MDM profiles can pre-configure the installation by deploying a `config.toml` to `~/Library/Application Support/Wideframe/` before running the installer. The postinstall script detects pre-existing config and skips default config creation.
+
+---
+
+## Section 2: CI/CD Pipeline
+
+Complete GitHub Actions workflow for building, testing, signing, notarizing, and publishing the backend server and all three NLE plugins from a monorepo.
+
+### Repository Structure
+
+```
+wideframe-plugins/                     # Monorepo root
+├── .github/
+│   ├── workflows/
+│   │   ├── ci.yml                     # PR checks: lint, type-check, test
+│   │   ├── nightly.yml                # Nightly builds on develop branch
+│   │   ├── release.yml                # Tagged release: build, sign, notarize, publish
+│   │   └── dependency-scan.yml        # Weekly dependency audit
+│   ├── CODEOWNERS                     # Per-package ownership
+│   └── pull_request_template.md
+│
+├── packages/
+│   ├── backend/                       # Python FastAPI server
+│   │   ├── pyproject.toml
+│   │   ├── src/
+│   │   ├── tests/
+│   │   └── Makefile
+│   ├── premiere-plugin/               # UXP panel (JS/HTML/CSS)
+│   │   ├── package.json
+│   │   ├── plugin/
+│   │   ├── tests/
+│   │   └── tsconfig.json
+│   ├── resolve-plugin/                # Python bridge + companion app
+│   │   ├── pyproject.toml
+│   │   ├── src/
+│   │   ├── tests/
+│   │   └── Makefile
+│   ├── fcp-extension/                 # Swift/SwiftUI Xcode project
+│   │   ├── FCPAgent.xcodeproj/
+│   │   ├── FCPAgent/
+│   │   ├── FCPAgentExtension/
+│   │   ├── Shared/
+│   │   └── Tests/
+│   └── shared/                        # Shared models, abstract timeline
+│       ├── pyproject.toml             # Python package (used by backend + resolve)
+│       ├── src/
+│       └── tests/
+│
+├── installer/                         # .pkg assembly scripts, resources, distribution.xml
+│   ├── scripts/
+│   ├── resources/
+│   ├── distribution.xml
+│   └── build-installer.sh
+│
+├── signing/                           # Entitlements files
+│   └── entitlements/
+│
+├── tests/
+│   ├── fixtures/                      # Shared test fixtures (micro, standard via LFS)
+│   ├── integration/                   # Cross-package integration tests
+│   └── e2e/                           # End-to-end workflow tests
+│
+├── Makefile                           # Top-level orchestration
+├── CHANGELOG.md
+└── VERSION                            # Single source of truth for version number
+```
+
+### CI Workflow (Pull Request Checks)
+
+```yaml
+# .github/workflows/ci.yml
+name: CI
+on:
+  pull_request:
+    branches: [main, develop]
+  push:
+    branches: [develop]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  detect-changes:
+    runs-on: ubuntu-latest
+    outputs:
+      backend: ${{ steps.filter.outputs.backend }}
+      premiere: ${{ steps.filter.outputs.premiere }}
+      resolve: ${{ steps.filter.outputs.resolve }}
+      fcp: ${{ steps.filter.outputs.fcp }}
+      shared: ${{ steps.filter.outputs.shared }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            backend: 'packages/backend/**'
+            premiere: 'packages/premiere-plugin/**'
+            resolve: 'packages/resolve-plugin/**'
+            fcp: 'packages/fcp-extension/**'
+            shared: 'packages/shared/**'
+
+  backend-checks:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.backend == 'true' || needs.detect-changes.outputs.shared == 'true'
+    runs-on: macos-15          # Apple Silicon runner
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: |
+          pip install -e "packages/shared[dev]"
+          pip install -e "packages/backend[dev]"
+      - name: Lint (ruff)
+        run: ruff check packages/backend/ packages/shared/
+      - name: Type check (mypy)
+        run: mypy packages/backend/src/ packages/shared/src/ --strict
+      - name: Unit tests
+        run: pytest packages/backend/tests/unit/ packages/shared/tests/ -v --tb=short --cov=packages/backend/src --cov-report=xml
+      - name: Integration tests
+        run: pytest packages/backend/tests/integration/ -v --tb=short -x
+      - name: Coverage threshold
+        run: |
+          coverage report --fail-under=80
+
+  premiere-checks:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.premiere == 'true'
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: packages/premiere-plugin/package-lock.json
+      - name: Install
+        run: npm ci
+        working-directory: packages/premiere-plugin
+      - name: Lint (ESLint)
+        run: npm run lint
+        working-directory: packages/premiere-plugin
+      - name: Type check (TypeScript)
+        run: npx tsc --noEmit
+        working-directory: packages/premiere-plugin
+      - name: Unit tests (Vitest)
+        run: npm test -- --coverage --reporter=verbose
+        working-directory: packages/premiere-plugin
+      - name: Coverage threshold
+        run: npm run test:coverage-check
+        working-directory: packages/premiere-plugin
+
+  resolve-checks:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.resolve == 'true' || needs.detect-changes.outputs.shared == 'true'
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install
+        run: |
+          pip install -e "packages/shared[dev]"
+          pip install -e "packages/resolve-plugin[dev]"
+      - name: Lint
+        run: ruff check packages/resolve-plugin/
+      - name: Type check
+        run: mypy packages/resolve-plugin/src/ --strict
+      - name: Tests
+        run: pytest packages/resolve-plugin/tests/ -v --tb=short --cov --cov-report=xml
+
+  fcp-checks:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.fcp == 'true'
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build (Xcode)
+        run: |
+          xcodebuild build-for-testing \
+            -project packages/fcp-extension/FCPAgent.xcodeproj \
+            -scheme FCPAgent \
+            -destination "platform=macOS,arch=arm64" \
+            -derivedDataPath build/derived \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO
+      - name: Unit tests (XCTest)
+        run: |
+          xcodebuild test \
+            -project packages/fcp-extension/FCPAgent.xcodeproj \
+            -scheme FCPAgent \
+            -destination "platform=macOS,arch=arm64" \
+            -derivedDataPath build/derived \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO
+      - name: SwiftLint
+        run: |
+          brew install swiftlint
+          swiftlint lint --path packages/fcp-extension/ --strict
+```
+
+### Release Workflow
+
+```yaml
+# .github/workflows/release.yml
+name: Release
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write   # For creating GitHub releases
+
+jobs:
+  build-and-sign:
+    runs-on: macos-15        # Apple Silicon
+    environment: production  # Requires manual approval for production secrets
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Extract version from tag
+        run: echo "VERSION=${GITHUB_REF_NAME#v}" >> $GITHUB_ENV
+
+      # --- Build all components ---
+
+      - name: Build backend (PyInstaller freeze)
+        run: make -C packages/backend build VERSION=${{ env.VERSION }}
+
+      - name: Build Premiere plugin
+        run: |
+          cd packages/premiere-plugin && npm ci && npm run build
+          mkdir -p ../../build/premiere-payload/
+          cp -r dist/com.wideframe.premiere-agent/ ../../build/premiere-payload/
+
+      - name: Build Resolve plugin
+        run: make -C packages/resolve-plugin build VERSION=${{ env.VERSION }}
+
+      - name: Build FCP extension (Xcode archive)
+        run: |
+          xcodebuild archive \
+            -project packages/fcp-extension/FCPAgent.xcodeproj \
+            -scheme FCPAgent \
+            -archivePath build/FCPAgent.xcarchive \
+            -destination "generic/platform=macOS" \
+            CODE_SIGN_STYLE=Manual \
+            DEVELOPMENT_TEAM="${{ secrets.APPLE_TEAM_ID }}" \
+            CODE_SIGN_IDENTITY="${{ secrets.CODE_SIGN_IDENTITY }}"
+
+      # --- Code signing ---
+
+      - name: Import signing certificates
+        env:
+          CERT_P12: ${{ secrets.DEVELOPER_ID_CERT_P12 }}
+          CERT_PASSWORD: ${{ secrets.DEVELOPER_ID_CERT_PASSWORD }}
+          INSTALLER_P12: ${{ secrets.INSTALLER_CERT_P12 }}
+          INSTALLER_PASSWORD: ${{ secrets.INSTALLER_CERT_PASSWORD }}
+        run: |
+          KEYCHAIN="build.keychain-db"
+          security create-keychain -p "" "${KEYCHAIN}"
+          security set-keychain-settings -lut 21600 "${KEYCHAIN}"
+          security unlock-keychain -p "" "${KEYCHAIN}"
+          echo "${CERT_P12}" | base64 --decode > /tmp/dev.p12
+          echo "${INSTALLER_P12}" | base64 --decode > /tmp/inst.p12
+          security import /tmp/dev.p12 -k "${KEYCHAIN}" -P "${CERT_PASSWORD}" -T /usr/bin/codesign
+          security import /tmp/inst.p12 -k "${KEYCHAIN}" -P "${INSTALLER_PASSWORD}" -T /usr/bin/productsign
+          security set-key-partition-list -S apple-tool:,apple: -k "" "${KEYCHAIN}"
+          security list-keychains -d user -s "${KEYCHAIN}" login.keychain-db
+          rm /tmp/dev.p12 /tmp/inst.p12
+
+      - name: Sign and build .pkg
+        run: bash installer/build-installer.sh ${{ env.VERSION }}
+
+      - name: Sign binaries
+        run: bash signing/sign-and-notarize.sh ${{ env.VERSION }}
+
+      # --- Notarize ---
+
+      - name: Notarize .pkg
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APP_SPECIFIC_PASSWORD: ${{ secrets.NOTARY_PASSWORD }}
+        run: |
+          xcrun notarytool submit "dist/Wideframe-${{ env.VERSION }}.pkg" \
+            --apple-id "${APPLE_ID}" \
+            --team-id "${{ secrets.APPLE_TEAM_ID }}" \
+            --password "${APP_SPECIFIC_PASSWORD}" \
+            --wait --timeout 30m
+          xcrun stapler staple "dist/Wideframe-${{ env.VERSION }}.pkg"
+
+      # --- Generate changelog ---
+
+      - name: Generate changelog
+        run: |
+          git log $(git describe --tags --abbrev=0 HEAD~1)..HEAD \
+            --pretty=format:"- %s (%h)" --no-merges > /tmp/changelog.txt
+
+      # --- Publish ---
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/Wideframe-${{ env.VERSION }}.pkg
+          body_path: /tmp/changelog.txt
+          draft: false
+          prerelease: ${{ contains(env.VERSION, 'beta') || contains(env.VERSION, 'rc') }}
+
+      - name: Upload to update server
+        run: |
+          curl -X POST "https://updates.wideframe.com/api/v1/publish" \
+            -H "Authorization: Bearer ${{ secrets.UPDATE_SERVER_TOKEN }}" \
+            -F "package=@dist/Wideframe-${{ env.VERSION }}.pkg" \
+            -F "version=${{ env.VERSION }}" \
+            -F "channel=stable" \
+            -F "sha256=$(shasum -a 256 dist/Wideframe-${{ env.VERSION }}.pkg | cut -d' ' -f1)"
+```
+
+### Branch Strategy
+
+```
+main ─────────────────────────────────────────────▶ (stable releases)
+  │                                                    ▲
+  │                                                    │ merge (release branch)
+  ├── develop ────────────────────────────────────▶ (nightly builds)
+  │     │                                              ▲
+  │     ├── feature/multicam-resolve ──────────────────┘ (squash merge)
+  │     ├── feature/caption-styling ───────────────────┘
+  │     └── fix/premiere-volume-conversion ────────────┘
+  │
+  └── release/1.2.0 ──────────────────────────────▶ (release candidate builds)
+        │ cherry-pick hotfixes from develop
+        └── tag: v1.2.0 ──────────────────────────▶ triggers release.yml
+```
+
+- **main**: Production-ready. Only release branches merge here. Protected: requires 2 approvals, all checks passing, no force push.
+- **develop**: Integration branch. Feature branches merge here via squash merge. Nightly builds trigger from here.
+- **feature/\***: Short-lived branches for individual features or fixes. PR into develop.
+- **release/X.Y.Z**: Cut from develop when feature-complete. Only bug fixes cherry-picked in. Merged to main when stable, then tagged.
+
+### Nightly Builds
+
+```yaml
+# .github/workflows/nightly.yml
+name: Nightly
+on:
+  schedule:
+    - cron: "0 6 * * *"     # 6:00 UTC daily (10pm PT)
+  workflow_dispatch: {}
+
+jobs:
+  nightly-build:
+    runs-on: macos-15
+    environment: nightly
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: develop
+          lfs: true
+      - name: Set nightly version
+        run: |
+          BASE=$(cat VERSION)
+          echo "VERSION=${BASE}-nightly.$(date +%Y%m%d)" >> $GITHUB_ENV
+      # ... (same build, sign, notarize steps as release.yml)
+      - name: Publish to nightly channel
+        run: |
+          curl -X POST "https://updates.wideframe.com/api/v1/publish" \
+            -H "Authorization: Bearer ${{ secrets.UPDATE_SERVER_TOKEN }}" \
+            -F "package=@dist/Wideframe-${{ env.VERSION }}.pkg" \
+            -F "version=${{ env.VERSION }}" \
+            -F "channel=nightly"
+```
+
+### Dependency Scanning
+
+```yaml
+# .github/workflows/dependency-scan.yml
+name: Dependency Scan
+on:
+  schedule:
+    - cron: "0 12 * * 1"    # Weekly on Monday at noon UTC
+  workflow_dispatch: {}
+
+jobs:
+  python-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install pip-audit
+      - run: pip-audit -r packages/backend/requirements.txt
+      - run: pip-audit -r packages/resolve-plugin/requirements.txt
+
+  js-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cd packages/premiere-plugin && npm audit --audit-level=high
+
+  swift-audit:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Swift package vulnerabilities
+        run: |
+          cd packages/fcp-extension
+          xcodebuild -resolvePackageDependencies \
+            -project FCPAgent.xcodeproj \
+            -scheme FCPAgent
+
+  license-compliance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install liccheck
+      - run: |
+          cd packages/backend
+          liccheck -s license_strategy.ini -r requirements.txt
+```
+
+---
+
+## Section 3: Database and Persistence Layer
+
+The backend stores all structured state in SQLite and large blobs (analysis results, transcripts) as JSON files on disk. This section covers the complete schema, migration system, backup strategy, concurrency model, and data lifecycle.
+
+### Storage Architecture
+
+```
+~/.wideframe/
+├── data/
+│   ├── wideframe.db                   # SQLite database (WAL mode)
+│   ├── wideframe.db-wal               # Write-ahead log (runtime)
+│   ├── wideframe.db-shm               # Shared memory (runtime)
+│   └── blobs/
+│       ├── analysis/
+│       │   ├── content/               # media-analyze-content results
+│       │   │   ├── sha256-a1b2c3d4.json
+│       │   │   └── sha256-e5f6g7h8.json
+│       │   ├── lufs/                  # LUFS adaptive analysis
+│       │   ├── luma/                  # Luma adaptive analysis
+│       │   └── rgb/                   # RGB adaptive analysis
+│       ├── transcripts/
+│       │   ├── sha256-a1b2c3d4.json   # Full transcript JSON
+│       │   └── sha256-e5f6g7h8.json
+│       └── custom_prompts/            # Custom-prompt analysis results
+│           └── sha256-a1b2c3d4-prompt-x9y0.json
+├── sessions/
+│   ├── sess_abc123.jsonl              # Chat history (append-only JSONL)
+│   └── sess_def456.jsonl
+└── backups/
+    └── db/
+        ├── wideframe-2026-06-14.db    # Daily backup
+        └── wideframe-2026-06-13.db
+```
+
+### SQLite Schema
+
+```sql
+-- Enable WAL mode for concurrent reads during writes
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 5000;
+
+-- ============================================================
+-- Workspaces
+-- ============================================================
+CREATE TABLE workspaces (
+    id              TEXT PRIMARY KEY,                -- UUID
+    name            TEXT NOT NULL,
+    description     TEXT NOT NULL DEFAULT '',
+    root_path       TEXT NOT NULL UNIQUE,            -- Absolute path to workspace directory
+    created_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    last_opened_at  TEXT,
+    is_archived     INTEGER NOT NULL DEFAULT 0,      -- Soft delete
+    metadata_json   TEXT NOT NULL DEFAULT '{}'        -- Extensible metadata
+);
+
+CREATE INDEX idx_workspaces_root_path ON workspaces(root_path);
+CREATE INDEX idx_workspaces_updated ON workspaces(updated_at DESC);
+
+-- ============================================================
+-- Sequences
+-- ============================================================
+CREATE TABLE sequences (
+    id              TEXT PRIMARY KEY,                -- UUID
+    workspace_id    TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    name            TEXT NOT NULL,
+    file_path       TEXT NOT NULL,                   -- Relative to workspace root
+    width           INTEGER NOT NULL,
+    height          INTEGER NOT NULL,
+    fps_num         INTEGER NOT NULL,                -- Numerator of fps fraction
+    fps_den         INTEGER NOT NULL DEFAULT 1,      -- Denominator of fps fraction
+    sample_rate     INTEGER NOT NULL DEFAULT 48000,
+    duration_seconds REAL NOT NULL DEFAULT 0.0,
+    clip_count      INTEGER NOT NULL DEFAULT 0,
+    track_count     INTEGER NOT NULL DEFAULT 0,
+    created_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    version         INTEGER NOT NULL DEFAULT 1,      -- Optimistic locking
+    metadata_json   TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE INDEX idx_sequences_workspace ON sequences(workspace_id);
+CREATE INDEX idx_sequences_updated ON sequences(updated_at DESC);
+
+-- ============================================================
+-- Jobs (async operations: analysis, transcription, generation)
+-- ============================================================
+CREATE TABLE jobs (
+    id              TEXT PRIMARY KEY,                -- UUID
+    workspace_id    TEXT REFERENCES workspaces(id) ON DELETE SET NULL,
+    session_id      TEXT,                            -- Chat session that initiated the job
+    type            TEXT NOT NULL,                   -- 'analysis', 'transcription', 'generation', 'render'
+    status          TEXT NOT NULL DEFAULT 'pending', -- 'pending', 'running', 'completed', 'failed', 'cancelled', 'interrupted'
+    progress        REAL NOT NULL DEFAULT 0.0,       -- 0.0 to 1.0
+    input_json      TEXT NOT NULL DEFAULT '{}',      -- Job parameters
+    output_json     TEXT,                            -- Job result (nullable until complete)
+    error_message   TEXT,                            -- Error description if failed
+    error_code      TEXT,                            -- Structured error code (e.g., WF-BE-003)
+    created_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    started_at      TEXT,
+    completed_at    TEXT,
+    retry_count     INTEGER NOT NULL DEFAULT 0,
+    max_retries     INTEGER NOT NULL DEFAULT 3
+);
+
+CREATE INDEX idx_jobs_status ON jobs(status);
+CREATE INDEX idx_jobs_workspace ON jobs(workspace_id);
+CREATE INDEX idx_jobs_session ON jobs(session_id);
+CREATE INDEX idx_jobs_type_status ON jobs(type, status);
+
+-- ============================================================
+-- Analysis Cache
+-- ============================================================
+CREATE TABLE analysis_cache (
+    id              TEXT PRIMARY KEY,                -- UUID
+    file_path       TEXT NOT NULL,                   -- Original file path
+    content_hash    TEXT NOT NULL,                   -- SHA-256 of file content (first 64KB + size)
+    analysis_type   TEXT NOT NULL,                   -- 'content', 'lufs', 'luma', 'rgb', 'custom'
+    custom_prompt   TEXT,                            -- Custom prompt hash (for custom analysis)
+    provider        TEXT NOT NULL DEFAULT 'gemini',  -- Analysis provider
+    blob_path       TEXT NOT NULL,                   -- Path to result file in blobs/
+    created_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    expires_at      TEXT,                            -- Optional TTL (null = never expires)
+    file_size_bytes INTEGER NOT NULL DEFAULT 0,
+    file_modified   TEXT NOT NULL,                   -- Source file mtime at analysis time
+    metadata_json   TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE UNIQUE INDEX idx_analysis_cache_lookup
+    ON analysis_cache(content_hash, analysis_type, custom_prompt);
+CREATE INDEX idx_analysis_cache_path ON analysis_cache(file_path);
+CREATE INDEX idx_analysis_cache_expires ON analysis_cache(expires_at)
+    WHERE expires_at IS NOT NULL;
+
+-- ============================================================
+-- Transcription Cache
+-- ============================================================
+CREATE TABLE transcription_cache (
+    id              TEXT PRIMARY KEY,
+    file_path       TEXT NOT NULL,
+    content_hash    TEXT NOT NULL,
+    provider        TEXT NOT NULL,                   -- 'assemblyai', 'gemini-3-pro'
+    language        TEXT,                            -- BCP-47 code or null for auto-detect
+    expected_speakers INTEGER,
+    blob_path       TEXT NOT NULL,
+    created_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    duration_seconds REAL,                           -- Duration of transcribed audio
+    word_count      INTEGER,
+    speaker_count   INTEGER,
+    file_modified   TEXT NOT NULL,
+    metadata_json   TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE UNIQUE INDEX idx_transcription_cache_lookup
+    ON transcription_cache(content_hash, provider);
+CREATE INDEX idx_transcription_cache_path ON transcription_cache(file_path);
+
+-- ============================================================
+-- Plugin Connections
+-- ============================================================
+CREATE TABLE plugin_connections (
+    id              TEXT PRIMARY KEY,
+    plugin_type     TEXT NOT NULL,                   -- 'premiere', 'resolve', 'fcp'
+    plugin_version  TEXT NOT NULL,
+    nle_version     TEXT,
+    connected_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    disconnected_at TEXT,
+    last_heartbeat  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    session_id      TEXT,
+    api_version     TEXT NOT NULL DEFAULT 'v1',
+    metadata_json   TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE INDEX idx_connections_active ON plugin_connections(disconnected_at)
+    WHERE disconnected_at IS NULL;
+
+-- ============================================================
+-- User Preferences
+-- ============================================================
+CREATE TABLE user_preferences (
+    key             TEXT PRIMARY KEY,
+    value           TEXT NOT NULL,                   -- JSON-encoded value
+    updated_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+-- ============================================================
+-- Collaboration Sessions (for Feature 1: Real-Time Collaboration)
+-- ============================================================
+CREATE TABLE collaboration_sessions (
+    id              TEXT PRIMARY KEY,
+    workspace_id    TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    relay_server    TEXT NOT NULL,                   -- wss://collab.wf.io or self-hosted URL
+    participant_id  TEXT NOT NULL,
+    display_name    TEXT NOT NULL,
+    role            TEXT NOT NULL DEFAULT 'editor',  -- 'owner', 'editor', 'viewer'
+    joined_at       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    left_at         TEXT,
+    status          TEXT NOT NULL DEFAULT 'active',  -- 'active', 'idle', 'offline'
+    metadata_json   TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE INDEX idx_collab_workspace ON collaboration_sessions(workspace_id);
+CREATE INDEX idx_collab_active ON collaboration_sessions(status)
+    WHERE status = 'active';
+
+-- ============================================================
+-- Rights Records (for Feature 15: Footage Licensing)
+-- ============================================================
+CREATE TABLE rights_records (
+    id              TEXT PRIMARY KEY,
+    file_path       TEXT NOT NULL,
+    content_hash    TEXT NOT NULL,
+    license_type    TEXT NOT NULL,                   -- 'royalty_free', 'rights_managed', 'editorial', 'owned', 'unknown'
+    source          TEXT,                            -- Where the license was obtained
+    expires_at      TEXT,                            -- License expiration (null = perpetual)
+    usage_terms     TEXT,                            -- Human-readable terms
+    attribution     TEXT,                            -- Required attribution text
+    restrictions    TEXT NOT NULL DEFAULT '[]',      -- JSON array of restriction strings
+    created_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    verified        INTEGER NOT NULL DEFAULT 0       -- Has a human verified this record
+);
+
+CREATE INDEX idx_rights_content_hash ON rights_records(content_hash);
+CREATE INDEX idx_rights_expiring ON rights_records(expires_at)
+    WHERE expires_at IS NOT NULL;
+
+-- ============================================================
+-- Schema Version Tracking
+-- ============================================================
+CREATE TABLE schema_migrations (
+    version         INTEGER PRIMARY KEY,
+    applied_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    description     TEXT NOT NULL,
+    checksum        TEXT NOT NULL                    -- SHA-256 of migration SQL
+);
+```
+
+### Migration System
+
+Migrations use a lightweight Alembic-inspired system without the Alembic dependency (to avoid shipping a Python package manager in the frozen binary).
+
+```python
+from dataclasses import dataclass
+from pathlib import Path
+import hashlib
+import sqlite3
+
+@dataclass
+class Migration:
+    version: int
+    description: str
+    up_sql: str
+    down_sql: str
+
+    @property
+    def checksum(self) -> str:
+        return hashlib.sha256(self.up_sql.encode()).hexdigest()
+
+class MigrationRunner:
+    """Runs forward-only migrations on the SQLite database."""
+
+    def __init__(self, db_path: Path, migrations_dir: Path):
+        self.db_path = db_path
+        self.migrations = self._load_migrations(migrations_dir)
+
+    def _load_migrations(self, migrations_dir: Path) -> list[Migration]:
+        """Load migration files sorted by version number."""
+        migrations = []
+        for sql_file in sorted(migrations_dir.glob("*.sql")):
+            # Filename format: 001_initial_schema.sql
+            version = int(sql_file.stem.split("_")[0])
+            content = sql_file.read_text()
+            # Split on -- DOWN marker
+            parts = content.split("-- DOWN")
+            up_sql = parts[0].strip()
+            down_sql = parts[1].strip() if len(parts) > 1 else ""
+            desc = sql_file.stem.split("_", 1)[1].replace("_", " ")
+            migrations.append(Migration(version=version, description=desc,
+                                         up_sql=up_sql, down_sql=down_sql))
+        return migrations
+
+    def get_current_version(self, conn: sqlite3.Connection) -> int:
+        """Return the highest applied migration version, or 0 if none."""
+        try:
+            row = conn.execute(
+                "SELECT MAX(version) FROM schema_migrations"
+            ).fetchone()
+            return row[0] or 0
+        except sqlite3.OperationalError:
+            return 0  # Table doesn't exist yet
+
+    def migrate(self) -> list[int]:
+        """Apply all pending migrations. Returns list of applied versions."""
+        conn = sqlite3.connect(str(self.db_path))
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA foreign_keys = ON")
+
+        current = self.get_current_version(conn)
+        applied = []
+
+        for migration in self.migrations:
+            if migration.version <= current:
+                continue
+            try:
+                conn.executescript(migration.up_sql)
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, description, checksum) VALUES (?, ?, ?)",
+                    (migration.version, migration.description, migration.checksum),
+                )
+                conn.commit()
+                applied.append(migration.version)
+            except Exception as e:
+                conn.rollback()
+                raise MigrationError(
+                    f"Migration {migration.version} ({migration.description}) failed: {e}"
+                ) from e
+
+        conn.close()
+        return applied
+
+class MigrationError(Exception):
+    pass
+```
+
+### Backup Strategy
+
+```python
+@dataclass
+class BackupConfig:
+    enabled: bool = True
+    frequency: str = "daily"              # "daily", "weekly", "on_startup"
+    max_backups: int = 7                  # Keep last 7 daily backups
+    backup_dir: str = "~/.wideframe/backups/db/"
+    backup_before_migration: bool = True  # Always backup before schema migration
+    compress: bool = True                 # gzip compression
+
+    # Backup procedure:
+    # 1. Use SQLite's online backup API (sqlite3_backup_init) — safe during active reads/writes
+    # 2. The backup captures a consistent snapshot even if the WAL has uncommitted pages
+    # 3. Compress with gzip if enabled (~70% size reduction for typical databases)
+    # 4. Name format: wideframe-YYYY-MM-DD.db.gz (or .db if uncompressed)
+    # 5. After successful backup, prune old backups beyond max_backups
+    # 6. Log backup completion: size, duration, file count
+```
+
+**Backup is non-blocking.** SQLite's online backup API operates on a snapshot — readers and writers continue without interruption. The backend schedules backups at startup and once every 24 hours thereafter.
+
+### Cache Invalidation
+
+Two strategies depending on the data type:
+
+**Content-hash-based (analysis and transcription):**
+The cache key includes a content hash computed from the first 64KB of the file plus its total size. If the file changes (re-encoded, trimmed, appended), the hash changes and the old cache entry becomes a miss. Stale entries are not actively deleted — they are cleaned up by the orphan detection sweep.
+
+**TTL-based (custom prompt analysis):**
+Custom-prompt analyses have an optional `expires_at` field. The backend checks this on cache lookup and treats expired entries as misses. Expired entries are cleaned up in the daily maintenance sweep.
+
+```python
+@dataclass
+class CacheInvalidationRules:
+    content_analysis: str = "content-hash (changes only when file content changes)"
+    transcription: str = "content-hash (re-transcribe only if file changes)"
+    custom_prompt: str = "content-hash + prompt-hash (re-analyze if file or prompt changes)"
+    lufs_analysis: str = "content-hash (audio content dependent)"
+    luma_analysis: str = "content-hash (video content dependent)"
+    rgb_analysis: str = "content-hash (video content dependent)"
+
+    stale_entry_behavior: str = "Ignored on lookup, cleaned up in daily sweep"
+    orphan_detection_interval: str = "Daily at 3:00 AM local time (or on startup)"
+```
+
+### Orphan Detection and Data Cleanup
+
+```python
+@dataclass
+class CleanupPolicy:
+    """Configurable data retention and cleanup rules."""
+    orphan_scan_interval_hours: int = 24
+    orphan_grace_period_days: int = 7    # Don't delete orphans immediately
+    max_blob_age_days: int | None = None # None = keep forever
+    max_db_size_mb: int | None = None    # None = no limit
+    cleanup_on_startup: bool = True
+
+    # Orphan detection algorithm:
+    # 1. Scan all blob files in data/blobs/
+    # 2. For each blob, check if a corresponding cache entry exists in SQLite
+    # 3. If no cache entry: the blob is orphaned
+    #    (likely from a crashed write that created the blob but didn't insert the row)
+    # 4. If orphaned for > grace_period_days: delete the blob file
+    # 5. Also scan cache entries: if the blob file is missing, delete the cache row
+    #
+    # Workspace-aware cleanup:
+    # 6. Scan analysis_cache entries where file_path references a deleted workspace
+    # 7. Mark these entries as orphaned (the source workspace no longer exists)
+    # 8. After grace period, delete the cache entry and its blob
+```
+
+### Concurrency Model
+
+SQLite with WAL mode supports concurrent reads and serialized writes. The FastAPI backend runs async with multiple concurrent request handlers, requiring careful connection management.
+
+```python
+from dataclasses import dataclass
+import sqlite3
+import threading
+from contextlib import contextmanager
+
+@dataclass
+class DatabaseConfig:
+    path: str = "~/.wideframe/data/wideframe.db"
+    wal_mode: bool = True
+    busy_timeout_ms: int = 5000
+    max_read_connections: int = 4        # Pool of read-only connections
+    journal_size_limit_bytes: int = 67108864  # 64MB WAL file limit
+
+class ConnectionPool:
+    """Thread-safe SQLite connection pool for the FastAPI async context.
+
+    Write operations use a single dedicated connection with a threading lock.
+    Read operations use a pool of read-only connections.
+    This matches SQLite's concurrency model: multiple readers, single writer.
+    """
+
+    def __init__(self, config: DatabaseConfig):
+        self._config = config
+        self._write_lock = threading.Lock()
+        self._write_conn: sqlite3.Connection | None = None
+        self._read_pool: list[sqlite3.Connection] = []
+        self._read_semaphore = threading.Semaphore(config.max_read_connections)
+
+    def _create_connection(self, readonly: bool = False) -> sqlite3.Connection:
+        uri = f"file:{self._config.path}"
+        if readonly:
+            uri += "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute(f"PRAGMA busy_timeout = {self._config.busy_timeout_ms}")
+        if not readonly:
+            conn.execute(f"PRAGMA journal_size_limit = {self._config.journal_size_limit_bytes}")
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    @contextmanager
+    def read(self):
+        """Acquire a read-only connection from the pool."""
+        self._read_semaphore.acquire()
+        conn = self._create_connection(readonly=True)
+        try:
+            yield conn
+        finally:
+            conn.close()
+            self._read_semaphore.release()
+
+    @contextmanager
+    def write(self):
+        """Acquire the single write connection with exclusive lock."""
+        with self._write_lock:
+            if self._write_conn is None:
+                self._write_conn = self._create_connection(readonly=False)
+            try:
+                yield self._write_conn
+                self._write_conn.commit()
+            except Exception:
+                self._write_conn.rollback()
+                raise
+```
+
+### Workspace Export/Import (Portability)
+
+```python
+@dataclass
+class WorkspaceArchive:
+    """Portable workspace archive for sharing or backup."""
+    format: str = "zip"
+    includes: list[str] = None
+    excludes: list[str] = None
+
+    def __post_init__(self):
+        if self.includes is None:
+            self.includes = [
+                "BRIEF.md",
+                "sequences/*.wfseq.json",        # Sequence definitions
+                "analysis/",                      # Analysis results and transcripts
+                "bins/",                           # Bin structure (symlinks as metadata)
+                ".caldata/workspace.json",        # Workspace identity
+            ]
+        if self.excludes is None:
+            self.excludes = [
+                "source/",                         # Source media (too large, user re-links)
+                "renders/",                        # Rendered outputs (regenerable)
+                "*.mp4", "*.mov", "*.wav",         # Media files anywhere in tree
+                "*.mxf", "*.avi", "*.prores",
+            ]
+
+    # Export procedure:
+    # 1. Create zip archive at user-specified path
+    # 2. Include all files matching self.includes, excluding self.excludes
+    # 3. For symlinks in bins/: store the symlink target path as metadata
+    #    (the actual file is not included — it is source media)
+    # 4. Include a manifest.json with:
+    #    - workspace name, description, creation date
+    #    - list of source media paths (so the importer knows what to re-link)
+    #    - backend version that created the archive
+    #    - total source media size (informational)
+    # 5. Include relevant rows from SQLite (analysis_cache, transcription_cache
+    #    for files in this workspace) as exported_db.json
+    #
+    # Import procedure:
+    # 1. Unzip to ~/Documents/Wideframe/{workspace_name}/
+    # 2. Restore workspace directory structure
+    # 3. Import analysis/transcription cache entries into SQLite
+    # 4. Prompt user to re-link source media:
+    #    "This workspace references 23 source files. Select the folder
+    #     containing them to restore links."
+    # 5. Recreate bins/ symlinks using stored target paths
+    #    (adjust for new source locations if the user's paths differ)
+```
+
+---
+
+## Section 4: API Versioning and Backward Compatibility
+
+The backend exposes a REST + WebSocket API consumed by three independently-updatable NLE plugins. API versioning ensures that an older plugin continues to work against a newer backend, and that breaking changes are introduced without disrupting active users. This section specifies the versioning scheme, negotiation protocol, deprecation lifecycle, and SDK generation pipeline.
+
+### Versioning Scheme
+
+URL-path versioning: every REST endpoint is prefixed with `/api/v{N}/`. WebSocket connections include a version field in the handshake.
+
+```python
+from dataclasses import dataclass, field
+from datetime import date
+
+@dataclass
+class APIVersion:
+    major: int                           # Breaking changes increment this
+    status: str                          # "current", "deprecated", "sunset"
+    introduced: date                     # When this version was released
+    deprecated_on: date | None = None    # When deprecation was announced
+    sunset_on: date | None = None        # When this version stops working
+    changelog_url: str = ""
+
+API_VERSIONS = [
+    APIVersion(
+        major=1,
+        status="current",
+        introduced=date(2026, 6, 1),
+    ),
+]
+```
+
+**When to bump the major version:**
+
+| Change Type | Example | Major Bump? |
+|-------------|---------|-------------|
+| Add new endpoint | `POST /api/v1/generate/storyboard` | No |
+| Add optional field to response | `clip.color_space` added to timeline read | No |
+| Add optional field to request | `include_waveform` param on analyze | No |
+| Remove field from response | `clip.legacy_id` dropped | **Yes** |
+| Rename field | `clip.position_seconds` -> `clip.start_seconds` | **Yes** |
+| Change field type | `clip.speed` from float to object (for ramp support) | **Yes** |
+| Remove endpoint | `DELETE /api/v1/legacy/export` | **Yes** |
+| Change error response schema | Different error envelope structure | **Yes** |
+| Change WebSocket message schema | `job_progress.percent` -> `job_progress.fraction` | **Yes** |
+| Change authentication mechanism | Token format change | **Yes** |
+
+### Version Negotiation Protocol
+
+On initial connection (both REST and WebSocket), the plugin declares its supported API version range. The backend responds with the version it will use.
+
+```python
+@dataclass
+class VersionNegotiationRequest:
+    """Sent by plugin in WebSocket handshake or X-API-Version header."""
+    min_version: int          # Oldest API version the plugin supports
+    max_version: int          # Newest API version the plugin supports
+    plugin_type: str          # "premiere", "resolve", "fcp"
+    plugin_version: str       # "1.2.0"
+
+@dataclass
+class VersionNegotiationResponse:
+    """Returned by backend."""
+    negotiated_version: int   # The version both sides will use
+    backend_version: str      # "1.3.0"
+    deprecated_warnings: list[str]  # e.g., ["v1 is deprecated, sunset 2027-01-01"]
+    feature_flags: dict[str, bool]  # Capabilities the plugin can conditionally enable
+
+# Negotiation algorithm:
+# 1. Backend computes: intersection = range(request.min, request.max+1) & supported_versions
+# 2. If intersection is non-empty: use max(intersection) — newest mutually supported version
+# 3. If intersection is empty: return 409 Conflict with supported_versions in body
+#    Plugin shows: "This plugin version is not compatible with the installed backend.
+#                   Please update the plugin (or the backend)."
+```
+
+**REST version negotiation:**
+
+```
+# Plugin sends (header-based, fallback to URL):
+GET /api/v1/workspace/list
+X-API-Version: min=1,max=2
+X-Plugin-Type: premiere
+X-Plugin-Version: 1.2.0
+
+# Backend responds:
+200 OK
+X-API-Version-Used: 1
+X-API-Version-Deprecated: true
+X-API-Version-Sunset: 2027-01-01
+X-API-Upgrade-Available: 2
+```
+
+**WebSocket version negotiation:**
+
+```json
+// Plugin sends first message after connection:
+{
+  "type": "handshake",
+  "min_api_version": 1,
+  "max_api_version": 2,
+  "plugin_type": "premiere",
+  "plugin_version": "1.2.0",
+  "auth_token": "wf_tok_..."
+}
+
+// Backend responds:
+{
+  "type": "handshake_ack",
+  "api_version": 1,
+  "backend_version": "1.3.0",
+  "session_id": "sess_abc123",
+  "deprecated": true,
+  "sunset_date": "2027-01-01",
+  "feature_flags": {
+    "storyboard_generation": true,
+    "multicam_auto_sync": true,
+    "collaboration": false
+  }
+}
+```
+
+### Deprecation Policy
+
+```python
+@dataclass
+class DeprecationPolicy:
+    support_window_months: int = 6       # v(N-1) supported for 6 months after v(N) ships
+    sunset_grace_period_months: int = 3  # After deprecation announcement, 3 months before removal
+    minimum_notice_days: int = 90        # Must announce deprecation 90+ days before sunset
+
+    # Deprecation timeline for API v1 when v2 ships:
+    # Day 0:   v2 released. v1 status = "deprecated". v2 status = "current".
+    # Day 0:   All v1 responses include X-API-Version-Deprecated: true header.
+    # Day 0:   Plugin shows non-intrusive banner: "A newer API version is available.
+    #           Update the plugin for improved features."
+    # Month 3: Plugin shows persistent warning: "This plugin version will stop
+    #           working on [sunset date]. Please update."
+    # Month 6: v1 status = "sunset". Backend returns 410 Gone for all v1 requests.
+    #           Plugin shows blocking error: "This plugin version is no longer
+    #           supported. Please update to continue using Wideframe."
+
+    # Exception: security-critical changes may have accelerated deprecation (30 days)
+    # with a required update flag in the update check response.
+```
+
+### Backward Compatibility in Response Schemas
+
+New fields are always added with defaults so older plugins that do not expect them are unaffected:
+
+```python
+@dataclass
+class ClipResponse_v1:
+    """v1 response schema — baseline."""
+    id: str
+    source_path: str
+    position_seconds: float
+    duration_seconds: float
+    trim_start_seconds: float
+    trim_end_seconds: float
+    volume_db: float
+    speed: float
+    opacity: float
+
+@dataclass
+class ClipResponse_v2(ClipResponse_v1):
+    """v2 adds fields — v1 clients ignore them (additive change, non-breaking
+    if served on v1 endpoint; breaking only if v1 fields are removed)."""
+    color_space: str = "rec709"          # New in v2
+    hdr_metadata: dict | None = None     # New in v2
+    speed_ramp: list[dict] | None = None # New in v2 (replaces scalar speed)
+
+    # BREAKING in v2: speed is now deprecated in favor of speed_ramp.
+    # v1 endpoint: continues to return speed as a float, ignores speed_ramp.
+    # v2 endpoint: returns speed_ramp (list of keyframes), speed field removed.
+```
+
+### Feature Flags
+
+The backend advertises capabilities that plugins can conditionally enable. This decouples feature rollout from API version bumps.
+
+```python
+@dataclass
+class FeatureFlag:
+    name: str
+    description: str
+    default: bool
+    requires_api_version: int | None = None
+    requires_subscription: str | None = None   # "pro", "team", or None for all
+
+FEATURE_FLAGS = [
+    FeatureFlag("storyboard_generation", "AI-powered storyboard from script", True, requires_api_version=1),
+    FeatureFlag("multicam_auto_sync", "Automatic multicam angle sync via audio correlation", True),
+    FeatureFlag("collaboration", "Real-time workspace collaboration", False, requires_subscription="team"),
+    FeatureFlag("voice_control", "Voice dictation for editing commands", False),
+    FeatureFlag("local_ml_models", "On-device ML for offline analysis", False),
+    FeatureFlag("smart_conforming", "Automatic media conform and relink", True),
+    FeatureFlag("speed_ramp_editing", "Keyframed speed ramp support", False, requires_api_version=2),
+]
+
+# Plugin usage:
+# if (handshake.feature_flags.get("collaboration")):
+#     show_collaboration_panel()
+# else:
+#     hide_collaboration_panel()  # or show "upgrade to Team" prompt
+```
+
+### SDK Generation
+
+The backend auto-generates an OpenAPI 3.1 specification from FastAPI route definitions. This spec drives type-safe client generation for all three plugin languages.
+
+```python
+@dataclass
+class SDKGenerationPipeline:
+    openapi_source: str = "http://localhost:PORT/openapi.json"  # FastAPI auto-generates this
+
+    targets: list[dict] = None
+
+    def __post_init__(self):
+        if self.targets is None:
+            self.targets = [
+                {
+                    "language": "typescript",
+                    "generator": "openapi-typescript-codegen",
+                    "output": "packages/premiere-plugin/src/generated/api.ts",
+                    "config": {"httpClient": "fetch", "useOptions": True},
+                    "consumer": "Premiere UXP plugin",
+                },
+                {
+                    "language": "swift",
+                    "generator": "swift-openapi-generator",
+                    "output": "packages/fcp-extension/Shared/Generated/",
+                    "config": {"accessModifier": "internal"},
+                    "consumer": "FCP Workflow Extension",
+                },
+                {
+                    "language": "python",
+                    "generator": "datamodel-code-generator",
+                    "output": "packages/resolve-plugin/src/generated/models.py",
+                    "config": {"target-python-version": "3.12", "use-standard-collections": True},
+                    "consumer": "Resolve Python bridge",
+                },
+            ]
+
+    # CI integration:
+    # 1. On every PR that modifies packages/backend/api/: regenerate all SDKs
+    # 2. If generated code differs from committed code: fail the PR check
+    #    with message "API schema changed — run `make generate-sdks` and commit"
+    # 3. This ensures SDK code is always in sync with the backend
+```
+
+### Backward Compatibility Testing
+
+```python
+@dataclass
+class CompatibilityTestMatrix:
+    """CI runs old plugin versions against the new backend to detect regressions."""
+    test_combinations: list[dict] = None
+
+    def __post_init__(self):
+        if self.test_combinations is None:
+            self.test_combinations = [
+                # Current plugin + current backend (standard CI)
+                {"plugin": "HEAD", "backend": "HEAD"},
+                # Previous release plugin + current backend (backward compat)
+                {"plugin": "v1.1.0", "backend": "HEAD"},
+                {"plugin": "v1.0.0", "backend": "HEAD"},
+                # Current plugin + previous backend (forward compat — informational only)
+                {"plugin": "HEAD", "backend": "v1.1.0"},
+            ]
+
+    # Implementation:
+    # 1. CI job checks out the old plugin version from its release tag
+    # 2. Starts the current (HEAD) backend
+    # 3. Runs the old plugin's integration test suite against the live backend
+    # 4. Any failures indicate a backward compatibility regression
+    # 5. The job is advisory (warning) not blocking — some intentional breaks
+    #    are expected when sunsetting old API versions
+```
+
+### API Changelog Automation
+
+```bash
+# Compare OpenAPI specs between current branch and main
+# Run as part of CI to detect API changes
+
+# 1. Generate current spec
+cd packages/backend && python -c "from server import app; import json; print(json.dumps(app.openapi()))" > /tmp/openapi-current.json
+
+# 2. Fetch main branch spec
+git show main:packages/backend/openapi-snapshot.json > /tmp/openapi-main.json
+
+# 3. Diff using oasdiff
+oasdiff diff /tmp/openapi-main.json /tmp/openapi-current.json --format yaml
+
+# 4. Check for breaking changes
+oasdiff breaking /tmp/openapi-main.json /tmp/openapi-current.json --fail-on ERR
+
+# Output example:
+# BREAKING: GET /api/v1/timeline/read response property 'clip.legacy_id' removed
+# BREAKING: POST /api/v1/analyze request property 'priority' type changed from string to integer
+# NON-BREAKING: POST /api/v1/generate/storyboard endpoint added
+# NON-BREAKING: GET /api/v1/workspace/{id} response property 'last_sync_at' added
+```
+
+---
+
+## Section 5: Plugin-to-Backend Authentication
+
+Plugins must authenticate to the local backend server. While localhost communication is inherently safer than network communication, it is not inherently secure. This section specifies the threat model, token-based authentication, and security hardening for both local and collaboration modes.
+
+### Threat Model
+
+```python
+@dataclass
+class ThreatScenario:
+    name: str
+    vector: str
+    impact: str
+    mitigation: str
+
+THREAT_SCENARIOS = [
+    ThreatScenario(
+        name="Local port scanning by malicious app",
+        vector="Malware on the same machine scans localhost ports, discovers the backend, "
+               "and issues API requests to exfiltrate analysis results or conversation history.",
+        impact="HIGH — conversation history and analysis results may contain sensitive content "
+               "(unreleased footage metadata, confidential project names).",
+        mitigation="Session token required on all requests. Token stored in a file readable only "
+                   "by the current user (chmod 600). Malware running as a different user cannot read it.",
+    ),
+    ThreatScenario(
+        name="Same-user malicious app",
+        vector="A rogue application running as the same user reads the token file and "
+               "impersonates a plugin.",
+        impact="HIGH — same as above. This is the hardest scenario to defend against because "
+               "same-user processes share filesystem permissions.",
+        mitigation="macOS Keychain storage with per-application ACL. The Keychain item is created "
+                   "with access restricted to the backend binary's code signature. Other apps "
+                   "trigger a Keychain access prompt. Defense in depth, not absolute.",
+    ),
+    ThreatScenario(
+        name="Collaboration mode network exposure",
+        vector="When collaboration mode is enabled, the backend may bind to 0.0.0.0 instead "
+               "of 127.0.0.1 to accept connections from other machines on the LAN.",
+        impact="CRITICAL — any machine on the LAN could access the API.",
+        mitigation="Collaboration mode uses mutual TLS with pre-shared certificates. API key "
+                   "required in addition to session token. Backend never binds to 0.0.0.0 in "
+                   "default (local-only) mode — collaboration relay handles cross-machine traffic.",
+    ),
+    ThreatScenario(
+        name="WebSocket hijacking via browser",
+        vector="A malicious webpage opened in the user's browser makes a WebSocket connection "
+               "to localhost:PORT. Browsers allow WebSocket connections to localhost.",
+        impact="MEDIUM — could eavesdrop on real-time events or inject commands.",
+        mitigation="Origin header validation on WebSocket upgrade. Backend rejects connections "
+                   "where Origin is not null/empty (browser connections always include Origin). "
+                   "Plugin connections from UXP/Swift/Python do not set Origin.",
+    ),
+    ThreatScenario(
+        name="Token leakage via log files",
+        vector="Session token accidentally logged to disk, readable by support staff "
+               "when user shares debug bundle.",
+        impact="LOW — token is session-scoped and rotated on restart.",
+        mitigation="Token values are never logged. Logging framework replaces any string matching "
+                   "the token pattern (wf_tok_*) with [REDACTED].",
+    ),
+]
+```
+
+### Token Lifecycle
+
+```python
+from dataclasses import dataclass
+import secrets
+import os
+import stat
+from pathlib import Path
+
+@dataclass
+class SessionToken:
+    value: str                # 256-bit random token, hex-encoded (64 chars)
+    created_at: str           # ISO 8601
+    backend_pid: int          # PID of the backend that created this token
+    valid: bool = True
+
+    @staticmethod
+    def generate() -> "SessionToken":
+        from datetime import datetime, timezone
+        return SessionToken(
+            value=f"wf_tok_{secrets.token_hex(32)}",
+            created_at=datetime.now(timezone.utc).isoformat(),
+            backend_pid=os.getpid(),
+        )
+
+TOKEN_FILE_PATH = Path("~/.wideframe/session_token").expanduser()
+
+def write_token(token: SessionToken) -> None:
+    """Write token to disk with restrictive permissions."""
+    TOKEN_FILE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    # Write atomically: temp file, then rename
+    tmp_path = TOKEN_FILE_PATH.with_suffix(".tmp")
+    tmp_path.write_text(token.value)
+    # chmod 600: owner read/write only
+    os.chmod(tmp_path, stat.S_IRUSR | stat.S_IWUSR)
+    tmp_path.rename(TOKEN_FILE_PATH)
+
+def read_token() -> str | None:
+    """Read token from disk. Returns None if file doesn't exist or is unreadable."""
+    try:
+        return TOKEN_FILE_PATH.read_text().strip()
+    except (FileNotFoundError, PermissionError):
+        return None
+
+# Token lifecycle:
+# 1. Backend starts → generates new SessionToken → writes to TOKEN_FILE_PATH
+# 2. Plugin starts → reads TOKEN_FILE_PATH → includes token in all HTTP/WS requests
+# 3. Backend validates token on every request → rejects if mismatch
+# 4. Backend restarts → new token generated → old token invalidated
+# 5. Plugin detects 401 → re-reads TOKEN_FILE_PATH → retries with new token
+# 6. If retry succeeds: seamless reconnection
+# 7. If retry fails: plugin shows "Backend restarted. Reconnecting..."
+```
+
+### Authentication Flow
+
+```
+Plugin Startup:
+┌────────────┐     ┌──────────────────┐     ┌────────────────────┐
+│ Plugin     │     │ Token File       │     │ Backend            │
+│ launches   │────▶│ ~/.wideframe/    │────▶│ (validates token)  │
+│            │read │ session_token    │     │                    │
+└────────────┘     └──────────────────┘     └────────────────────┘
+      │                                            │
+      │         POST /api/v1/chat                  │
+      │         Authorization: Bearer wf_tok_...   │
+      ├───────────────────────────────────────────▶│
+      │                                            │
+      │         200 OK (token valid)               │
+      │◀───────────────────────────────────────────┤
+      │                                            │
+      │  or     401 Unauthorized (token invalid)   │
+      │◀───────────────────────────────────────────┤
+      │                                            │
+      │  Re-read token file, retry                 │
+      ├───────────────────────────────────────────▶│
+      │                                            │
+
+WebSocket Handshake:
+      │  ws://localhost:PORT/events                │
+      │  + auth_token in handshake message         │
+      ├───────────────────────────────────────────▶│
+      │                                            │
+      │  handshake_ack (accepted)                  │
+      │◀───────────────────────────────────────────┤
+      │                                            │
+      │  or connection closed with 4001            │
+      │  (auth_failed)                             │
+      │◀───────────────────────────────────────────┤
+```
+
+### Persistent Token Storage (macOS Keychain)
+
+For scenarios where the token file approach is insufficient (e.g., sandboxed FCP extension cannot read arbitrary filesystem paths), the token is also stored in macOS Keychain:
+
+```python
+@dataclass
+class KeychainTokenConfig:
+    service_name: str = "com.wideframe.backend.session"
+    account_name: str = "session-token"
+    access_group: str = "TEAMID.com.wideframe.shared"  # Shared access group for all plugins
+
+    # Keychain storage provides:
+    # 1. Cross-process access: all three plugins and the backend share the same Keychain item
+    # 2. Sandbox-compatible: FCP extension can read Keychain items in its access group
+    # 3. User-locked: Keychain items are encrypted with the user's login password
+    # 4. Application ACL: the Keychain item's ACL can restrict which code signatures can read it
+    #
+    # The backend writes the token to BOTH the file and the Keychain.
+    # Plugins try the file first (faster), fall back to Keychain (works in sandbox).
+```
+
+### Request Authentication Middleware
+
+```python
+from fastapi import Request, HTTPException, WebSocket
+from starlette.middleware.base import BaseHTTPMiddleware
+
+class AuthMiddleware(BaseHTTPMiddleware):
+    """Validates session token on every HTTP request."""
+
+    EXEMPT_PATHS = {"/health", "/openapi.json", "/docs"}
+
+    def __init__(self, app, token_provider):
+        super().__init__(app)
+        self.token_provider = token_provider
+
+    async def dispatch(self, request: Request, call_next):
+        if request.url.path in self.EXEMPT_PATHS:
+            return await call_next(request)
+
+        auth_header = request.headers.get("Authorization", "")
+        if not auth_header.startswith("Bearer "):
+            raise HTTPException(status_code=401, detail="Missing authorization token")
+
+        token = auth_header.removeprefix("Bearer ").strip()
+        if token != self.token_provider.current_token:
+            raise HTTPException(status_code=401, detail="Invalid session token")
+
+        # Track plugin identity for audit logging
+        request.state.plugin_type = request.headers.get("X-Plugin-Type", "unknown")
+        request.state.plugin_version = request.headers.get("X-Plugin-Version", "unknown")
+
+        return await call_next(request)
+
+async def authenticate_websocket(websocket: WebSocket, token_provider) -> bool:
+    """Validate token in WebSocket handshake message. Returns False if auth fails."""
+    try:
+        handshake = await asyncio.wait_for(websocket.receive_json(), timeout=5.0)
+        if handshake.get("type") != "handshake":
+            return False
+        if handshake.get("auth_token") != token_provider.current_token:
+            await websocket.close(code=4001, reason="Authentication failed")
+            return False
+        return True
+    except (asyncio.TimeoutError, Exception):
+        await websocket.close(code=4001, reason="Handshake timeout")
+        return False
+```
+
+### Rate Limiting
+
+```python
+from dataclasses import dataclass
+from collections import defaultdict
+import time
+
+@dataclass
+class RateLimitConfig:
+    requests_per_second: int = 50        # Per-plugin limit
+    burst_size: int = 100                # Allow short bursts
+    websocket_messages_per_second: int = 30
+    chat_requests_per_minute: int = 20   # LLM calls are expensive
+
+    # Rate limit is per plugin_type (not per connection).
+    # A Premiere plugin making 50 req/s and a Resolve plugin making 50 req/s
+    # are independently rate-limited (100 total to backend is fine).
+    #
+    # When rate limit is exceeded:
+    # - HTTP: 429 Too Many Requests with Retry-After header
+    # - WebSocket: error message { "type": "rate_limited", "retry_after_ms": 1000 }
+    #
+    # Rate limiting protects against:
+    # 1. Runaway plugin loops (bug causing infinite request cycle)
+    # 2. Excessive polling (plugin checking job status too frequently)
+    # 3. Resource exhaustion (backend memory/CPU under sustained load)
+```
+
+### Origin Validation (WebSocket Anti-Hijacking)
+
+```python
+@dataclass
+class OriginValidationConfig:
+    allowed_origins: list[str | None] = None
+
+    def __post_init__(self):
+        if self.allowed_origins is None:
+            self.allowed_origins = [
+                None,               # No Origin header (native apps: Python, Swift)
+                "",                 # Empty Origin (some UXP versions)
+                "null",             # Sandboxed contexts
+                # Browser origins are NEVER in this list.
+                # A webpage at evil.com connecting to localhost:PORT would send
+                # Origin: https://evil.com — which is rejected.
+            ]
+
+    def validate(self, origin: str | None) -> bool:
+        return origin in self.allowed_origins
+```
+
+### Audit Logging
+
+```python
+@dataclass
+class AuthAuditEntry:
+    timestamp: str
+    event: str        # "auth_success", "auth_failure", "token_rotated", "rate_limited"
+    plugin_type: str
+    plugin_version: str
+    ip: str           # Always 127.0.0.1 in local mode
+    user_agent: str
+    details: str
+
+    # All auth events are logged to ~/.wideframe/logs/auth.jsonl
+    # This log is included in debug bundles (tokens are redacted).
+    #
+    # Patterns that trigger alerts in the watchdog:
+    # - 5+ auth_failure events in 60 seconds: log WARN "Multiple authentication failures detected"
+    # - Auth failure from unexpected origin: log ERROR "WebSocket connection from unexpected origin"
+    # - Rate limiting triggered repeatedly: log WARN "Plugin {type} repeatedly rate-limited"
+```
+
+---
+
+## Section 6: Accessibility (a11y) Specification
+
+The plugin UI across all three NLEs must meet WCAG 2.1 Level AA compliance. This section specifies keyboard navigation, screen reader support, color requirements, motion sensitivity, text scaling, focus management, and per-component accessibility requirements. Where an NLE's extension framework limits accessibility support, the gap is documented with mitigation.
+
+### Compliance Target and Framework Constraints
+
+```python
+from dataclasses import dataclass
+
+@dataclass
+class A11yPlatformSupport:
+    nle: str
+    technology: str
+    screen_reader_support: str
+    keyboard_nav: str
+    notes: str
+
+A11Y_PLATFORM_MATRIX = [
+    A11yPlatformSupport(
+        nle="Premiere Pro",
+        technology="UXP (HTML/CSS/JS in Chromium)",
+        screen_reader_support="Full — ARIA roles, labels, live regions work via Chromium accessibility tree. "
+                              "VoiceOver reads UXP panel content on macOS.",
+        keyboard_nav="Full — standard HTML tabindex, focus management, keyboard event handlers.",
+        notes="UXP panels are essentially web views. All standard web accessibility techniques apply.",
+    ),
+    A11yPlatformSupport(
+        nle="DaVinci Resolve",
+        technology="Python companion app (web-based UI via localhost HTTP server)",
+        screen_reader_support="Full — companion app is a web page rendered in the system browser or "
+                              "a lightweight webview. ARIA and semantic HTML work as expected.",
+        keyboard_nav="Full — standard web keyboard navigation.",
+        notes="The companion app runs outside Resolve's window. It is not constrained by Resolve's "
+              "accessibility limitations.",
+    ),
+    A11yPlatformSupport(
+        nle="Final Cut Pro",
+        technology="Swift/SwiftUI (Workflow Extension)",
+        screen_reader_support="Full — SwiftUI provides built-in NSAccessibility conformance. "
+                              "VoiceOver support via .accessibilityLabel(), .accessibilityHint(), "
+                              ".accessibilityValue() modifiers.",
+        keyboard_nav="Full — SwiftUI respects system keyboard navigation. Focus management via "
+                     "@FocusState and .focused() modifiers.",
+        notes="SwiftUI's declarative accessibility is the strongest of the three platforms. "
+              "Most elements are automatically accessible.",
+    ),
+]
+```
+
+### Keyboard Navigation
+
+Every interactive element in the plugin UI must be reachable and operable via keyboard alone.
+
+**Tab Order (all plugins):**
+
+```
+1. Connection status indicator (read-only, announced by screen reader)
+2. Chat input field (primary action — receives focus on panel open)
+3. Attach file button
+4. Send button
+5. Chat message list (arrow keys navigate between messages)
+6. Sidebar toggle button
+7. Sidebar items (workspace list, bins, sequences — arrow keys navigate)
+8. Settings button
+9. Settings panel controls (when open)
+```
+
+**Keyboard Shortcuts:**
+
+```python
+@dataclass
+class KeyboardShortcut:
+    keys: str
+    action: str
+    scope: str          # "global" (works anywhere in panel), "chat", "sidebar", "settings"
+    customizable: bool
+
+KEYBOARD_SHORTCUTS = [
+    # Global
+    KeyboardShortcut("Cmd+/",        "Focus chat input",             "global",   True),
+    KeyboardShortcut("Escape",       "Close current overlay/panel",  "global",   False),
+    KeyboardShortcut("Cmd+,",        "Open settings",                "global",   True),
+    KeyboardShortcut("Cmd+B",        "Toggle sidebar",               "global",   True),
+
+    # Chat
+    KeyboardShortcut("Enter",        "Send message",                 "chat",     False),
+    KeyboardShortcut("Shift+Enter",  "New line in message",          "chat",     False),
+    KeyboardShortcut("Cmd+Shift+A",  "Attach file",                  "chat",     True),
+    KeyboardShortcut("Up Arrow",     "Edit last message",             "chat",     False),
+
+    # Message list
+    KeyboardShortcut("J / Down",     "Next message",                 "messages", False),
+    KeyboardShortcut("K / Up",       "Previous message",             "messages", False),
+    KeyboardShortcut("Cmd+C",        "Copy message text",            "messages", False),
+
+    # Sidebar
+    KeyboardShortcut("Up/Down",      "Navigate items",               "sidebar",  False),
+    KeyboardShortcut("Enter",        "Open selected item",           "sidebar",  False),
+    KeyboardShortcut("Right Arrow",  "Expand folder/group",          "sidebar",  False),
+    KeyboardShortcut("Left Arrow",   "Collapse folder/group",        "sidebar",  False),
+]
+```
+
+**Focus Indicators:**
+- All focusable elements display a visible focus ring: 2px solid, high-contrast color (system accent color on macOS, falls back to #005FCC on dark backgrounds, #0040AA on light backgrounds).
+- Focus ring must have a minimum contrast ratio of 3:1 against adjacent colors (WCAG 2.1 SC 1.4.11).
+- The UXP plugin uses `:focus-visible` pseudo-class to show focus rings only for keyboard navigation (not mouse clicks). SwiftUI uses `.focusable()` with a custom `FocusStyle`.
+
+### Screen Reader Support
+
+**ARIA Roles and Labels (Premiere UXP):**
+
+```html
+<!-- Chat panel structure -->
+<div role="main" aria-label="Wideframe Agent">
+  <div role="status" aria-live="polite" aria-label="Connection status">
+    Connected to backend
+  </div>
+
+  <div role="log" aria-label="Chat messages" aria-live="polite" aria-relevant="additions">
+    <div role="article" aria-label="Agent message, 2:30 PM">
+      <p>I've analyzed your footage. Here are the results...</p>
+    </div>
+    <div role="article" aria-label="Your message, 2:31 PM">
+      <p>Build a rough cut from the best moments</p>
+    </div>
+  </div>
+
+  <div role="region" aria-label="Message input">
+    <textarea role="textbox" aria-label="Type a message"
+              aria-describedby="input-help"></textarea>
+    <button aria-label="Attach file">📎</button>
+    <button aria-label="Send message">→</button>
+    <span id="input-help" class="sr-only">
+      Press Enter to send, Shift+Enter for new line
+    </span>
+  </div>
+</div>
+
+<!-- Progress overlay -->
+<div role="progressbar" aria-label="Analyzing 12 clips"
+     aria-valuenow="45" aria-valuemin="0" aria-valuemax="100">
+  45% — Analyzing clip 6 of 12
+</div>
+
+<!-- Sidebar -->
+<nav role="navigation" aria-label="Workspace sidebar">
+  <ul role="tree" aria-label="Workspaces">
+    <li role="treeitem" aria-expanded="true" aria-label="My Project workspace">
+      <ul role="group">
+        <li role="treeitem" aria-label="Sequences folder, 3 items">Sequences</li>
+        <li role="treeitem" aria-label="Bins folder, 5 items">Bins</li>
+      </ul>
+    </li>
+  </ul>
+</nav>
+```
+
+**NSAccessibility (FCP Swift Extension):**
+
+```swift
+// Chat message view
+struct ChatMessageView: View {
+    let message: ChatMessage
+
+    var body: some View {
+        VStack(alignment: .leading) {
+            Text(message.senderName)
+                .font(.caption)
+            Text(message.text)
+                .font(.body)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(message.senderName) said: \(message.text)")
+        .accessibilityHint("Message sent at \(message.formattedTime)")
+        .accessibilityAddTraits(message.isFromAgent ? .isStaticText : .isStaticText)
+    }
+}
+
+// Progress indicator
+struct AnalysisProgressView: View {
+    let progress: Double
+    let description: String
+
+    var body: some View {
+        ProgressView(value: progress)
+            .accessibilityLabel("Analysis progress")
+            .accessibilityValue("\(Int(progress * 100)) percent complete. \(description)")
+    }
+}
+
+// Connection status
+struct ConnectionStatusView: View {
+    @ObservedObject var connection: ConnectionManager
+
+    var body: some View {
+        Circle()
+            .fill(connection.isConnected ? Color.green : Color.red)
+            .frame(width: 8, height: 8)
+            .accessibilityLabel("Backend connection status")
+            .accessibilityValue(connection.isConnected ? "Connected" : "Disconnected")
+            .accessibilityAddTraits(.updatesFrequently)
+    }
+}
+```
+
+### Color Contrast Requirements
+
+```python
+@dataclass
+class ColorContrastSpec:
+    element: str
+    min_ratio: str         # WCAG contrast ratio
+    light_theme: dict      # {"foreground": "#hex", "background": "#hex", "ratio": float}
+    dark_theme: dict
+
+COLOR_SPECS = [
+    ColorContrastSpec(
+        element="Body text",
+        min_ratio="4.5:1 (AA normal text)",
+        light_theme={"foreground": "#1D1D1F", "background": "#FFFFFF", "ratio": 18.1},
+        dark_theme={"foreground": "#F5F5F7", "background": "#1C1C1E", "ratio": 16.4},
+    ),
+    ColorContrastSpec(
+        element="Secondary text (timestamps, metadata)",
+        min_ratio="4.5:1 (AA normal text)",
+        light_theme={"foreground": "#636366", "background": "#FFFFFF", "ratio": 5.0},
+        dark_theme={"foreground": "#AEAEB2", "background": "#1C1C1E", "ratio": 6.8},
+    ),
+    ColorContrastSpec(
+        element="Interactive controls (buttons, links)",
+        min_ratio="3:1 (AA UI components)",
+        light_theme={"foreground": "#007AFF", "background": "#FFFFFF", "ratio": 4.6},
+        dark_theme={"foreground": "#0A84FF", "background": "#1C1C1E", "ratio": 5.2},
+    ),
+    ColorContrastSpec(
+        element="Error state",
+        min_ratio="4.5:1",
+        light_theme={"foreground": "#D70015", "background": "#FFFFFF", "ratio": 6.7},
+        dark_theme={"foreground": "#FF453A", "background": "#1C1C1E", "ratio": 5.1},
+    ),
+    ColorContrastSpec(
+        element="Success state",
+        min_ratio="4.5:1",
+        light_theme={"foreground": "#248A3D", "background": "#FFFFFF", "ratio": 4.7},
+        dark_theme={"foreground": "#30D158", "background": "#1C1C1E", "ratio": 6.2},
+    ),
+    ColorContrastSpec(
+        element="Focus ring",
+        min_ratio="3:1 (against adjacent background)",
+        light_theme={"foreground": "#005FCC", "background": "#F2F2F7", "ratio": 6.1},
+        dark_theme={"foreground": "#409CFF", "background": "#2C2C2E", "ratio": 4.8},
+    ),
+]
+```
+
+**Color-blind safe design rules:**
+- Never use color as the sole indicator of state. Every colored indicator (connection dot, error highlight, success badge) also has a shape, icon, or text label.
+- Error states use a triangle-exclamation icon alongside red color.
+- Success states use a checkmark icon alongside green color.
+- Connection status uses a filled/empty circle shape in addition to green/red color.
+- Progress uses a numeric percentage alongside the colored progress bar.
+
+### Reduced Motion
+
+```python
+@dataclass
+class ReducedMotionSpec:
+    system_setting: str = "NSWorkspace.shared.accessibilityDisplayShouldReduceMotion (macOS)"
+    css_media_query: str = "@media (prefers-reduced-motion: reduce)"
+
+    animations_affected: list[dict] = None
+
+    def __post_init__(self):
+        if self.animations_affected is None:
+            self.animations_affected = [
+                {"animation": "Message slide-in", "default": "slide from bottom, 200ms ease-out",
+                 "reduced": "Instant appear, no motion"},
+                {"animation": "Progress bar fill", "default": "Animated fill with easing",
+                 "reduced": "Instant width change, no animation"},
+                {"animation": "Typing indicator dots", "default": "Bouncing dots animation",
+                 "reduced": "Static ellipsis text '...'"},
+                {"animation": "Panel transitions", "default": "Slide/fade transitions between views",
+                 "reduced": "Instant view swap, no transition"},
+                {"animation": "Sidebar expand/collapse", "default": "Animated height change",
+                 "reduced": "Instant show/hide"},
+                {"animation": "Loading spinner", "default": "Rotating circle",
+                 "reduced": "Static 'Loading...' text"},
+                {"animation": "Connection reconnecting pulse", "default": "Pulsing yellow dot",
+                 "reduced": "Static yellow dot with 'Reconnecting' text"},
+            ]
+```
+
+### Text Scaling
+
+```python
+@dataclass
+class TextScalingSpec:
+    min_font_size_pt: int = 11          # Minimum body text size
+    max_font_size_pt: int = 24          # Maximum body text size
+    default_font_size_pt: int = 13      # Default (matches macOS system font size)
+    scaling_method: str = "User preference in plugin settings + respects macOS text size setting"
+
+    # Implementation per platform:
+    # UXP (Premiere): CSS rem units based on root font size. User setting adjusts html { font-size }.
+    #   All UI elements use rem, not px. This ensures proportional scaling.
+    #   font-size: clamp(11px, var(--user-font-size, 13px), 24px);
+    #
+    # SwiftUI (FCP): Uses .dynamicTypeSize environment value. All text views use
+    #   system-relative sizing (.body, .caption, .headline) that respects the user's
+    #   macOS text size preference in System Settings > Accessibility > Display > Text Size.
+    #
+    # Web companion (Resolve): Same as UXP — CSS rem units with configurable root size.
+
+    layout_requirements: str = (
+        "All layouts must accommodate 200% text scaling without truncation, overflow, "
+        "or overlapping. Test at minimum (11pt) and maximum (24pt) sizes. "
+        "Use flexible containers (flexbox/grid in UXP, VStack/HStack in SwiftUI) "
+        "that reflow content rather than clip it."
+    )
+```
+
+### Focus Management Rules
+
+```python
+@dataclass
+class FocusRule:
+    trigger: str
+    focus_target: str
+    rationale: str
+
+FOCUS_RULES = [
+    FocusRule(
+        "Panel first opens",
+        "Chat input field",
+        "User's primary action is typing a message. Immediate keyboard readiness.",
+    ),
+    FocusRule(
+        "Dialog dismissed (settings, confirmation, error)",
+        "Element that triggered the dialog (button, link)",
+        "WCAG 2.4.3: focus returns to the trigger element. User does not lose their place.",
+    ),
+    FocusRule(
+        "Async operation completes (analysis done, render complete)",
+        "Result notification in chat message list",
+        "Screen reader announces the completion. Focus does not forcibly move — "
+        "use aria-live='polite' to announce without stealing focus.",
+    ),
+    FocusRule(
+        "Error occurs during operation",
+        "Error message in chat (announced via aria-live='assertive')",
+        "Errors are announced immediately. If an error dialog appears, focus moves to it.",
+    ),
+    FocusRule(
+        "Sidebar item selected (workspace, sequence, bin)",
+        "First actionable element in the detail view",
+        "Focus follows the user's attention to the newly displayed content.",
+    ),
+    FocusRule(
+        "Message sent by user",
+        "Chat input field (retained)",
+        "User expects to continue typing. Focus stays on input.",
+    ),
+    FocusRule(
+        "Agent response received",
+        "Chat input field (retained), response announced via aria-live",
+        "Agent responses are announced but do not steal focus from input.",
+    ),
+]
+```
+
+### Voice Control (macOS)
+
+macOS Voice Control allows users to interact with UI elements by speaking their names or numbers. Requirements:
+
+- All buttons must have visible text labels or `aria-label` / `.accessibilityLabel` that Voice Control can match.
+- Avoid icon-only buttons without labels. If an icon button is used, it must have an accessibility label that Voice Control surfaces as an overlay number.
+- The chat input must be targetable by "Click message input" or "Click Type a message."
+- Custom controls (e.g., a timeline minimap rendered on canvas) must use `.accessibilityElement()` to register with the accessibility system so Voice Control can target them.
+
+### Per-Component Accessibility Spec
+
+| Component | Keyboard | Screen Reader | Color | Motion | Text Scale |
+|-----------|----------|---------------|-------|--------|------------|
+| Chat input | Tab-focusable, Enter to send, Shift+Enter newline | `role="textbox"`, placeholder as label, help text via `aria-describedby` | N/A (text input) | N/A | rem-based, respects system size |
+| Message bubbles | Arrow-key navigable in list, Cmd+C to copy | `role="article"` with sender+time label, `role="log"` on container | 4.5:1 text contrast, distinct user/agent colors | Slide-in disabled when reduced motion | rem-based, wraps at all sizes |
+| Connection indicator | Read-only (not focusable) | `role="status"`, `aria-live="polite"`, text value "Connected"/"Disconnected" | Green/red + shape (filled=connected, hollow=disconnected) | Pulse disabled when reduced motion | Fixed size (8px dot) + text label |
+| Progress overlay | Escape to dismiss, Tab to cancel button | `role="progressbar"`, `aria-valuenow`, descriptive label | Progress bar color meets 3:1 against background | Fill animation disabled when reduced motion | Percentage text scales with user setting |
+| Sidebar tree | Arrow keys, Enter to open, Left/Right expand/collapse | `role="tree"` + `role="treeitem"`, `aria-expanded` state | 4.5:1 text, 3:1 for icons | Expand animation disabled when reduced motion | Item text scales, icons fixed |
+| Settings panel | Tab through controls, Space to toggle switches | Labels on all inputs, `role="switch"` for toggles, `role="slider"` for range | All controls meet 3:1 UI component contrast | No animations in settings | All text rem-based |
+| Media browser | Grid navigation with arrow keys | `role="grid"`, each item has filename + duration + type label | Thumbnail border for selection (not color alone) | No animations | Filename text scales |
+
+---
+
+## Section 7: End-to-End Workflow Walkthroughs
+
+Four complete narratives tracing user actions through the full system stack: plugin UI, backend API, NLE native API, file generation, and timeline mutation. Each walkthrough shows every API call, WebSocket message, and NLE DOM operation in sequence.
+
+### Walkthrough 1: Rough Cut from Footage in Premiere Pro
+
+**Scenario:** User opens Premiere Pro, launches the Wideframe plugin panel, drops a folder of 15 clips, and asks the agent to build a rough cut.
+
+```
+Timeline of Events:
+
+T+0.0s    USER: Drags folder "/Volumes/SSD/Shoot_Day_1/" onto plugin panel
+
+T+0.1s    PLUGIN (UXP):
+          → Reads folder contents via uxp.storage.localFileSystem
+          → Finds 15 .mp4 files
+          → POST /api/v1/chat
+            Authorization: Bearer wf_tok_...
+            Body: {
+              "message": "[User dropped 15 files from /Volumes/SSD/Shoot_Day_1/]",
+              "attachments": [
+                {"path": "/Volumes/SSD/Shoot_Day_1/A001_C001.mp4", "type": "video"},
+                {"path": "/Volumes/SSD/Shoot_Day_1/A001_C002.mp4", "type": "video"},
+                ... (13 more)
+              ],
+              "session_id": "sess_abc123"
+            }
+
+T+0.2s    BACKEND (FastAPI):
+          → Receives chat request
+          → Decision tree: "User attached media → analyze before responding"
+          → POST /api/v1/analyze (internal, not from plugin)
+            Body: {"files": [...15 paths...], "workspace_id": null}
+          → Returns job_id: "job_analysis_001"
+          → POST /api/v1/transcribe (internal)
+            Body: {"files": [...15 paths...]}
+          → Returns job_id: "job_transcribe_001"
+          → WebSocket push to plugin:
+            {"type": "agent_message", "text": "I'm analyzing your 15 clips now.
+             This will take a couple of minutes. I'll build the rough cut once
+             I understand what's in the footage."}
+          → WebSocket push:
+            {"type": "job_started", "job_id": "job_analysis_001", "total": 15}
+
+T+0.5s    BACKEND creates workspace:
+          → workspace-init --name "Shoot Day 1" --description "Rough cut from 15 clips"
+          → Creates ~/Documents/Wideframe/shoot_day_1/
+          → Symlinks all 15 clips into source/video/
+          → Writes BRIEF.md
+
+T+30s     BACKEND: Analysis job progresses
+          → WebSocket: {"type": "job_progress", "job_id": "job_analysis_001",
+                        "completed": 8, "total": 15}
+
+T+90s     BACKEND: Both jobs complete
+          → Reads all 15 analysis result files from analysis/ directory
+          → Reads all 15 transcript files
+          → LLM processes: "Based on analysis, these are interview clips (8),
+             B-roll (4), and behind-the-scenes (3). Building rough cut from
+             interview clips with B-roll inserts."
+          → Creates sequence JSON: sequence_create with 1080x1920 9:16 (detected
+             vertical phone footage)
+          → Adds 8 interview clips to V1, ordered by transcript coherence
+          → Adds 4 B-roll clips to V2 at natural break points
+          → WebSocket: {"type": "agent_message", "text": "I've built a rough cut
+             with 8 interview segments and 4 B-roll inserts. Exporting to your
+             Premiere timeline now."}
+
+T+92s     BACKEND: Generates .prproj
+          → caltools sequence-export-premiere --sequence <path> --output /tmp/agent-rough-cut.prproj
+          → caltools prproj validate --file /tmp/agent-rough-cut.prproj → valid: true
+          → WebSocket: {"type": "prproj_ready", "path": "/tmp/agent-rough-cut.prproj"}
+
+T+93s     PLUGIN (UXP):
+          → Receives prproj_ready message
+          → Creates bin in project: app.project.rootItem.createBin("Agent Imports / 2026-06-15")
+          → Imports sequences: app.project.importSequences("/tmp/agent-rough-cut.prproj")
+          → Premiere shows imported sequence "Shoot Day 1 — Rough Cut" in project panel
+          → Plugin reads back the imported sequence to verify clip count matches
+
+T+95s     PLUGIN → BACKEND:
+          → POST /api/v1/chat
+            Body: {"message": "[Import successful: 12 clips on 2 tracks]"}
+
+T+95.5s   BACKEND → PLUGIN (WebSocket):
+          → {"type": "agent_message", "text": "Your rough cut is ready —
+             12 clips across 2 tracks. The interview runs about 4 minutes.
+             Double-click 'Shoot Day 1 — Rough Cut' in your project panel
+             to open it. Want me to add transitions or trim anything?"}
+```
+
+### Walkthrough 2: Multicam Edit in DaVinci Resolve
+
+**Scenario:** User has 3-camera interview shoot. Agent syncs angles, creates multicam clip, and builds a selects stringout.
+
+```
+Timeline of Events:
+
+T+0s      USER types in companion app: "I have a 3-camera interview.
+          A-cam is on cards A001-A003, B-cam is B001-B003, C-cam is C001-C003.
+          Sync them and build a multicam stringout of the best answers."
+
+T+0.5s    BACKEND:
+          → Creates workspace "3-Cam Interview"
+          → Symlinks 9 clips to source/video/ (3 per camera)
+          → Submits analysis batch: media-analyze-content-batch for all 9 clips
+          → Submits transcription batch: media-transcript-get-batch for all 9 clips
+          → WebSocket: {"type": "agent_message", "text": "Analyzing 9 clips across
+             3 cameras. I'll sync them by audio and identify the best interview
+             segments."}
+
+T+120s    BACKEND: Analysis + transcription complete
+          → Reads transcripts to identify matching content across cameras
+          → WARNING: File numbering does NOT correspond between cameras
+          → Uses transcript content matching to pair clips:
+            A001_C001 ↔ B001_C002 ↔ C001_C001 (matching dialogue at 00:00:15)
+          → Runs media-sync-corr for each pair to get precise audio offsets:
+            media-sync-corr --file-a A001_C001.mp4 --file-b B001_C002.mp4
+            → offset_seconds: 0.347, peak_correlation: 0.42, confidence: high
+          → Identifies 7 best interview answers from transcript analysis
+
+T+125s    BACKEND: Builds multicam via Resolve Python API
+          → Sends instructions to Resolve bridge via REST
+
+T+125.5s  RESOLVE BRIDGE (Python):
+          → resolve = dvr_script.scriptapp("Resolve")
+          → project = resolve.GetProjectManager().GetCurrentProject()
+          → media_pool = project.GetMediaPool()
+
+          Step 1: Import media to Media Pool
+          → folder = media_pool.AddSubFolder(media_pool.GetRootFolder(), "3-Cam Interview")
+          → media_pool.SetCurrentFolder(folder)
+          → clips = media_pool.ImportMedia([...9 absolute paths...])
+
+          Step 2: Create sync bins per camera
+          → cam_a_folder = media_pool.AddSubFolder(folder, "A-Cam")
+          → cam_b_folder = media_pool.AddSubFolder(folder, "B-Cam")
+          → cam_c_folder = media_pool.AddSubFolder(folder, "C-Cam")
+          → (move clips to respective folders)
+
+          Step 3: Create multicam clip
+          → For each synced group:
+            → media_pool.CreateMulticamClipFromClips(
+                clipName="Interview Segment 1 - Multicam",
+                clips=[cam_a_clip, cam_b_clip, cam_c_clip],
+                sync_type="audio"  # Resolve will use audio waveform sync
+              )
+
+          Step 4: Create timeline for stringout
+          → timeline = media_pool.CreateTimelineFromClips(
+                "Best Answers Stringout",
+                [...7 multicam clips with in/out points set to best answers...]
+            )
+
+          Step 5: Set timeline properties
+          → timeline.SetSetting("useCustomSettings", "1")
+          → timeline.SetSetting("timelineResolutionWidth", "1920")
+          → timeline.SetSetting("timelineResolutionHeight", "1080")
+          → timeline.SetSetting("timelineFrameRate", "29.970")
+
+T+130s    RESOLVE BRIDGE → BACKEND:
+          → REST response: {"success": true, "timeline_name": "Best Answers Stringout",
+             "clip_count": 7, "duration_seconds": 342.5}
+
+T+130.5s  BACKEND → PLUGIN (WebSocket):
+          → {"type": "agent_message", "text": "Your multicam stringout is ready in
+             Resolve. 7 best answers across 5 minutes 42 seconds. Each clip is a
+             multicam clip — use the angle viewer to switch between cameras.
+             Timeline: 'Best Answers Stringout' in the Edit page."}
+```
+
+### Walkthrough 3: Social Media Repurposing in Final Cut Pro
+
+**Scenario:** User has a finished 16:9 YouTube video in FCP and asks the agent to create 9:16 vertical versions for Instagram/TikTok.
+
+```
+Timeline of Events:
+
+T+0s      USER types in Workflow Extension: "Take my finished YouTube video and
+          make 9:16 versions for Instagram Reels and TikTok."
+
+T+0.5s    FCP EXTENSION (Swift):
+          → Reads current timeline via ProVideo framework:
+            let timeline = ProExtensionHost.shared.currentTimeline
+            → name: "Brand Campaign - Final"
+            → duration: 847.3 seconds (14:07)
+            → resolution: 1920x1080
+            → clips: 43 clips across V1+V2
+            → audio: 3 audio roles (Dialogue, Music, Effects)
+          → POST /api/v1/timeline/read
+            Body: {"source": "fcp", "timeline_state": {...ProVideo data...}}
+
+T+1s      BACKEND:
+          → Receives timeline state, builds abstract timeline model
+          → Analyzes content: "14-minute brand video. For social, need to extract
+             best moments into 30s-60s clips."
+          → Creates workspace "Brand Campaign - Social"
+          → Reads source media paths from timeline clips
+          → Submits analysis of the rendered YouTube video (or source clips)
+          → WebSocket: {"type": "agent_message", "text": "I'm reading your timeline
+             and identifying the best moments for 9:16 social clips. Your video is
+             14 minutes — I'll pull 3-5 short segments (30-60 seconds each) that
+             work as standalone social content."}
+
+T+60s     BACKEND: Analysis complete, content segments identified
+          → Identifies 4 strong segments:
+            1. Hook moment (0:15-0:45) — 30s
+            2. Product demo (3:20-4:15) — 55s
+            3. Customer testimonial (7:40-8:25) — 45s
+            4. Call to action (13:30-14:07) — 37s
+          → For each segment, creates a 1080x1920 sequence
+          → Calculates transforms for subject reframing:
+            → Runs media-track-by-frames on each segment to find subject position
+            → Computes scale and position for center-crop reframe
+            → transform: {scale_x: 1.778, scale_y: 1.778,
+                          position_x: varies per segment, position_y: 0.0}
+
+T+62s     BACKEND: Generates FCPXML for each reframed sequence
+          → fcpxml_generator produces 4 FCPXML files, one per segment
+          → Each FCPXML contains:
+            - 1080x1920 project settings
+            - Source clips with transform adjustments (scale and reposition)
+            - Audio preserved from original
+            - Captions regenerated for vertical layout (bottom-third positioning)
+
+          Example FCPXML fragment:
+          ```xml
+          <fcpxml version="1.11">
+            <resources>
+              <format id="r1" name="FFVideoFormat1080x1920p2997" width="1080" height="1920"/>
+              <asset id="a1" src="file:///Volumes/SSD/source/hero_shot.mp4" .../>
+            </resources>
+            <library>
+              <event name="Social Reframes">
+                <project name="Reel 1 - Hook (30s)">
+                  <sequence format="r1" duration="900/30s">
+                    <spine>
+                      <clip name="Hero Shot" offset="0s" duration="900/30s"
+                            start="450/30s" ref="a1">
+                        <adjust-transform position="-200 0" scale="1.778 1.778"/>
+                      </clip>
+                    </spine>
+                  </sequence>
+                </project>
+              </event>
+            </library>
+          </fcpxml>
+          ```
+
+T+63s     FCP EXTENSION:
+          → Receives FCPXML file paths from backend
+          → Triggers FCPXML import into FCP:
+            Option A: Write .fcpxml to temp, open via NSWorkspace:
+              NSWorkspace.shared.open(fcpxmlURL)
+            Option B: Use pasteboard drag-drop simulation
+          → FCP imports 4 new projects into the library
+
+T+65s     BACKEND → PLUGIN (WebSocket):
+          → {"type": "agent_message", "text": "I've created 4 vertical reframes
+             and imported them into your library:\n
+             1. **Reel 1 — Hook** (30s) — Opening hook reframed to center subject\n
+             2. **Reel 2 — Product Demo** (55s) — Product close-up, minimal reframe needed\n
+             3. **Reel 3 — Testimonial** (45s) — Speaker centered in frame\n
+             4. **Reel 4 — CTA** (37s) — End card with call-to-action\n\n
+             Each is a separate project in your 'Social Reframes' event.
+             Review the framing and adjust transforms if needed."}
+```
+
+### Walkthrough 4: Collaborative Review
+
+**Scenario:** Two editors share a workspace. Editor A makes changes. Editor B sees them in real time. A conflict occurs and is resolved.
+
+```
+Timeline of Events:
+
+T+0s      EDITOR A (Premiere, New York):
+          → Opens workspace "Q1 Campaign" in plugin
+          → Plugin connects to local backend
+          → Backend connects to collaboration relay: wss://collab.wf.io
+          → WebSocket handshake with JWT: {"workspace_id": "ws_q1campaign",
+             "participant_id": "user_editor_a", "display_name": "Alex"}
+          → Relay broadcasts to all subscribers:
+            {"type": "participant_online", "display_name": "Alex",
+             "nle": "Premiere Pro", "avatar_color": "#FF6B6B"}
+
+T+1s      EDITOR B (Resolve, Los Angeles):
+          → Already connected to same workspace
+          → Receives participant_online event
+          → Companion app shows: "Alex joined (Premiere Pro)"
+
+T+10s     EDITOR A: Acquires lock on sequence "Hero 30s"
+          → Backend → Relay:
+            {"type": "lock_acquire", "resource_type": "sequence",
+             "resource_id": "hero_30s.wfseq.json", "participant_id": "user_editor_a"}
+          → Relay grants lock (no other holder):
+            {"type": "lock_granted", "resource_id": "hero_30s.wfseq.json"}
+          → Relay broadcasts to Editor B:
+            {"type": "lock_status", "resource_id": "hero_30s.wfseq.json",
+             "holder": "Alex", "acquired_at": "2026-06-15T14:00:10Z"}
+
+T+10.5s   EDITOR B sees: "Alex is editing Hero 30s" (lock indicator on sequence)
+
+T+30s     EDITOR A: Adds 3 clips to Hero 30s sequence
+          → Changes are saved to local sequence JSON
+          → Backend syncs to relay:
+            {"type": "workspace_sync", "operations": [
+              {"op": "file_update", "path": "sequences/hero_30s.wfseq.json",
+               "content_hash": "sha256:new_hash_after_3_clips",
+               "content_url": "s3://collab/ws_q1campaign/sequences/hero_30s.wfseq.json"}
+            ]}
+          → Relay forwards to Editor B's backend
+          → Editor B's backend downloads updated sequence file
+
+T+31s     EDITOR B sees updated sequence in companion app:
+          → "Hero 30s updated by Alex: 3 clips added (now 8 total)"
+
+T+45s     CONCURRENT EDIT — BRIEF.md conflict:
+          → Editor A edits BRIEF.md ## Creative Direction section:
+            adds "Use warm color grading throughout"
+          → Editor B edits BRIEF.md ## Editing Instructions section:
+            adds "Keep all cuts under 3 seconds"
+          → Both backends send file_update to relay within 500ms of each other
+
+T+45.5s   RELAY: Detects concurrent BRIEF.md edits
+          → Performs three-way merge:
+            - Common ancestor: last synced version
+            - Editor A's version: added line in ## Creative Direction
+            - Editor B's version: added line in ## Editing Instructions
+          → Edits are in DIFFERENT sections → clean merge, no conflict
+          → Relay broadcasts merged BRIEF.md to both editors:
+            {"type": "file_merged", "path": "BRIEF.md",
+             "merge_result": "clean", "content_hash": "sha256:merged_hash"}
+
+T+46s     Both editors receive merged BRIEF.md with both changes intact
+
+T+120s    EDITOR B: Tries to acquire lock on "Hero 30s" (still held by Alex)
+          → Relay denies: {"type": "lock_denied", "resource_id": "hero_30s.wfseq.json",
+             "holder": "Alex", "held_since": "2026-06-15T14:00:10Z"}
+          → Editor B sees: "Alex is currently editing Hero 30s. You can view it
+             but not make changes until Alex finishes."
+
+T+180s    EDITOR A: Finishes editing, releases lock
+          → Backend → Relay:
+            {"type": "lock_release", "resource_id": "hero_30s.wfseq.json"}
+          → Relay broadcasts: {"type": "lock_released",
+             "resource_id": "hero_30s.wfseq.json", "former_holder": "Alex"}
+          → Editor B can now acquire the lock if needed
+```
+
+---
+
+## Section 8: Error Message Catalog
+
+Every error the system can produce, organized by subsystem. Each error has a unique code, severity, user-facing message, technical description, and recovery guidance.
+
+### Error Code Format
+
+```
+WF-{SUBSYSTEM}-{NUMBER}
+
+Subsystems:
+  BE   — Backend server
+  PP   — Premiere Pro plugin
+  DR   — DaVinci Resolve plugin
+  FCP  — Final Cut Pro plugin
+  NET  — Network / connectivity
+  MED  — Media processing
+  AUTH — Authentication
+  COL  — Collaboration
+```
+
+### Error Response Schema
+
+```python
+from dataclasses import dataclass
+from typing import Literal
+
+@dataclass
+class ErrorResponse:
+    code: str                           # e.g., "WF-BE-001"
+    severity: Literal["error", "warning", "info"]
+    message: str                        # User-facing, non-technical
+    technical_detail: str               # For logs and debug bundles
+    recovery_steps: list[str]           # Ordered list of things to try
+    retry_behavior: str                 # "auto_retry", "manual_retry", "no_retry"
+    retry_after_ms: int | None = None   # Suggested wait before retry
+    documentation_url: str | None = None
+
+# JSON response format:
+# {
+#   "error": {
+#     "code": "WF-BE-003",
+#     "severity": "error",
+#     "message": "The backend server ran out of memory while processing your request.",
+#     "recovery_steps": ["Try again with fewer files", "Restart the agent"],
+#     "retry_behavior": "manual_retry"
+#   }
+# }
+```
+
+### Backend Errors (WF-BE-xxx)
+
+| Code | Severity | User Message | Technical Detail | Recovery | Retry |
+|------|----------|-------------|------------------|----------|-------|
+| WF-BE-001 | error | The agent couldn't start. Another application may be using the same port. | `OSError: [Errno 48] Address already in use (port {port})`. Another process is bound to the configured port. | 1. Close other apps that might use port {port}. 2. Change the port in Settings. 3. Restart your computer. | no_retry |
+| WF-BE-002 | error | The agent's database appears corrupted. Your workspaces and media are safe. | SQLite integrity check failed: `PRAGMA integrity_check` returned errors. | 1. Agent will attempt automatic repair. 2. If repair fails, restore from the latest backup. 3. Contact support with debug bundle. | auto_retry |
+| WF-BE-003 | error | The agent ran out of memory. Try processing fewer files at once. | RSS exceeded 4GB threshold. Watchdog triggered graceful restart. | 1. Wait for automatic restart (5-15 seconds). 2. Reduce batch size for analysis/transcription. 3. Close other memory-intensive applications. | auto_retry |
+| WF-BE-004 | error | Your API key for {service} is invalid or expired. | API returned 401/403. Key validation failed for {service_name}. | 1. Open Settings and re-enter your API key. 2. Verify the key on the provider's dashboard. 3. Generate a new key if needed. | no_retry |
+| WF-BE-005 | warning | {service} is temporarily unavailable. The agent will retry automatically. | HTTP 503/429 from upstream API ({service_name}). Retry {attempt}/{max_retries}. | 1. Wait for automatic retry. 2. Check {service} status page. 3. If persistent, try again later. | auto_retry |
+| WF-BE-006 | error | Not enough disk space to complete this operation. | Available disk: {free_mb}MB, required: ~{required_mb}MB. | 1. Free up disk space. 2. Delete old renders. 3. Move large files to external storage. | manual_retry |
+| WF-BE-007 | error | The workspace directory could not be found. It may have been moved or deleted. | `FileNotFoundError: {workspace_path}` during workspace open. | 1. If you moved the folder, update the workspace path in Settings. 2. If deleted, check Trash or Time Machine. | no_retry |
+| WF-BE-008 | warning | Some analysis results were missing and have been regenerated. | Orphan detection found {count} missing blob files for existing cache entries. Re-queued for analysis. | Automatic — no user action needed. | auto_retry |
+| WF-BE-009 | error | Database migration failed. The agent cannot start on this version. | `MigrationError: Migration {version} failed: {detail}`. | 1. Automatic rollback to previous version attempted. 2. If rollback fails, reinstall the previous version. 3. Contact support. | no_retry |
+| WF-BE-010 | error | A background job failed after {retry_count} attempts. | Job {job_id} ({job_type}) failed. Last error: {error}. | 1. Check if the source file is accessible. 2. Try submitting the job again. 3. If persistent, try with a different file format. | manual_retry |
+
+### Premiere Pro Errors (WF-PP-xxx)
+
+| Code | Severity | User Message | Technical Detail | Recovery | Retry |
+|------|----------|-------------|------------------|----------|-------|
+| WF-PP-001 | error | Couldn't add clips to your timeline. The agent will import them as a separate sequence instead. | ExtendScript `insertClip()` returned null. Possible causes: track locked, no active sequence, clip type incompatible. | 1. Automatic fallback to .prproj generation. 2. Import the generated sequence. 3. If issue persists, check that your timeline tracks are unlocked. | auto_retry |
+| WF-PP-002 | error | Premiere Pro is not responding. The agent will wait and retry. | ExtendScript execution timed out after 30 seconds. UI thread blocked. | 1. Wait for Premiere to become responsive. 2. If Premiere is frozen, force-quit and relaunch. 3. Agent will reconnect automatically. | auto_retry |
+| WF-PP-003 | warning | No project is open in Premiere. Open or create a project first. | `app.project` returned null or threw. | 1. Open an existing Premiere project. 2. Create a new project. 3. Try your request again. | manual_retry |
+| WF-PP-004 | warning | This Premiere version ({version}) may not support all features. Recommended: 25.6 or later. | Detected Premiere version {version}, below recommended minimum. UXP API surface limited. | 1. Update Premiere Pro to the latest version. 2. Some features will use fallback methods and may be slower. | no_retry |
+| WF-PP-005 | error | Couldn't import the generated project file. | `app.project.importSequences()` failed. Path: {path}. Error: {detail}. | 1. Check that the file exists and is readable. 2. Try File > Import manually. 3. Restart Premiere and try again. | manual_retry |
+| WF-PP-006 | error | Media is offline. The original file could not be found. | Source path `{path}` does not exist. Symlink target may have been moved or external drive disconnected. | 1. Reconnect the external drive. 2. Relink the media in Premiere. 3. Update workspace source links. | no_retry |
+| WF-PP-007 | warning | ExtendScript is deprecated in this Premiere version. Using project file fallback. | Premiere {version} reports ExtendScript engine unavailable. CEP/ExtendScript sunset. | Automatic — all operations use .prproj generation path. Performance may differ. | no_retry |
+
+### DaVinci Resolve Errors (WF-DR-xxx)
+
+| Code | Severity | User Message | Technical Detail | Recovery | Retry |
+|------|----------|-------------|------------------|----------|-------|
+| WF-DR-001 | error | Can't connect to DaVinci Resolve. Make sure Resolve is running with scripting enabled. | `DaVinciResolveScript.scriptapp("Resolve")` returned None. Scripting API unavailable. | 1. Ensure DaVinci Resolve Studio is running (not the free version). 2. Enable scripting: Preferences > General > External scripting using = Local. 3. Restart Resolve. | manual_retry |
+| WF-DR-002 | error | This feature requires DaVinci Resolve Studio. The free version doesn't support external scripting. | Studio detection: `resolve.GetVersion()` check or scripting module import failed. | 1. Upgrade to DaVinci Resolve Studio. 2. For limited functionality, the agent can generate FCPXML files for manual import. | no_retry |
+| WF-DR-003 | warning | Resolve {version} may have limited API support. Some operations will use FCPXML import. | Version {version} < 18.5. Feature matrix shows missing APIs. | 1. Update to Resolve 18.5 or later. 2. Operations will fall back to FCPXML where needed. | no_retry |
+| WF-DR-004 | error | The Resolve project database is locked. Another process may be accessing it. | `GetProjectManager().OpenProject()` failed. Database lock detected. | 1. Close any other Resolve instances. 2. Wait 10 seconds and try again. 3. Restart Resolve. | manual_retry |
+| WF-DR-005 | error | Couldn't import the timeline into Resolve. | `media_pool.ImportTimelineFromFile()` returned False. File: {path}. | 1. Verify the FCPXML file is valid. 2. Check Resolve console for import errors. 3. Try importing manually via File > Import > Timeline. | manual_retry |
+| WF-DR-006 | warning | Fusion page access requires Resolve to be on the Fusion page. Switching automatically. | Fusion API requires active page context. Calling `resolve.OpenPage("fusion")`. | Automatic — page will switch briefly and return. | auto_retry |
+
+### Final Cut Pro Errors (WF-FCP-xxx)
+
+| Code | Severity | User Message | Technical Detail | Recovery | Retry |
+|------|----------|-------------|------------------|----------|-------|
+| WF-FCP-001 | error | The Workflow Extension doesn't have permission to access your files. Please grant access when prompted. | Security-scoped bookmark invalid or not yet created. `startAccessingSecurityScopedResource()` returned false. | 1. When prompted, select your workspace folder. 2. If no prompt appears, go to System Settings > Privacy > Files and grant access. | manual_retry |
+| WF-FCP-002 | error | Couldn't read the FCPXML file. It may be an unsupported version. | FCPXML parse error: {detail}. DTD version: {version}. | 1. Verify FCP library is not corrupted. 2. Try exporting FCPXML manually and re-importing. 3. Contact support with the FCPXML file. | no_retry |
+| WF-FCP-003 | warning | Couldn't import the generated FCPXML. FCP may have an unsaved library state blocking import. | NSWorkspace.open() for .fcpxml returned false. FCP may be in a modal state. | 1. Save your current FCP library. 2. Close any open dialogs in FCP. 3. Try the import again. | manual_retry |
+| WF-FCP-004 | error | The ProVideo framework could not read the current timeline. | `ProExtensionHost.shared.currentTimeline` returned nil. No timeline selected in FCP. | 1. Open a project in the FCP timeline. 2. Click on the timeline to ensure it's active. 3. Try again. | manual_retry |
+| WF-FCP-005 | info | FCP changes are read-only. Edits will be applied via FCPXML import. | ProVideo framework provides read-only access. All writes go through FCPXML. | No action needed — this is expected behavior. | no_retry |
+
+### Network Errors (WF-NET-xxx)
+
+| Code | Severity | User Message | Technical Detail | Recovery | Retry |
+|------|----------|-------------|------------------|----------|-------|
+| WF-NET-001 | error | Lost connection to the agent. Reconnecting... | WebSocket closed unexpectedly. Code: {close_code}. Reconnect attempt {attempt}/{max}. | 1. Automatic reconnection in progress. 2. If repeated, restart the agent from Settings. | auto_retry |
+| WF-NET-002 | error | Couldn't connect to the agent backend. It may not be running. | Connection refused on localhost:{port}. Backend process not found. | 1. Agent will attempt to start the backend automatically. 2. If it fails, open the Wideframe Agent app manually. | auto_retry |
+| WF-NET-003 | warning | Request timed out. The operation may still be processing. | HTTP request to {endpoint} timed out after {timeout_ms}ms. | 1. Wait a moment — the operation may complete in the background. 2. Check job status. 3. Try again if no result appears. | manual_retry |
+| WF-NET-004 | error | Too many requests. Please wait a moment. | Rate limit exceeded: {requests}/{limit} requests in {window}. | 1. Wait {retry_after_ms}ms. 2. Automatic retry scheduled. | auto_retry |
+
+### Media Errors (WF-MED-xxx)
+
+| Code | Severity | User Message | Technical Detail | Recovery | Retry |
+|------|----------|-------------|------------------|----------|-------|
+| WF-MED-001 | error | This file format is not supported: {extension}. | Unsupported codec/container: {codec_name} in {container_format}. ffprobe exit code {code}. | 1. Convert the file to H.264 MP4 or ProRes MOV. 2. Check if the file is corrupted. | no_retry |
+| WF-MED-002 | error | The media file appears to be corrupted. | ffprobe reported: {error}. File size: {size}. Expected duration: {expected}. | 1. Try re-copying the file from the original source. 2. Check the storage drive for errors. | no_retry |
+| WF-MED-003 | error | File not found: {filename}. | `FileNotFoundError: {full_path}`. Symlink target missing or drive disconnected. | 1. Reconnect external drives. 2. Verify the original file location. 3. Update workspace source links. | no_retry |
+| WF-MED-004 | error | Permission denied. The agent can't read this file. | `PermissionError: [Errno 13] {path}`. File permissions: {mode}. | 1. Check file permissions (right-click > Get Info in Finder). 2. Move the file to a location the agent can access. | no_retry |
+| WF-MED-005 | error | Not enough disk space to process this file. | Required: {required_mb}MB for {operation}. Available: {free_mb}MB. | 1. Free up disk space. 2. Process fewer files at once. 3. Move renders to external storage. | manual_retry |
+| WF-MED-006 | warning | Cloud file not available locally. Downloading from {service}. | Cloud-evicted file detected via `caltools cloud-status`. Triggering download. | Automatic — download in progress. Operation will resume when file is available. | auto_retry |
+
+### Complete Error Code Reference
+
+```python
+@dataclass
+class ErrorCodeEntry:
+    code: str
+    subsystem: str
+    severity: str
+    short_description: str
+
+ERROR_CODE_REGISTRY = [
+    # Backend
+    ErrorCodeEntry("WF-BE-001", "backend", "error", "Port already in use"),
+    ErrorCodeEntry("WF-BE-002", "backend", "error", "Database corruption detected"),
+    ErrorCodeEntry("WF-BE-003", "backend", "error", "Out of memory"),
+    ErrorCodeEntry("WF-BE-004", "backend", "error", "Invalid API key"),
+    ErrorCodeEntry("WF-BE-005", "backend", "warning", "Upstream service unavailable"),
+    ErrorCodeEntry("WF-BE-006", "backend", "error", "Insufficient disk space"),
+    ErrorCodeEntry("WF-BE-007", "backend", "error", "Workspace directory not found"),
+    ErrorCodeEntry("WF-BE-008", "backend", "warning", "Analysis cache inconsistency"),
+    ErrorCodeEntry("WF-BE-009", "backend", "error", "Database migration failed"),
+    ErrorCodeEntry("WF-BE-010", "backend", "error", "Job failed after max retries"),
+    # Premiere
+    ErrorCodeEntry("WF-PP-001", "premiere", "error", "Timeline clip insertion failed"),
+    ErrorCodeEntry("WF-PP-002", "premiere", "error", "ExtendScript timeout"),
+    ErrorCodeEntry("WF-PP-003", "premiere", "warning", "No project open"),
+    ErrorCodeEntry("WF-PP-004", "premiere", "warning", "Unsupported Premiere version"),
+    ErrorCodeEntry("WF-PP-005", "premiere", "error", "Project import failed"),
+    ErrorCodeEntry("WF-PP-006", "premiere", "error", "Media offline"),
+    ErrorCodeEntry("WF-PP-007", "premiere", "warning", "ExtendScript deprecated"),
+    # Resolve
+    ErrorCodeEntry("WF-DR-001", "resolve", "error", "Resolve scripting unavailable"),
+    ErrorCodeEntry("WF-DR-002", "resolve", "error", "Studio version required"),
+    ErrorCodeEntry("WF-DR-003", "resolve", "warning", "Limited API in old version"),
+    ErrorCodeEntry("WF-DR-004", "resolve", "error", "Project database locked"),
+    ErrorCodeEntry("WF-DR-005", "resolve", "error", "Timeline import failed"),
+    ErrorCodeEntry("WF-DR-006", "resolve", "warning", "Fusion page switch required"),
+    # FCP
+    ErrorCodeEntry("WF-FCP-001", "fcp", "error", "File access permission denied"),
+    ErrorCodeEntry("WF-FCP-002", "fcp", "error", "FCPXML parse failure"),
+    ErrorCodeEntry("WF-FCP-003", "fcp", "warning", "FCPXML import blocked"),
+    ErrorCodeEntry("WF-FCP-004", "fcp", "error", "No timeline selected"),
+    ErrorCodeEntry("WF-FCP-005", "fcp", "info", "Read-only timeline access"),
+    # Network
+    ErrorCodeEntry("WF-NET-001", "network", "error", "WebSocket disconnected"),
+    ErrorCodeEntry("WF-NET-002", "network", "error", "Backend unreachable"),
+    ErrorCodeEntry("WF-NET-003", "network", "warning", "Request timeout"),
+    ErrorCodeEntry("WF-NET-004", "network", "error", "Rate limit exceeded"),
+    # Media
+    ErrorCodeEntry("WF-MED-001", "media", "error", "Unsupported format"),
+    ErrorCodeEntry("WF-MED-002", "media", "error", "Corrupted file"),
+    ErrorCodeEntry("WF-MED-003", "media", "error", "File not found"),
+    ErrorCodeEntry("WF-MED-004", "media", "error", "Permission denied"),
+    ErrorCodeEntry("WF-MED-005", "media", "error", "Insufficient disk space"),
+    ErrorCodeEntry("WF-MED-006", "media", "warning", "Cloud file downloading"),
+]
+```
+
+---
+
+## Section 9: Configuration File Schema
+
+The user's preferences are stored in a TOML file at `~/.wideframe/config.toml`. This section specifies every configurable option, its type, default value, valid range, hot-reload behavior, environment variable override, and CLI management commands.
+
+### File Location and Precedence
+
+```
+Configuration precedence (highest to lowest):
+1. Environment variables (WIDEFRAME_*)
+2. CLI flags (--port, --log-level)
+3. User config file (~/.wideframe/config.toml)
+4. Default values (compiled into the backend binary)
+```
+
+The config file is created on first launch with default values and inline comments. It is never overwritten by upgrades — the installer preserves existing config files. New configuration keys added in upgrades are applied via their compiled defaults until the user explicitly sets them.
+
+### Complete TOML Schema
+
+```toml
+# Wideframe Agent Configuration
+# Location: ~/.wideframe/config.toml
+# Changes take effect on next backend restart unless marked [hot-reload].
+
+# ==============================================================================
+# [general] — Global settings
+# ==============================================================================
+[general]
+# Display language for the plugin UI. BCP-47 code.
+# Valid: "en", "ja", "es", "de", "fr", "pt-BR", "ko", "zh-CN"
+# Default: "en"
+language = "en"
+
+# UI theme. "auto" follows macOS system appearance.
+# Valid: "dark", "light", "auto"
+# Default: "auto"  [hot-reload]
+theme = "auto"
+
+# Root directory for workspaces. Must be an absolute path.
+# Default: "~/Documents/Wideframe"
+workspace_root = "~/Documents/Wideframe"
+
+# Log level for all components.
+# Valid: "debug", "info", "warn", "error"
+# Default: "info"  [hot-reload]
+# Env override: WIDEFRAME_LOG_LEVEL
+log_level = "info"
+
+# Automatically check for updates on backend startup.
+# Default: true
+auto_check_updates = true
+
+# Update channel.
+# Valid: "stable", "beta", "nightly"
+# Default: "stable"
+update_channel = "stable"
+
+# ==============================================================================
+# [backend] — Backend server settings
+# ==============================================================================
+[backend]
+# Port to bind the HTTP/WebSocket server.
+# Valid: 1024-65535
+# Default: 47831
+# Env override: WIDEFRAME_PORT
+port = 47831
+
+# Host to bind. "127.0.0.1" for local-only, "0.0.0.0" for network (collaboration).
+# WARNING: "0.0.0.0" exposes the backend to all network interfaces.
+# Default: "127.0.0.1"
+# Env override: WIDEFRAME_HOST
+host = "127.0.0.1"
+
+# Maximum concurrent worker threads for CPU-bound operations.
+# Valid: 1-32
+# Default: 4
+max_workers = 4
+
+# Path to the SQLite database file.
+# Default: "~/.wideframe/data/wideframe.db"
+database_path = "~/.wideframe/data/wideframe.db"
+
+# Maximum memory cache size for analysis results (in MB).
+# Cached results are served from memory; evicted results are re-read from disk.
+# Valid: 64-2048
+# Default: 256
+cache_size_mb = 256
+
+# Idle timeout: shut down backend when no plugins are connected for this duration.
+# Valid: 60-3600 (seconds), or 0 to disable (never auto-shutdown)
+# Default: 300 (5 minutes)
+idle_timeout_seconds = 300
+
+# Maximum concurrent analysis jobs.
+# Valid: 1-4
+# Default: 2  [hot-reload]
+max_analysis_jobs = 2
+
+# Maximum concurrent transcription jobs.
+# Valid: 1-4
+# Default: 2  [hot-reload]
+max_transcription_jobs = 2
+
+# Enable daily automatic database backup.
+# Default: true
+auto_backup = true
+
+# Maximum number of daily backups to retain.
+# Valid: 1-30
+# Default: 7
+max_backups = 7
+
+# ==============================================================================
+# [premiere] — Adobe Premiere Pro plugin settings
+# ==============================================================================
+[premiere]
+# Use ExtendScript for timeline operations when available.
+# Set to false to force all operations through .prproj generation.
+# Default: true
+extendscript_enabled = true
+
+# Maximum clips to insert via ExtendScript before falling back to .prproj.
+# Valid: 1-50
+# Default: 10
+extendscript_batch_threshold = 10
+
+# Auto-save reminder interval in the plugin (minutes). 0 to disable.
+# Valid: 0-60
+# Default: 15
+auto_save_reminder_minutes = 15
+
+# Default sequence preset for new sequences created by the agent.
+# Valid: any string matching a Premiere preset name
+# Default: "" (use Premiere's default)
+default_sequence_preset = ""
+
+# Bin name prefix for agent-imported content.
+# Default: "Agent Imports"
+import_bin_prefix = "Agent Imports"
+
+# ==============================================================================
+# [resolve] — DaVinci Resolve plugin settings
+# ==============================================================================
+[resolve]
+# Path to the Python interpreter used by the Resolve bridge.
+# Default: "" (auto-detect from Resolve's bundled Python)
+python_path = ""
+
+# Whether to use Studio-only features. Set to false if using free version
+# (limits to FCPXML-only workflow).
+# Default: true (auto-detected at runtime)
+studio_mode = true
+
+# Default timeline resolution for new timelines created in Resolve.
+# Valid: "1920x1080", "3840x2160", "1080x1920", "1080x1080", or custom "WxH"
+# Default: "1920x1080"
+default_timeline_resolution = "1920x1080"
+
+# Enable Fusion page operations (required for some advanced effects).
+# Default: true
+fusion_enabled = true
+
+# FCPXML version to generate for Resolve import.
+# Valid: "1.8", "1.9", "1.10", "1.11"
+# Default: "1.10" (Resolve 18.5+ optimal)
+fcpxml_version = "1.10"
+
+# ==============================================================================
+# [fcp] — Final Cut Pro plugin settings
+# ==============================================================================
+[fcp]
+# FCPXML version to generate for FCP import.
+# Valid: "1.9", "1.10", "1.11"
+# Default: "1.11" (FCP 10.8+ optimal)
+fcpxml_version = "1.11"
+
+# Path to the FCP library (for workspace media linking).
+# Default: "" (auto-detected from FCP)
+library_path = ""
+
+# Default frame rate for new projects.
+# Valid: "23.976", "24", "25", "29.97", "30", "50", "59.94", "60"
+# Default: "29.97"
+default_framerate = "29.97"
+
+# Default audio role assignments.
+# Default: shown below
+[fcp.audio_roles]
+dialogue = "Dialogue"
+music = "Music"
+effects = "Effects"
+
+# ==============================================================================
+# [ui] — Plugin UI settings (applied to all NLE plugins)
+# ==============================================================================
+[ui]
+# Base font size in points.
+# Valid: 11-24
+# Default: 13  [hot-reload]
+font_size = 13
+
+# Animation speed multiplier. 0 = no animations (respects reduced motion).
+# Valid: 0.0-2.0
+# Default: 1.0  [hot-reload]
+animation_speed = 1.0
+
+# Sidebar width in pixels. 0 = collapsed.
+# Valid: 0, 200-500
+# Default: 280  [hot-reload]
+sidebar_width = 280
+
+# Show the inspector panel by default.
+# Default: false  [hot-reload]
+inspector_visible = false
+
+# Maximum number of messages to display in chat before pagination.
+# Valid: 50-1000
+# Default: 200
+max_visible_messages = 200
+
+# Show timestamps on every message (true) or only on time gaps > 5 min (false).
+# Default: false  [hot-reload]
+always_show_timestamps = false
+
+# ==============================================================================
+# [ai] — AI and model settings
+# ==============================================================================
+[ai]
+# Default LLM model for agent reasoning.
+# Valid: "claude-opus-4", "claude-sonnet-4"
+# Default: "claude-sonnet-4"
+default_model = "claude-sonnet-4"
+
+# Temperature for LLM responses. Lower = more deterministic.
+# Valid: 0.0-1.0
+# Default: 0.3
+temperature = 0.3
+
+# Default transcription provider.
+# Valid: "assemblyai", "gemini-3-pro"
+# Default: "assemblyai"
+default_transcription_provider = "assemblyai"
+
+# Default content analysis provider.
+# Valid: "gemini"
+# Default: "gemini"
+default_analysis_provider = "gemini"
+
+# ==============================================================================
+# [collaboration] — Real-time collaboration settings
+# ==============================================================================
+[collaboration]
+# Enable collaboration features.
+# Default: false
+enabled = false
+
+# Display name shown to other collaborators.
+# Default: macOS account display name
+display_name = ""
+
+# Avatar color for presence indicators (hex).
+# Default: randomly assigned on first launch
+avatar_color = "#FF6B6B"
+
+# Automatically accept collaboration invites from team members.
+# Default: false
+auto_accept_invites = false
+
+# Collaboration relay server URL.
+# Default: "wss://collab.wf.io" (Wideframe-hosted)
+relay_server = "wss://collab.wf.io"
+
+# ==============================================================================
+# [privacy] — Privacy and data collection settings
+# ==============================================================================
+[privacy]
+# Enable anonymous usage telemetry (see Telemetry section for what's collected).
+# Default: false
+telemetry_enabled = false
+
+# Enable crash reporting. Crash reports contain stack traces and system info only.
+# Default: false
+crash_reporting = false
+
+# Analytics detail level (only relevant if telemetry_enabled = true).
+# "none": no data collected (same as telemetry_enabled = false)
+# "basic": feature usage counts and error rates only
+# "full": basic + performance metrics and session metadata
+# Valid: "none", "basic", "full"
+# Default: "none"
+analytics_level = "none"
+```
+
+### Config Validation
+
+```python
+from dataclasses import dataclass
+
+@dataclass
+class ConfigValidationRule:
+    key: str
+    type: str
+    valid_range: str | None
+    required: bool
+    error_on_invalid: str
+
+CONFIG_VALIDATION_RULES = [
+    ConfigValidationRule("general.language", "string", "BCP-47 codes", False,
+                         "WF-BE-011: Invalid language code '{value}'. Using default 'en'."),
+    ConfigValidationRule("backend.port", "integer", "1024-65535", False,
+                         "WF-BE-012: Port {value} is outside valid range. Using default 47831."),
+    ConfigValidationRule("backend.host", "string", "'127.0.0.1' or '0.0.0.0'", False,
+                         "WF-BE-013: Invalid host '{value}'. Using default '127.0.0.1'."),
+    ConfigValidationRule("backend.max_workers", "integer", "1-32", False,
+                         "WF-BE-014: max_workers {value} outside range 1-32. Using default 4."),
+    ConfigValidationRule("backend.cache_size_mb", "integer", "64-2048", False,
+                         "WF-BE-015: cache_size_mb {value} outside range. Using default 256."),
+    ConfigValidationRule("ui.font_size", "integer", "11-24", False,
+                         "WF-BE-016: font_size {value} outside range 11-24. Using default 13."),
+    ConfigValidationRule("ai.temperature", "float", "0.0-1.0", False,
+                         "WF-BE-017: temperature {value} outside range 0.0-1.0. Using default 0.3."),
+]
+
+# Validation runs on backend startup:
+# 1. Parse config.toml using Python's tomllib (stdlib in 3.11+)
+# 2. For each known key: validate type and range
+# 3. For invalid values: log WARNING with the specific error message, use default
+# 4. For unknown keys: log INFO "Unknown config key '{key}' — ignoring" (forward compatibility)
+# 5. For missing keys: use compiled defaults silently
+# 6. TOML parse failure (syntax error): log ERROR, refuse to start, show user message:
+#    "Your config file has a syntax error on line {N}. Fix it or delete the file
+#     to reset to defaults."
+```
+
+### Hot-Reload Behavior
+
+Settings marked `[hot-reload]` can be changed while the backend is running. The backend watches `config.toml` for modifications (via `kqueue` / `FSEvents` on macOS) and re-reads changed values without restart.
+
+```python
+@dataclass
+class HotReloadableSettings:
+    """Settings that can be changed without backend restart."""
+    keys: list[str] = None
+
+    def __post_init__(self):
+        if self.keys is None:
+            self.keys = [
+                "general.theme",
+                "general.log_level",
+                "backend.max_analysis_jobs",
+                "backend.max_transcription_jobs",
+                "ui.font_size",
+                "ui.animation_speed",
+                "ui.sidebar_width",
+                "ui.inspector_visible",
+                "ui.always_show_timestamps",
+            ]
+
+    # When a hot-reloadable setting changes:
+    # 1. Backend re-reads config.toml
+    # 2. Validates changed values
+    # 3. Applies new values in memory
+    # 4. Broadcasts WebSocket event to all connected plugins:
+    #    {"type": "config_changed", "key": "ui.font_size", "value": 15}
+    # 5. Plugins update their UI immediately
+
+NON_HOT_RELOADABLE = [
+    "backend.port",              # Requires rebinding the socket
+    "backend.host",              # Requires rebinding the socket
+    "backend.database_path",     # Requires closing and reopening database
+    "general.workspace_root",    # Requires re-indexing workspaces
+    "resolve.python_path",       # Requires restarting the Python bridge
+]
+```
+
+### CLI Config Management
+
+```bash
+# Read a single value
+wideframe config get backend.port
+# Output: 47831
+
+# Set a value (writes to config.toml)
+wideframe config set backend.port 48000
+
+# List all current values (merged defaults + user overrides)
+wideframe config list
+# Output:
+# general.language = "en"
+# general.theme = "auto"
+# general.workspace_root = "~/Documents/Wideframe"
+# ...
+
+# List only user-modified values (differs from default)
+wideframe config list --modified
+# Output:
+# backend.port = 48000  (default: 47831)
+# ui.font_size = 15     (default: 13)
+
+# Reset a key to default
+wideframe config reset backend.port
+# Output: backend.port reset to default (47831)
+
+# Reset all config to defaults (preserves a backup of the current file)
+wideframe config reset --all
+# Output: Config reset to defaults. Previous config saved to config.toml.bak
+
+# Validate the config file without starting the backend
+wideframe config validate
+# Output: Config valid. 2 warnings:
+#   - backend.cache_size_mb (4096) exceeds recommended maximum (2048)
+#   - unknown key "experimental.feature_x" — will be ignored
+```
+
+### Environment Variable Overrides
+
+```python
+@dataclass
+class EnvVarOverride:
+    env_var: str
+    config_key: str
+    type: str
+
+ENV_OVERRIDES = [
+    EnvVarOverride("WIDEFRAME_PORT",        "backend.port",       "int"),
+    EnvVarOverride("WIDEFRAME_HOST",        "backend.host",       "str"),
+    EnvVarOverride("WIDEFRAME_LOG_LEVEL",   "general.log_level",  "str"),
+    EnvVarOverride("WIDEFRAME_DB_PATH",     "backend.database_path", "str"),
+    EnvVarOverride("WIDEFRAME_WORKSPACE",   "general.workspace_root", "str"),
+    EnvVarOverride("WIDEFRAME_MAX_WORKERS", "backend.max_workers", "int"),
+    EnvVarOverride("WIDEFRAME_UPDATE_CHANNEL", "general.update_channel", "str"),
+
+    # Environment variables override config.toml values.
+    # They are useful for:
+    # 1. CI/CD testing with non-default settings
+    # 2. MDM/enterprise deployment with centralized config
+    # 3. Temporary overrides without modifying the config file
+    # 4. Docker/container deployments (if self-hosted relay)
+    #
+    # Environment variable values are validated using the same rules as config.toml values.
+    # Invalid env var values are logged as WARN and ignored (config.toml value used instead).
+]
+```
+
+---
+
+## Section 10: Telemetry and Crash Reporting
+
+Telemetry and crash reporting are strictly opt-in. No data leaves the user's machine unless they explicitly consent. This section specifies the consent flow, what is collected, what is architecturally prevented from collection, the collection pipeline, data retention, privacy compliance, and the remote kill switch.
+
+### Consent Model
+
+```python
+from dataclasses import dataclass
+from enum import Enum
+
+class ConsentLevel(Enum):
+    NONE = "none"           # No data collection (default)
+    CRASHES_ONLY = "crashes" # Only unhandled exceptions and crash reports
+    BASIC = "basic"          # Crashes + feature usage counts + error rates
+    FULL = "full"            # Basic + performance metrics + session metadata
+
+@dataclass
+class ConsentState:
+    level: ConsentLevel = ConsentLevel.NONE
+    consented_at: str | None = None         # ISO 8601 timestamp of consent
+    consent_version: int = 1                # If consent terms change, re-prompt
+    prompted: bool = False                  # Has the user been shown the consent dialog
+    installation_id: str | None = None      # Random UUID, created only on opt-in
+
+    # CRITICAL: installation_id is:
+    # - A random UUID (uuid4), NOT derived from hardware or user identity
+    # - Created only when the user opts in (not on install)
+    # - Resettable by the user at any time (generates a new UUID)
+    # - Never linked to email, API keys, or any account identifier
+    # - Used only to deduplicate reports (same crash from same install = 1 report)
+```
+
+### First-Run Consent Flow
+
+```
+Day 1-6: No telemetry prompt. User uses the product without any data collection.
+
+Day 7+ (after 3 active usage days):
+┌─────────────────────────────────────────────────────────┐
+│  Help us improve Wideframe                              │
+│                                                         │
+│  Share anonymous diagnostic data so we can fix bugs     │
+│  and improve the features you use most.                 │
+│                                                         │
+│  ○ Crash reports only                                   │
+│    Stack traces when something goes wrong.              │
+│    No file names, no project data, no conversations.    │
+│                                                         │
+│  ○ Crash reports + usage statistics                     │
+│    Which features you use (counts only) and error       │
+│    rates. No file names, no content, no conversations.  │
+│                                                         │
+│  [View Exactly What's Shared]                           │
+│                                                         │
+│  [Enable]  [No Thanks]                                  │
+│                                                         │
+│  You can change this at any time in Settings > Privacy. │
+└─────────────────────────────────────────────────────────┘
+
+"No Thanks" → prompt never appears again. No reminder. No dark pattern.
+"Enable" → sets consent level, creates installation_id, starts collection.
+"View Exactly What's Shared" → opens Settings > Privacy > Data Preview,
+  showing a live sample of the JSON that would be sent.
+```
+
+### Crash Reporting
+
+```python
+@dataclass
+class CrashReport:
+    """Structure of a crash report. All fields are non-identifying."""
+    report_id: str                       # Random UUID for this specific crash
+    installation_id: str                 # Random UUID (not linked to user identity)
+    timestamp: str                       # ISO 8601
+    component: str                       # "backend", "premiere_plugin", "resolve_plugin", "fcp_extension"
+    version: str                         # Component version
+
+    # System context (non-identifying)
+    os_version: str                      # e.g., "macOS 15.5"
+    architecture: str                    # "arm64" or "x86_64"
+    nle_name: str | None                 # "Premiere Pro", "DaVinci Resolve", "Final Cut Pro"
+    nle_version: str | None              # e.g., "26.2"
+
+    # Crash data
+    exception_type: str                  # e.g., "RuntimeError", "IndexError", "EXC_BAD_ACCESS"
+    exception_message: str               # Error message (PII-scrubbed — see below)
+    stack_trace: list[str]               # Stack frames (file + line number, no absolute paths)
+    last_10_log_lines: list[str]         # From the component's log (PII-scrubbed)
+
+    # Resource state at crash time
+    memory_rss_mb: int
+    cpu_percent: float
+    disk_free_gb: float
+
+@dataclass
+class PIIScrubber:
+    """Patterns that are replaced in crash reports before transmission."""
+    patterns: list[dict] = None
+
+    def __post_init__(self):
+        if self.patterns is None:
+            self.patterns = [
+                {"pattern": r"/Users/[^/\s]+",       "replacement": "/Users/[REDACTED]",
+                 "reason": "macOS username in file paths"},
+                {"pattern": r"/Volumes/[^/\s]+",     "replacement": "/Volumes/[REDACTED]",
+                 "reason": "External drive names"},
+                {"pattern": r"wf_tok_[a-f0-9]+",     "replacement": "[TOKEN_REDACTED]",
+                 "reason": "Session tokens"},
+                {"pattern": r"sk-[a-zA-Z0-9]+",      "replacement": "[API_KEY_REDACTED]",
+                 "reason": "OpenAI-style API keys"},
+                {"pattern": r"[a-f0-9]{32,}",        "replacement": "[HASH_REDACTED]",
+                 "reason": "Content hashes that could identify files"},
+                {"pattern": r"[\w.+-]+@[\w-]+\.[\w.]+", "replacement": "[EMAIL_REDACTED]",
+                 "reason": "Email addresses"},
+                {"pattern": r"~/Documents/Wideframe/[^/\s]+", "replacement": "~/Documents/Wideframe/[WORKSPACE]",
+                 "reason": "Workspace names (may reveal project identity)"},
+            ]
+
+    def scrub(self, text: str) -> str:
+        import re
+        for p in self.patterns:
+            text = re.sub(p["pattern"], p["replacement"], text)
+        return text
+```
+
+**What is NEVER in a crash report:**
+- File names or file paths (scrubbed to generic patterns)
+- File contents, media data, thumbnails, or analysis results
+- Conversation text (user messages or agent responses)
+- API keys, OAuth tokens, or any credentials
+- Project names, sequence names, or workspace names (scrubbed)
+- IP addresses (not collected; the endpoint does not log client IPs)
+- User name, email, or any account-linked identifier
+
+### Crash Report Pipeline
+
+```
+Crash occurs in backend/plugin
+          │
+          ▼
+┌──────────────────────┐
+│ Exception handler    │
+│ captures crash data  │
+│ (in-process)         │
+└──────────┬───────────┘
+           │
+           ▼
+┌──────────────────────┐
+│ PII scrubber removes │
+│ identifying patterns │
+└──────────┬───────────┘
+           │
+           ▼
+┌──────────────────────┐
+│ Write to local queue │
+│ ~/.wideframe/        │
+│   crash_reports/     │
+│   pending/           │
+│   {report_id}.json   │
+└──────────┬───────────┘
+           │
+           ▼  (on next backend launch, or every 6 hours if running)
+┌──────────────────────┐
+│ Batch upload:        │
+│ HTTPS POST to        │
+│ crashes.wideframe.com│
+│ /api/v1/report       │
+│                      │
+│ - Timeout: 10s       │
+│ - Retry: 3 attempts  │
+│ - On success: move   │
+│   to sent/ directory │
+│ - On failure: keep   │
+│   in pending/ (retry │
+│   next cycle)        │
+│ - Expire after 7     │
+│   days unsent        │
+└──────────────────────┘
+```
+
+### Usage Telemetry Events
+
+```python
+@dataclass
+class TelemetryEvent:
+    name: str
+    category: str
+    consent_level: str    # Minimum consent level to collect this event
+    properties: dict      # What's recorded (sanitized descriptions)
+    NOT_recorded: list[str] # Explicit list of what's NOT captured
+
+TELEMETRY_EVENTS = [
+    TelemetryEvent(
+        name="plugin_launched",
+        category="lifecycle",
+        consent_level="basic",
+        properties={"nle": "premiere|resolve|fcp", "plugin_version": "1.2.0"},
+        NOT_recorded=["launch time", "project name", "user name"],
+    ),
+    TelemetryEvent(
+        name="feature_used",
+        category="engagement",
+        consent_level="basic",
+        properties={"feature": "analysis|transcription|selects|multicam|caption|export|generation",
+                     "count": 1},
+        NOT_recorded=["what was analyzed", "transcript content", "file names", "sequence content"],
+    ),
+    TelemetryEvent(
+        name="sequence_created",
+        category="engagement",
+        consent_level="basic",
+        properties={"resolution_bucket": "1080p|4k|vertical|square", "clip_count_bucket": "1-5|6-20|21-50|50+"},
+        NOT_recorded=["sequence name", "clip names", "source paths", "timeline content"],
+    ),
+    TelemetryEvent(
+        name="render_completed",
+        category="engagement",
+        consent_level="basic",
+        properties={"duration_bucket": "<30s|30s-5m|5m-30m|30m+", "format": "mp4|mov|prproj|fcpxml"},
+        NOT_recorded=["output path", "file name", "render content"],
+    ),
+    TelemetryEvent(
+        name="error_occurred",
+        category="stability",
+        consent_level="basic",
+        properties={"error_code": "WF-BE-003", "subsystem": "backend"},
+        NOT_recorded=["error message (may contain file paths)", "stack trace (in crash report only)"],
+    ),
+    TelemetryEvent(
+        name="operation_latency",
+        category="performance",
+        consent_level="full",
+        properties={"operation": "analysis_submit|llm_first_token|prproj_gen|render",
+                     "latency_ms_bucket": "<500|500-2000|2000-10000|10000+"},
+        NOT_recorded=["individual timing values", "what was processed"],
+    ),
+    TelemetryEvent(
+        name="session_summary",
+        category="engagement",
+        consent_level="full",
+        properties={"duration_minutes_bucket": "<5|5-30|30-120|120+",
+                     "message_count_bucket": "1-5|6-20|21-50|50+"},
+        NOT_recorded=["session ID", "message content", "timestamps", "when the user was active"],
+    ),
+]
+```
+
+### Telemetry Endpoint
+
+```python
+@dataclass
+class TelemetryEndpointConfig:
+    url: str = "https://telemetry.wideframe.com/api/v1/events"
+    method: str = "POST"
+    content_type: str = "application/json"
+    timeout_seconds: int = 10
+    max_batch_size: int = 100         # Max events per upload
+    upload_interval_hours: int = 24   # Upload once per day
+
+    # Endpoint behavior:
+    # - Accepts JSON array of events
+    # - Returns 204 No Content on success (no response body)
+    # - Does NOT return any data to the client (no tracking, no cookies)
+    # - Does NOT log client IP addresses (configured at the infrastructure level)
+    # - Server logs only: event count, batch size, timestamp (for capacity planning)
+    #
+    # Self-hosted option:
+    # - Users can point this URL to their own PostHog/Plausible instance
+    # - Config key: [privacy] telemetry_endpoint = "https://my-posthog.example.com/capture"
+    # - The payload format is compatible with PostHog's /capture endpoint
+```
+
+### Data Retention
+
+```python
+@dataclass
+class DataRetentionPolicy:
+    crash_reports_days: int = 90       # Crash reports deleted after 90 days
+    usage_telemetry_raw_days: int = 30 # Raw events deleted after 30 days
+    usage_telemetry_aggregate: str = "Monthly aggregates kept for 2 years"
+    local_queue_expiry_days: int = 7   # Unsent reports expire locally after 7 days
+
+    # Server-side retention:
+    # - Raw crash reports: 90 days (needed for debugging recent regressions)
+    # - Aggregated crash stats: 2 years (trend analysis)
+    # - Raw usage events: 30 days (needed for recent feature analysis)
+    # - Monthly usage aggregates: 2 years (roadmap planning)
+    # - After retention period: data is permanently deleted (not archived)
+    #
+    # Right to deletion:
+    # - User requests deletion via Settings > Privacy > "Delete My Data"
+    # - Backend sends DELETE request to telemetry endpoint with installation_id
+    # - Server deletes all data associated with that installation_id within 48 hours
+    # - User receives confirmation in the plugin: "Your data has been deleted."
+```
+
+### Privacy Compliance
+
+```python
+@dataclass
+class PrivacyCompliance:
+    gdpr_lawful_basis: str = "Consent (Article 6(1)(a)). Telemetry is opt-in only. " \
+                             "No data is collected without explicit user consent."
+    gdpr_right_to_access: str = "Settings > Privacy > 'View My Data' shows all local " \
+                                "telemetry data. Server-side data can be requested via " \
+                                "privacy@wideframe.com."
+    gdpr_right_to_deletion: str = "Settings > Privacy > 'Delete My Data' sends a deletion " \
+                                  "request. Server processes within 48 hours."
+    gdpr_right_to_portability: str = "Settings > Privacy > 'Export My Data' exports all local " \
+                                     "telemetry as JSON. Server-side export available on request."
+    gdpr_data_processing_agreement: str = "Available at wideframe.com/legal/dpa for enterprise customers."
+
+    ccpa_compliance: str = "No personal information is sold. Opt-out is respected immediately. " \
+                          "Do Not Sell button available in Settings > Privacy (for California users)."
+
+    children: str = "The product is not directed at children under 13. No age-gating is " \
+                   "implemented because the product is a professional video editing tool " \
+                   "marketed to and used by professional editors."
+```
+
+### Kill Switch
+
+```python
+@dataclass
+class TelemetryKillSwitch:
+    """Remote mechanism to disable all telemetry if a privacy issue is discovered."""
+    check_url: str = "https://telemetry.wideframe.com/api/v1/status"
+    check_interval_hours: int = 24
+
+    # How it works:
+    # 1. Backend checks the status endpoint once per day (if telemetry is enabled)
+    # 2. Response: {"active": true} or {"active": false, "reason": "Privacy review in progress"}
+    # 3. If active=false:
+    #    - All local telemetry collection STOPS immediately
+    #    - All pending uploads are deleted (not sent)
+    #    - User notification: "Telemetry has been temporarily paused by Wideframe
+    #      while we review our data practices. No data will be collected or sent
+    #      until the review is complete."
+    #    - Telemetry remains paused until a subsequent check returns active=true
+    # 4. The kill switch does NOT require a software update — it is a server-side flag
+    # 5. The kill switch affects ALL installations simultaneously
+    #
+    # When to use:
+    # - Discovery of a PII leak in telemetry data (e.g., a new crash path that
+    #   includes unscrubbed file names)
+    # - Legal requirement to pause collection during a regulatory inquiry
+    # - Discovery of a bug in the scrubber that let identifying data through
+    #
+    # Recovery:
+    # - Fix the issue (patch the scrubber, fix the crash path)
+    # - Ship a client update with the fix
+    # - Re-enable the kill switch (set active=true)
+    # - Users who update get the fix; users who don't are still protected
+    #   because the kill switch keeps collection paused on old versions
+```
+
+### Transparency Documentation
+
+The product maintains a public page at `wideframe.com/privacy/telemetry` that documents:
+
+1. **Exactly what is collected** — mirrors the `TELEMETRY_EVENTS` list above, in plain language
+2. **Exactly what is NOT collected** — the explicit exclusion list (file names, content, conversations, etc.)
+3. **How data is transmitted** — HTTPS, no cookies, no IP logging
+4. **How data is stored** — retention periods, encryption at rest
+5. **How to opt out** — step-by-step with screenshots
+6. **How to delete your data** — step-by-step with screenshots
+7. **How to verify** — instructions for inspecting `~/.wideframe/analytics/` and using the "View My Data" feature
+8. **Changelog** — dated entries whenever the telemetry scope changes (new events added, events removed, retention changes)
+
+This page is linked from:
+- The first-run consent dialog ("View Exactly What's Shared")
+- Settings > Privacy > "Learn More"
+- The product's privacy policy
+- App Store / Adobe Exchange listing
+
+
+
+---
+
+## Additional Deep-Dives and Improvements (Set 2)
+
+The following improvements deepen features 1-10 with algorithm-level detail, protocol specifications, and data model expansions.
+
+---
+
+## Improvement 11: Real-Time Collaboration — Conflict Resolution Algorithm (CRDT)
+
+Feature 1 defines workspace-level collaboration with LWW (last-write-wins) for scalars, three-way merge for BRIEF.md, and sequence-level locking. This is sufficient for the initial scope but breaks down as collaboration intensifies. This improvement replaces the ad-hoc conflict strategies with a unified CRDT (Conflict-free Replicated Data Type) framework that handles all workspace mutations with formal convergence guarantees.
+
+### Why CRDTs Over OT (Operational Transform)
+
+OT requires a central server to transform concurrent operations against each other — operations must pass through the server in a total order. This introduces a single point of failure and makes offline work fundamentally second-class: offline operations accumulate a transformation debt that grows combinatorially with the number of concurrent operations. Google Docs uses OT because it assumes always-online; Wideframe cannot.
+
+CRDTs converge by construction. Each replica applies operations independently, and the mathematical properties of the data structure guarantee that all replicas reach the same final state regardless of the order operations are received. This means:
+
+- **No central server requirement** for correctness (the relay server is a convenience for delivery, not a requirement for consistency)
+- **Offline-first by design** — operations generated offline are indistinguishable from operations generated online
+- **Proven in distributed systems** — used by Figma (custom CRDT), Linear (Yjs), Apple Notes (CRDT-based merge), and Automerge
+
+### Choice of CRDT Library: Yjs
+
+Yjs is the chosen foundation for the following reasons:
+
+- **Mature and battle-tested**: used by Notion, Jupyter, and 100+ production systems
+- **Language bindings**: JavaScript (native), Rust (`yrs`), Python (`ypy`), Swift (`yswift`) — covers all three NLE plugin runtimes and the backend
+- **Sub-document support**: a single Yjs document can contain multiple independent CRDT types (maps, arrays, text) that sync independently
+- **Encoding efficiency**: binary encoding (`Y.encodeStateAsUpdate()`) produces updates averaging 1.5 bytes per operation — far smaller than JSON patches
+- **Awareness protocol**: built-in ephemeral state for cursor positions and presence (exactly what the collaboration system needs)
+
+### Operations Modeled as CRDT Types
+
+Each workspace sync entity maps to a specific Yjs type:
+
+```python
+from dataclasses import dataclass
+from enum import Enum
+from typing import Any
+
+class CRDTDocStructure:
+    """
+    Top-level Yjs document structure for a collaborative workspace.
+    Each field corresponds to a Y.Type within the shared document.
+    """
+    # Y.Map — workspace-level metadata (name, description)
+    # LWW semantics per key: last writer wins, ties broken by client_id
+    workspace_meta: "Y.Map[str, Any]"
+
+    # Y.Text — BRIEF.md content
+    # Character-level CRDT: concurrent insertions interleave naturally,
+    # concurrent deletions converge without tombstone conflicts
+    brief_content: "Y.Text"
+
+    # Y.Map[str, Y.Map] — bin organization
+    # Outer map keyed by bin name; inner map keyed by symlink filename
+    # Value is the symlink target path. Deletion = key removal.
+    bins: "Y.Map[str, Y.Map[str, str]]"
+
+    # Y.Map[str, Y.Map] — per-sequence metadata (not content)
+    # Keyed by sequence filename; value is a Y.Map of metadata fields
+    sequence_meta: "Y.Map[str, Y.Map[str, Any]]"
+
+    # Y.Array[Y.Map] — notes / comments (append-only log)
+    # Each note is a Y.Map with id, author, timestamp, text, resolved
+    notes: "Y.Array[Y.Map[str, Any]]"
+
+    # Y.Map[str, Y.Map] — analysis results registry
+    # Keyed by clip hash; value is metadata about the analysis file
+    analysis_registry: "Y.Map[str, Y.Map[str, Any]]"
+
+    # Y.Array[Y.Map] — conversation history (append-only)
+    messages: "Y.Array[Y.Map[str, Any]]"
+```
+
+### Merge Semantics for Each Operation
+
+**Clip insert (into bin):** Two users add different clips to the same bin simultaneously. In the `bins` Y.Map, each insert is a `set(filename, target)` on the inner map. Y.Map `set` operations on different keys are commutative — both clips appear in the bin. If both users add a symlink with the same filename pointing to different targets, the LWW register within Y.Map resolves to the last writer (by Lamport timestamp), and the "losing" operation is recorded in a conflict log for the user to review.
+
+**Clip delete (from bin):** User A deletes `clip.mp4` from `bins/hooks` while User B is about to reference it. The Y.Map `delete(key)` operation is idempotent. If B's operation references the clip after A's delete has been applied, B sees the clip as absent. The system does not prevent this — it is the same as the current lock-based approach but without requiring an explicit lock acquisition.
+
+**Clip move (between bins):** Implemented as `delete(source_bin, filename)` + `set(target_bin, filename, target)`. These are two independent CRDT operations. If User A moves a clip from `hooks/` to `body/` while User B deletes the same clip from `hooks/`, the result depends on operation order at each replica — but convergence is guaranteed. The worst case: the clip appears in `body/` (A's set wins) but was also deleted from `hooks/` (B's delete wins). This is correct behavior.
+
+**Property change (on sequence metadata):** Each metadata field is a separate key in the sequence's Y.Map. Concurrent changes to different fields (User A changes `name`, User B changes `description`) are conflict-free. Concurrent changes to the same field use LWW — identical to the current behavior but with formal Lamport clock ordering.
+
+**BRIEF.md concurrent editing:** Y.Text handles this natively. Two users typing in different paragraphs see each other's insertions appear in real time without conflict markers. Two users typing at the same position see interleaved characters (resolved by client_id ordering). This is strictly better than the current three-way merge approach, which produces conflict markers that must be manually resolved.
+
+**Track add/remove (on sequence, if sequence-level CRDT is later adopted):** Reserved for future work. Currently, sequence content is protected by locking. If sequence-level CRDTs are added, tracks would be modeled as a Y.Array of Y.Maps, with clip lists as nested Y.Arrays.
+
+### Convergence Proof Sketch
+
+The convergence guarantee follows from Yjs's mathematical foundation:
+
+1. **Commutativity**: For Y.Map, `set(k1, v1)` and `set(k2, v2)` where `k1 != k2` commute. For Y.Text, concurrent inserts at different positions commute. For Y.Array, concurrent appends commute.
+2. **Idempotency**: Applying the same operation twice has no additional effect. Yjs uses unique operation IDs (client_id, clock) to deduplicate.
+3. **Associativity**: Grouping of operation application does not affect the result. `apply(apply(S, op1), op2) == apply(apply(S, op2), op1)` for commutative operations, and Yjs's total order on non-commutative operations (via Lamport timestamps + client_id tiebreak) ensures deterministic resolution.
+
+These three properties guarantee **Strong Eventual Consistency (SEC)**: any two replicas that have received the same set of operations are in the same state, regardless of the order they received them.
+
+### Tombstone Handling
+
+Yjs uses an internal tombstone mechanism for deleted items. When a Y.Text character or Y.Array element is deleted, it is marked as deleted but retained in the CRDT's internal state. This is necessary for concurrent operations: if User A deletes character 5 and User B inserts after character 5 simultaneously, User B's insert must reference the tombstone of character 5 to determine its correct position.
+
+**Garbage collection**: Yjs tombstones are garbage-collected when all connected peers have acknowledged the deletion (via the state vector exchange). The GC threshold is configurable:
+
+```python
+@dataclass
+class CRDTConfig:
+    gc_enabled: bool = True
+    # Minimum number of peer acknowledgments before GC
+    gc_min_peers: int = 2
+    # Maximum tombstone age before forced GC (even without full ack)
+    gc_max_age_hours: int = 168  # 7 days
+    # Maximum document size before aggressive GC
+    gc_max_doc_size_bytes: int = 10 * 1024 * 1024  # 10 MB
+```
+
+### Undo/Redo in Collaborative Context
+
+CRDTs complicate undo because operations are interleaved across peers. Two strategies:
+
+**Local undo stack (chosen approach):** Each peer maintains its own undo stack containing only its own operations. `UndoManager` in Yjs tracks which operations belong to the local client and can selectively reverse them. When User A undoes their last edit, only User A's operation is reversed — User B's concurrent edits are unaffected. This matches the mental model of "undo MY last action."
+
+```javascript
+const undoManager = new Y.UndoManager(yBriefText, {
+    trackedOrigins: new Set([localClientId]),
+    captureTimeout: 500  // Group rapid edits into single undo steps
+});
+// User presses Cmd+Z:
+undoManager.undo();  // Reverses only local operations
+undoManager.redo();  // Re-applies the undone operation
+```
+
+**Why not global undo:** A global undo stack would reverse the most recent operation regardless of author. This is confusing in collaborative contexts ("I pressed undo but someone else's edit disappeared") and requires complex operation rebasing.
+
+### Bandwidth Optimization
+
+**Operation batching:** Instead of sending each keystroke as an individual WebSocket message, the client buffers operations for 50ms and sends a single binary update:
+
+```python
+@dataclass
+class SyncMessage:
+    workspace_id: str
+    # Binary-encoded Yjs state update (typically 10-500 bytes)
+    update: bytes
+    # State vector for selective sync
+    state_vector: bytes
+    # Awareness state (cursor, presence) — ephemeral, not persisted
+    awareness: bytes | None
+
+# Binary encoding comparison:
+# JSON patch for "add clip to bin":  ~400 bytes
+# Yjs binary update for same op:     ~45 bytes
+# Compression ratio:                  ~9:1
+```
+
+**Delta compression:** Yjs's `Y.encodeStateAsUpdate(doc, remoteStateVector)` computes the minimal delta between the local state and the remote's known state. This means reconnecting peers only receive operations they haven't seen, not the full document.
+
+**Binary encoding:** All sync messages use Yjs's native binary encoding (lib0 variable-length integers), not JSON. The wire format is ~10x smaller than equivalent JSON.
+
+### Peer Discovery
+
+**Local network (mDNS):** For editors on the same LAN (common in post houses), the local backend advertises itself via mDNS (Bonjour on macOS):
+
+```
+Service: _wideframe-collab._tcp.local
+TXT record: workspace_id=ws_abc123, participant_id=user_def456, port=47832
+```
+
+Peers discovered via mDNS establish direct WebSocket connections (no relay server needed). This reduces latency from ~100ms (relay round-trip) to ~1ms (LAN round-trip) and works without internet connectivity.
+
+**Remote collaboration (relay server):** For remote peers, the relay server acts as a message router. The relay does NOT interpret Yjs operations — it receives opaque binary updates and fans them out to other subscribers. This means the relay server never needs to understand or store the CRDT state; it only needs to buffer messages for offline peers.
+
+### Core Merge Function (Yjs-Style Pseudocode)
+
+```python
+def merge_update(local_doc: YDoc, remote_update: bytes) -> None:
+    """
+    Apply a remote update to the local document.
+    This is the core CRDT merge — called on every received sync message.
+
+    The algorithm:
+    1. Decode the remote update into a list of operations (structs).
+    2. For each operation, check if it's already been applied (via state vector).
+    3. If new, integrate the operation into the local document:
+       a. Find the correct position using the operation's origin pointers
+          (left_id, right_id for sequence types).
+       b. If concurrent operations exist at the same position, resolve
+          using the total order: compare (client_id, clock) tuples.
+       c. Insert the operation into the local struct list.
+       d. If the operation is a deletion, mark the target as deleted.
+    4. Update the local state vector to reflect the newly integrated ops.
+    5. Emit 'update' events for UI reactivity.
+    """
+    remote_structs = decode_update(remote_update)
+
+    for struct in remote_structs:
+        # Skip if already applied
+        if local_doc.state_vector.contains(struct.id):
+            continue
+
+        if isinstance(struct, ItemInsert):
+            # Find integration position
+            left = local_doc.find_item(struct.left_origin)
+            right = local_doc.find_item(struct.right_origin)
+
+            # Resolve concurrent inserts at the same position
+            # Rule: compare (client_id, clock) — lower client_id wins left position
+            scan = left.right if left else local_doc.first
+            while scan is not None and scan != right:
+                if scan.id.client < struct.id.client:
+                    left = scan  # Concurrent item with lower client_id goes first
+                elif scan.id.client == struct.id.client:
+                    break  # Same client — clock ordering is sufficient
+                else:
+                    break  # Current scan has higher client_id — insert before it
+                scan = scan.right
+
+            # Insert between left and scan
+            struct.integrate(local_doc, left, scan)
+
+        elif isinstance(struct, ItemDelete):
+            target = local_doc.find_item(struct.target_id)
+            if target and not target.deleted:
+                target.mark_deleted()
+
+        # Update state vector
+        local_doc.state_vector.update(struct.id)
+
+    # Notify UI layer of changes
+    local_doc.emit("update", remote_structs)
+```
+
+This pseudocode reflects Yjs's actual integration algorithm (simplified). The key insight is that concurrent inserts are resolved by comparing `(client_id, clock)` tuples, which provides a deterministic total order without requiring a central server.
+
+---
+
+## Improvement 12: Template Marketplace — Backend Architecture and Revenue Model
+
+Feature 2 describes the template concept and package format but lacks the backend infrastructure for distribution, discovery, validation, and monetization. This improvement details the full marketplace backend.
+
+### Marketplace Backend Architecture
+
+The marketplace is a **separate cloud service**, not integrated into the local backend. Rationale:
+
+1. **Discovery requires centralization** — users need to browse templates from all creators, not just their own machine
+2. **Payment processing requires a trusted intermediary** — the marketplace handles Stripe transactions, not the local backend
+3. **Content moderation requires server-side validation** — uploaded templates are scanned before publication
+4. **Usage analytics feed recommendation algorithms** — download counts, ratings, and usage patterns drive discovery
+
+The local backend communicates with the marketplace via a REST API over HTTPS. Templates are downloaded to the local machine and installed into the workspace's `templates/` directory.
+
+```
+Marketplace Service Architecture:
+
+┌──────────────────────────────────────────────────────────────┐
+│  API Gateway (Cloudflare Workers / AWS API Gateway)          │
+│  Rate limiting, auth validation, request routing             │
+├──────────────────────────────────────────────────────────────┤
+│                                                              │
+│  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐      │
+│  │  Catalog      │  │  Upload &    │  │  Payment     │      │
+│  │  Service      │  │  Validation  │  │  Service     │      │
+│  │  (search,     │  │  Pipeline    │  │  (Stripe     │      │
+│  │   browse,     │  │  (scan,      │  │   Connect,   │      │
+│  │   recommend)  │  │   render,    │  │   payouts)   │      │
+│  │              │  │   approve)   │  │              │      │
+│  └──────┬───────┘  └──────┬───────┘  └──────┬───────┘      │
+│         │                 │                 │               │
+│  ┌──────▼─────────────────▼─────────────────▼───────┐      │
+│  │  PostgreSQL (catalog, users, reviews, licenses)    │      │
+│  └──────────────────────┬────────────────────────────┘      │
+│                         │                                    │
+│  ┌──────────────────────▼────────────────────────────┐      │
+│  │  R2 / S3 (template packages, preview thumbnails,   │      │
+│  │          rendered previews, creator assets)         │      │
+│  └───────────────────────────────────────────────────┘      │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### Template Package Format (.wftemplate)
+
+A `.wftemplate` file is a ZIP archive with a standardized internal structure:
+
+```
+my-template.wftemplate (ZIP)
+├── manifest.json              # Template metadata, parameters, compatibility
+├── preview/
+│   ├── thumbnail.jpg          # 1280x720 primary thumbnail
+│   ├── thumbnail_portrait.jpg # 720x1280 portrait variant (if applicable)
+│   ├── preview.mp4            # 15-30s rendered preview video
+│   └── screenshots/           # Up to 5 additional screenshots
+│       ├── 01_timeline.jpg
+│       ├── 02_result.jpg
+│       └── 03_settings.jpg
+├── sequence/
+│   ├── template.wfseq.json    # Parametric sequence (with {{parameter}} placeholders)
+│   └── variants/              # Per-aspect-ratio or per-platform variants
+│       ├── 16x9.wfseq.json
+│       ├── 9x16.wfseq.json
+│       └── 1x1.wfseq.json
+├── assets/                    # Bundled assets (music, SFX, graphics, LUTs)
+│   ├── music/
+│   │   └── upbeat-corporate.mp3
+│   ├── sfx/
+│   │   └── whoosh.wav
+│   ├── graphics/
+│   │   └── lower_third.png
+│   └── luts/
+│       └── cinematic_warm.cube
+├── brief.md                   # BRIEF.md template for workspaces using this template
+├── editing_rules.md           # Agent instructions for applying this template
+└── renditions/                # Per-NLE export presets
+    ├── premiere/
+    │   └── preset.epr         # Premiere export preset
+    ├── resolve/
+    │   └── settings.json      # Resolve render settings
+    └── fcp/
+        └── compressor.json    # FCP Compressor preset
+```
+
+### manifest.json Schema
+
+```json
+{
+  "$schema": "https://marketplace.wideframe.com/schemas/template/v1.json",
+  "id": "tmpl_a1b2c3d4e5f6",
+  "version": "2.1.0",
+  "name": "Corporate Promo — 30s",
+  "description": "Clean, professional 30-second promotional video template with animated lower thirds, background music, and platform-specific variants for YouTube, Instagram, and TikTok.",
+  "author": {
+    "id": "creator_xyz789",
+    "name": "Studio Edit Co.",
+    "verified": true
+  },
+  "category": "commercial",
+  "subcategory": "corporate",
+  "tags": ["promo", "corporate", "clean", "professional", "30-second", "animated", "lower-third"],
+  "license": "commercial",
+  "pricing": {
+    "type": "paid",
+    "price_usd": 29.99,
+    "bulk_discount": {
+      "5": 0.10,
+      "20": 0.20,
+      "100": 0.35
+    }
+  },
+  "compatibility": {
+    "min_wideframe_version": "2.4.0",
+    "nle_support": ["premiere", "resolve", "fcp"],
+    "min_premiere_version": "25.0",
+    "min_resolve_version": "19.0",
+    "min_fcp_version": "11.0"
+  },
+  "parameters": [
+    {
+      "id": "headline",
+      "type": "text",
+      "label": "Headline Text",
+      "default": "Your Brand Name",
+      "max_length": 40,
+      "required": true
+    },
+    {
+      "id": "subheadline",
+      "type": "text",
+      "label": "Subheadline",
+      "default": "Tagline Goes Here",
+      "max_length": 60,
+      "required": false
+    },
+    {
+      "id": "primary_color",
+      "type": "color",
+      "label": "Brand Primary Color",
+      "default": "#2563EB"
+    },
+    {
+      "id": "hero_footage",
+      "type": "media",
+      "label": "Hero Footage",
+      "media_type": "video",
+      "min_duration_seconds": 5.0,
+      "required": true
+    },
+    {
+      "id": "b_roll_clips",
+      "type": "media_list",
+      "label": "B-Roll Clips (3-5 recommended)",
+      "media_type": "video",
+      "min_count": 1,
+      "max_count": 8,
+      "required": true
+    },
+    {
+      "id": "logo",
+      "type": "media",
+      "label": "Logo (PNG with transparency)",
+      "media_type": "image",
+      "required": false
+    },
+    {
+      "id": "music_mood",
+      "type": "select",
+      "label": "Background Music Style",
+      "options": ["upbeat", "calm", "dramatic", "none"],
+      "default": "upbeat"
+    },
+    {
+      "id": "target_platform",
+      "type": "select",
+      "label": "Target Platform",
+      "options": ["youtube_16x9", "instagram_reels_9x16", "tiktok_9x16", "all"],
+      "default": "all"
+    }
+  ],
+  "variants": {
+    "16x9": {"width": 1920, "height": 1080, "sequence_file": "sequence/variants/16x9.wfseq.json"},
+    "9x16": {"width": 1080, "height": 1920, "sequence_file": "sequence/variants/9x16.wfseq.json"},
+    "1x1":  {"width": 1080, "height": 1080, "sequence_file": "sequence/variants/1x1.wfseq.json"}
+  },
+  "assets": {
+    "bundled_music": ["assets/music/upbeat-corporate.mp3"],
+    "bundled_sfx": ["assets/sfx/whoosh.wav"],
+    "bundled_graphics": ["assets/graphics/lower_third.png"],
+    "bundled_luts": ["assets/luts/cinematic_warm.cube"],
+    "total_size_bytes": 15728640
+  },
+  "metrics": {
+    "estimated_duration_seconds": 30,
+    "clip_slots": 6,
+    "text_overlays": 3,
+    "transitions": 4
+  },
+  "created_at": "2027-01-15T10:00:00Z",
+  "updated_at": "2027-02-20T14:30:00Z"
+}
+```
+
+### Template Validation Pipeline
+
+Every uploaded template passes through an automated validation pipeline before publication:
+
+```python
+@dataclass
+class ValidationResult:
+    template_id: str
+    passed: bool
+    checks: list[ValidationCheck]
+    rejection_reasons: list[str]
+    warnings: list[str]
+
+@dataclass
+class ValidationCheck:
+    name: str
+    status: str  # "pass", "fail", "warn"
+    message: str
+
+VALIDATION_CHECKLIST = [
+    # Structure checks
+    "manifest.json exists and validates against JSON schema",
+    "All files referenced in manifest exist in the archive",
+    "Sequence JSON files are valid wfseq format",
+    "Parameter placeholders in sequences match manifest parameter IDs",
+    "Preview thumbnail exists and is JPEG, 1280x720 minimum",
+    "Preview video exists and is H.264 MP4, 15-30 seconds, <= 50MB",
+
+    # Asset checks
+    "All bundled assets are valid media files (decodable by ffprobe)",
+    "Total package size <= 500MB",
+    "No executable files (.exe, .sh, .app, .dmg, .pkg)",
+    "No hidden files or macOS resource forks (._* files)",
+    "No symlinks (security: prevent path traversal)",
+
+    # Content checks
+    "Preview video renders correctly from template sequence",
+    "Template applies cleanly with default parameter values",
+    "Each variant (16x9, 9x16, 1x1) renders without errors",
+    "No placeholder text remains in rendered output ({{...}} patterns)",
+
+    # Malware scan
+    "Archive scanned with ClamAV (antivirus)",
+    "No obfuscated JavaScript or script files",
+    "No network requests embedded in asset metadata",
+
+    # Licensing
+    "Bundled music has valid license metadata (or is original)",
+    "Bundled fonts are embeddable (license permits distribution)",
+    "No copyrighted imagery in preview screenshots",
+]
+```
+
+### Revenue Model
+
+| Tier | Description | Creator Split | Platform Fee |
+|------|-------------|---------------|-------------|
+| **Free (Community)** | Creator publishes for free, builds reputation | N/A | $0 |
+| **Paid Templates** | One-time purchase | 70% to creator | 30% platform fee |
+| **Premium Library** | Subscription access to curated collection | Revenue pool (pro-rata by downloads) | $14.99/mo subscriber fee |
+
+**Payment infrastructure:** Stripe Connect in Express mode. Each creator has a Stripe Connected Account. Purchases trigger an immediate charge to the buyer and a payout to the creator (minus platform fee) on a weekly rolling schedule. Minimum payout: $25.
+
+### API Endpoints
+
+| Endpoint | Method | Purpose | Auth |
+|----------|--------|---------|------|
+| `/v1/templates/search` | GET | Full-text search with filters (category, price, rating, platform) | Public |
+| `/v1/templates/trending` | GET | Trending templates (weighted by recent downloads + ratings) | Public |
+| `/v1/templates/{id}` | GET | Template detail (manifest, preview URLs, reviews) | Public |
+| `/v1/templates/{id}/download` | POST | Download template package (purchase check for paid) | Authenticated |
+| `/v1/templates/upload` | POST | Upload new template (multipart form) | Creator auth |
+| `/v1/templates/{id}/update` | PUT | Update existing template (new version) | Creator auth |
+| `/v1/templates/{id}/reviews` | GET/POST | Read/write reviews (1-5 stars + text) | Authenticated |
+| `/v1/templates/{id}/report` | POST | Report template for policy violation | Authenticated |
+| `/v1/creator/dashboard` | GET | Creator analytics (downloads, revenue, ratings) | Creator auth |
+| `/v1/creator/payouts` | GET | Payout history and pending balance | Creator auth |
+| `/v1/user/library` | GET | User's purchased/downloaded templates | Authenticated |
+
+---
+
+## Improvement 13: Voice Control — Speech-to-Intent NLU Pipeline
+
+Feature 3 describes the STT-to-action pipeline but routes intent parsing through the full LLM (Claude), which adds 1-2 seconds of latency per command. This improvement details a dedicated NLU (Natural Language Understanding) layer that handles common commands locally with sub-100ms latency, reserving the LLM for complex or ambiguous utterances.
+
+### Architecture: Two-Stage Intent Resolution
+
+```
+Microphone → VAD → STT → ┬→ Stage 1: Local NLU (< 50ms)  → Action Dispatch
+                          │   (pattern matching + grammar)
+                          │
+                          └→ Stage 2: LLM NLU (< 2s)      → Action Dispatch
+                              (if Stage 1 confidence < 0.8
+                               or command is complex)
+```
+
+**Stage 1 (Local NLU)** handles the 40 most common commands using a deterministic grammar parser. No network round-trip. Sub-50ms latency. Covers ~80% of voice commands in practice.
+
+**Stage 2 (LLM NLU)** handles complex, ambiguous, or multi-step commands. Used as a fallback when Stage 1 cannot parse the utterance or produces low confidence.
+
+### VAD: Voice Activity Detection
+
+Silero VAD v5 (ONNX model, 1.2MB) runs locally on all platforms:
+
+```python
+@dataclass
+class VADConfig:
+    model_path: str = "models/silero_vad_v5.onnx"
+    sample_rate: int = 16000
+    frame_duration_ms: int = 30       # Process audio in 30ms frames
+    speech_threshold: float = 0.5     # Probability threshold for speech detection
+    min_speech_duration_ms: int = 250 # Ignore speech segments shorter than this
+    min_silence_duration_ms: int = 700  # End utterance after this much silence
+    speech_pad_ms: int = 100          # Pad detected speech regions by this amount
+    # Pre-speech buffer: retain 300ms of audio before speech onset
+    # to capture the beginning of the first word
+    pre_speech_buffer_ms: int = 300
+```
+
+The VAD operates on a ring buffer of raw PCM audio. When speech probability exceeds `speech_threshold`, the VAD marks the onset. When silence exceeds `min_silence_duration_ms`, the VAD marks the offset and emits the speech segment (including the pre-speech buffer) for STT processing.
+
+### NLU Intent Taxonomy
+
+The intent taxonomy is organized hierarchically by domain:
+
+```python
+INTENT_TAXONOMY = {
+    "timeline_navigation": {
+        "go_to_timecode":     {"entities": ["timecode"]},
+        "go_to_marker":       {"entities": ["marker_ref"]},
+        "go_to_clip_boundary":{"entities": ["direction", "count"]},
+        "move_playhead_relative": {"entities": ["direction", "duration"]},
+        "zoom_timeline":      {"entities": ["direction", "amount"]},
+    },
+    "clip_edit": {
+        "trim_clip":          {"entities": ["target_clip", "trim_side", "amount"]},
+        "split_clip":         {"entities": ["target_clip", "split_point"]},
+        "delete_clip":        {"entities": ["target_clip", "ripple"]},
+        "extend_clip":        {"entities": ["target_clip", "direction", "amount"]},
+        "set_speed":          {"entities": ["target_clip", "speed_value"]},
+        "set_volume":         {"entities": ["target_clip", "volume_value"]},
+        "mute_unmute":        {"entities": ["target_clip", "state"]},
+        "set_opacity":        {"entities": ["target_clip", "opacity_value"]},
+        "fade_in_out":        {"entities": ["target_clip", "fade_type", "duration"]},
+    },
+    "clip_arrange": {
+        "swap_clips":         {"entities": ["clip_a", "clip_b"]},
+        "move_clip_to_track": {"entities": ["target_clip", "track_ref"]},
+        "move_clip_to_position": {"entities": ["target_clip", "position_ref"]},
+        "insert_gap":         {"entities": ["position_ref", "duration"]},
+        "ripple_delete":      {"entities": ["target_clip"]},
+    },
+    "effects_styling": {
+        "add_transition":     {"entities": ["clip_a", "clip_b", "transition_type", "duration"]},
+        "remove_transition":  {"entities": ["transition_ref"]},
+        "add_text_overlay":   {"entities": ["text_content", "position_ref"]},
+        "modify_text":        {"entities": ["text_ref", "property", "value"]},
+        "color_adjust":       {"entities": ["target_clip", "adjustment_type", "amount"]},
+    },
+    "playback_control": {
+        "play_pause":         {"entities": ["action"]},
+        "play_from":          {"entities": ["position_ref"]},
+        "loop_section":       {"entities": ["start_ref", "end_ref"]},
+        "set_playback_speed": {"entities": ["speed_value"]},
+    },
+    "analysis_workflow": {
+        "analyze_clip":       {"entities": ["target_clip"]},
+        "transcribe":         {"entities": ["target_clips"]},
+        "describe_clip":      {"entities": ["target_clip"]},
+        "search_content":     {"entities": ["query_text"]},
+        "build_sequence":     {"entities": ["description", "constraints"]},
+        "add_captions":       {"entities": ["target_sequence"]},
+    },
+    "undo_redo": {
+        "undo":               {"entities": ["count"]},
+        "redo":               {"entities": ["count"]},
+    },
+    "query": {
+        "duration_query":     {"entities": ["target_ref"]},
+        "clip_count_query":   {"entities": ["filter"]},
+        "what_is_query":      {"entities": ["target_ref"]},
+    },
+}
+```
+
+### Entity Extraction
+
+```python
+@dataclass
+class Entity:
+    type: str       # "timecode", "clip_ref", "track_ref", "duration", "number", etc.
+    value: Any      # Parsed value
+    raw_text: str   # Original text span
+    confidence: float
+
+# Timecode extraction patterns:
+TIMECODE_PATTERNS = [
+    # "at two minutes thirty" → 150.0
+    r"at\s+(?P<min>\w+)\s+minutes?\s+(?P<sec>\w+)\s+seconds?",
+    # "at 1:30" or "at 01:30" → 90.0
+    r"at\s+(?P<min>\d{1,2}):(?P<sec>\d{2})",
+    # "at 1 minute 30" → 90.0
+    r"at\s+(?P<min>\d+)\s+minutes?\s+(?P<sec>\d+)",
+    # "at 45 seconds" → 45.0
+    r"at\s+(?P<sec>\d+)\s+seconds?",
+    # "at the 2 minute mark" → 120.0
+    r"at\s+the\s+(?P<min>\d+)\s+minute\s+mark",
+]
+
+# Clip reference patterns:
+CLIP_REF_PATTERNS = [
+    ("selected_clip", r"(this|the\s+selected)\s+clip"),
+    ("clip_by_index", r"clip\s+(?P<index>\d+)"),
+    ("ordinal_clip",  r"the\s+(?P<ordinal>first|second|third|fourth|fifth|\d+(?:st|nd|rd|th))\s+clip"),
+    ("next_clip",     r"(the\s+)?next\s+clip"),
+    ("previous_clip", r"(the\s+)?previous\s+clip"),
+    ("last_clip",     r"(the\s+)?last\s+clip"),
+    ("content_ref",   r"the\s+(?P<description>.+?)\s+clip"),  # "the interview clip"
+]
+```
+
+### 10 Example Utterances with Parsed Intents
+
+| # | Utterance | Intent | Entities | Stage |
+|---|-----------|--------|----------|-------|
+| 1 | "Trim this clip by 2 seconds from the end" | `clip_edit.trim_clip` | `target_clip=selected, trim_side=end, amount=2.0` | 1 (grammar) |
+| 2 | "Go to 1 minute 30" | `timeline_navigation.go_to_timecode` | `timecode=90.0` | 1 (grammar) |
+| 3 | "Delete the next clip" | `clip_edit.delete_clip` | `target_clip=next, ripple=true` | 1 (grammar) |
+| 4 | "Add a cross dissolve between clips 3 and 4" | `effects_styling.add_transition` | `clip_a=index:3, clip_b=index:4, type=cross_dissolve, duration=default` | 1 (grammar) |
+| 5 | "Slow this down to half speed" | `clip_edit.set_speed` | `target_clip=selected, speed_value=0.5` | 1 (grammar) |
+| 6 | "Find every moment where she talks about the product" | `analysis_workflow.search_content` | `query_text="talks about the product"` | 2 (LLM) |
+| 7 | "Build a 30-second highlight reel with the best B-roll" | `analysis_workflow.build_sequence` | `description="highlight reel", constraints={duration:30, source:"b-roll", quality:"best"}` | 2 (LLM) |
+| 8 | "Move this before the interview clip" | `clip_arrange.move_clip_to_position` | `target_clip=selected, position_ref=content:"interview", relation=before` | 2 (LLM, content resolution) |
+| 9 | "Undo the last 3 changes" | `undo_redo.undo` | `count=3` | 1 (grammar) |
+| 10 | "Make the text bigger and change the font to Helvetica" | `effects_styling.modify_text` (compound) | `[{text_ref=last, property=font_size, value=+12}, {text_ref=last, property=font_family, value="Helvetica"}]` | 2 (LLM, compound) |
+
+### Noise Handling
+
+NLE playback audio leaking into the microphone is the primary noise source. Mitigation strategies:
+
+1. **Echo cancellation**: The local backend knows when playback is active (from NLE state polling). During playback, the STT engine applies a noise gate that suppresses audio below -20dBFS relative to the microphone input — playback leakage is typically 20-30dB below direct speech.
+
+2. **Frequency filtering**: Speech occupies 300Hz-3.4kHz primarily. Video playback has broader spectral content (music, SFX). A bandpass filter emphasizing 300Hz-3.4kHz improves STT accuracy during playback.
+
+3. **NLE mute during recording**: When push-to-talk is activated, the plugin can optionally mute NLE playback audio (configurable in settings). This is the most reliable approach but interrupts the editor's monitoring.
+
+### Accessibility Integration
+
+Voice control is designed as a first-class input method, not an afterthought:
+
+- **Motor disability support**: All editing operations are accessible via voice. The command grammar covers 100% of the operations available via the chat text input. Users who cannot type or use a mouse can operate the full editing pipeline by voice.
+- **Custom wake word (future)**: For users who cannot press keyboard shortcuts, a configurable wake word ("Hey Editor") activates listening without any physical input. Implementation deferred to a future release due to always-on listening privacy concerns.
+- **Slow speech accommodation**: The `min_silence_duration_ms` threshold is configurable up to 3000ms for users who pause frequently between words.
+- **Phonetic alternatives**: Common editing terms that STT frequently misrecognizes ("dissolve" → "dis solve", "B-roll" → "be role") are handled via a custom dictionary of phonetic alternatives.
+
+---
+
+## Improvement 14: Smart Conforming — EDL/AAF/XML Round-Trip Specification
+
+Feature 4 covers proxy-to-original relinking but does not address the broader conforming workflow that involves EDL, AAF, and XML interchange formats. This improvement details the parsing, conform algorithm, and round-trip handling for these industry-standard formats.
+
+### EDL Parsing: CMX 3600 Format
+
+The CMX 3600 EDL (Edit Decision List) is the oldest and most universally supported interchange format. Every NLE, online system, and tape-based workflow can read and write CMX 3600.
+
+```python
+@dataclass
+class EDLEvent:
+    """A single event (edit) in a CMX 3600 EDL."""
+    event_number: int            # 001-999
+    reel_name: str               # 8 characters max, uppercase, e.g., "A001C003"
+    track_type: str              # "V", "A", "A2", "AA" (video, audio 1, audio 2, both audio)
+    edit_type: str               # "C" (cut), "D" (dissolve), "W###" (wipe), "K" (key)
+    transition_duration: int     # Frames (0 for cuts)
+    source_in: str               # Timecode "HH:MM:SS:FF"
+    source_out: str              # Timecode "HH:MM:SS:FF"
+    record_in: str               # Timecode (position on master timeline)
+    record_out: str              # Timecode
+    # Optional fields from comment lines
+    clip_name: str | None        # "* FROM CLIP NAME: interview_take3.mp4"
+    source_file: str | None      # "* SOURCE FILE: /path/to/file.mp4"
+    motion_effect: "MotionEffect | None"  # "M2" line for speed effects
+    notes: list[str]             # Additional comment lines
+
+@dataclass
+class MotionEffect:
+    """Speed effect from an M2 line in the EDL."""
+    reel_name: str
+    speed_fps: float             # e.g., 12.0 for 50% speed on a 24fps timeline
+    source_in: str               # Timecode
+    source_out: str              # Timecode
+
+@dataclass
+class ParsedEDL:
+    title: str
+    fps: float                   # Determined from FCM line or inferred
+    drop_frame: bool             # True if "FCM: DROP FRAME"
+    events: list[EDLEvent]
+    warnings: list[str]          # Parse warnings (ambiguities, malformed lines)
+```
+
+**Complete EDL parser pseudocode:**
+
+```python
+def parse_edl(edl_text: str) -> ParsedEDL:
+    lines = edl_text.strip().split("\n")
+    title = ""
+    fps = 24.0
+    drop_frame = False
+    events = []
+    warnings = []
+    current_event = None
+
+    for line_num, line in enumerate(lines, 1):
+        line = line.rstrip()
+
+        # Title line
+        if line.startswith("TITLE:"):
+            title = line[6:].strip()
+            continue
+
+        # Frame code mode
+        if line.startswith("FCM:"):
+            mode = line[4:].strip()
+            if mode == "DROP FRAME":
+                drop_frame = True
+                fps = 29.97
+            elif mode == "NON-DROP FRAME":
+                drop_frame = False
+                # fps stays at default or previously set value
+            continue
+
+        # Event line: "001  A001C003 V     C        01:00:05:12 01:00:10:00 01:00:00:00 01:00:04:12"
+        event_match = re.match(
+            r"(\d{3})\s+"           # Event number
+            r"(\S{1,8})\s+"         # Reel name (max 8 chars)
+            r"(V|A[A2]?|B)\s+"     # Track type
+            r"([CDWK]\d{0,3})\s+"  # Edit type (C=cut, D=dissolve, Wnnn=wipe, K=key)
+            r"(\d{3})?\s*"         # Transition duration (frames, optional)
+            r"(\d{2}:\d{2}:\d{2}[:;]\d{2})\s+"  # Source IN
+            r"(\d{2}:\d{2}:\d{2}[:;]\d{2})\s+"  # Source OUT
+            r"(\d{2}:\d{2}:\d{2}[:;]\d{2})\s+"  # Record IN
+            r"(\d{2}:\d{2}:\d{2}[:;]\d{2})",     # Record OUT
+            line
+        )
+
+        if event_match:
+            # Finalize previous event
+            if current_event:
+                events.append(current_event)
+
+            current_event = EDLEvent(
+                event_number=int(event_match.group(1)),
+                reel_name=event_match.group(2),
+                track_type=event_match.group(3),
+                edit_type=event_match.group(4)[0],
+                transition_duration=int(event_match.group(5) or "0"),
+                source_in=event_match.group(6),
+                source_out=event_match.group(7),
+                record_in=event_match.group(8),
+                record_out=event_match.group(9),
+                clip_name=None,
+                source_file=None,
+                motion_effect=None,
+                notes=[],
+            )
+            continue
+
+        # Motion effect line: "M2   A001C003       012.0                01:00:05:12"
+        m2_match = re.match(r"M2\s+(\S+)\s+([\d.]+)\s+(\d{2}:\d{2}:\d{2}[:;]\d{2})", line)
+        if m2_match and current_event:
+            current_event.motion_effect = MotionEffect(
+                reel_name=m2_match.group(1),
+                speed_fps=float(m2_match.group(2)),
+                source_in=current_event.source_in,
+                source_out=current_event.source_out,
+            )
+            continue
+
+        # Comment lines
+        if line.startswith("*"):
+            comment = line[1:].strip()
+            if current_event:
+                if comment.startswith("FROM CLIP NAME:"):
+                    current_event.clip_name = comment[15:].strip()
+                elif comment.startswith("SOURCE FILE:"):
+                    current_event.source_file = comment[12:].strip()
+                else:
+                    current_event.notes.append(comment)
+            continue
+
+        # Unrecognized line
+        if line.strip():
+            warnings.append(f"Line {line_num}: Unrecognized: {line[:60]}")
+
+    if current_event:
+        events.append(current_event)
+
+    return ParsedEDL(title=title, fps=fps, drop_frame=drop_frame,
+                     events=events, warnings=warnings)
+```
+
+### EDL Limitations
+
+- Maximum 999 events (3-digit event numbers)
+- Maximum 2 video tracks (V and B channels for compositing)
+- Reel names limited to 8 characters (truncation is common)
+- No clip metadata beyond reel name and timecode
+- Transitions limited to cuts, dissolves, and numbered wipes
+- No audio levels, no effects, no color correction
+
+### AAF Parsing: Advanced Authoring Format
+
+AAF is a binary container format used primarily in Avid Media Composer workflows. It carries significantly more data than EDL:
+
+```python
+@dataclass
+class AAFComposition:
+    name: str
+    fps: Fraction
+    tracks: list["AAFTrack"]
+    mob_chain: dict[str, "AAFMob"]  # MobID -> Mob (source, composition, master)
+
+@dataclass
+class AAFTrack:
+    slot_id: int
+    track_type: str  # "video", "audio"
+    segments: list["AAFSegment"]
+
+@dataclass
+class AAFSegment:
+    """A clip reference within a track."""
+    source_mob_id: str          # Points into mob_chain
+    source_track_id: int
+    start_position: int         # Edit units (frames)
+    duration: int               # Edit units
+    source_in: int              # Source start (edit units)
+    speed_ratio: Fraction | None  # For speed effects
+    transitions: list["AAFTransition"]
+
+@dataclass
+class AAFMob:
+    """Media Object — the fundamental unit in AAF."""
+    mob_id: str                 # Unique identifier (UUID-like)
+    mob_type: str               # "composition", "master", "source"
+    name: str
+    slots: list["AAFSlot"]
+    descriptors: list[dict]     # Media descriptors (codec, resolution, etc.)
+    file_path: str | None       # For source mobs, the path to the media file
+```
+
+AAF mob chain traversal: A composition mob references master mobs, which reference source mobs, which reference physical media files. The conform algorithm must walk this chain to resolve each clip to its file.
+
+### Conform Matching Priority Table
+
+| Priority | Strategy | Confidence | Speed | When to Use |
+|----------|----------|-----------|-------|-------------|
+| 1 | Exact path match | 0.99 | Instant | Media hasn't moved since EDL/AAF export |
+| 2 | Filename + extension match | 0.95 | Fast (filesystem scan) | Media moved but filenames preserved |
+| 3 | Reel name + timecode | 0.98 | Moderate (metadata extraction) | Professional camera footage with embedded TC |
+| 4 | Reel name + duration | 0.85 | Moderate | When timecode is absent but duration matches |
+| 5 | Filename pattern rules | 0.90 | Fast (regex) | Facility-specific naming conventions |
+| 6 | Camera card structure | 0.85 | Moderate (dir scan) | Raw camera media on original card/magazine |
+| 7 | Visual fingerprint | 0.80 | Slow (frame extraction) | Last resort when all metadata is stripped |
+
+### Timecode Edge Cases
+
+**29.97 drop-frame vs. non-drop-frame:** Drop-frame timecode skips frame numbers 00 and 01 at the start of each minute except every 10th minute. A timecode of `01:00:59;29` (drop-frame, note semicolon) is followed by `01:01:00;02`, not `01:01:00;00`. The parser must detect the separator character (`;` = drop-frame, `:` = non-drop-frame) and convert correctly:
+
+```python
+def tc_to_frames(tc: str, fps: float, drop_frame: bool) -> int:
+    sep = ";" if ";" in tc else ":"
+    parts = re.split(r"[:;]", tc)
+    h, m, s, f = int(parts[0]), int(parts[1]), int(parts[2]), int(parts[3])
+
+    if drop_frame and fps in (29.97, 59.94):
+        drop_per_min = 2 if fps == 29.97 else 4
+        nominal_fps = 30 if fps == 29.97 else 60
+        total_minutes = h * 60 + m
+        non_drop_minutes = total_minutes - (total_minutes // 10) * 10 + (total_minutes // 10)
+        # Actually: drops = drop_per_min * (total_minutes - total_minutes // 10)
+        drops = drop_per_min * (total_minutes - total_minutes // 10)
+        return (h * 3600 + m * 60 + s) * nominal_fps + f - drops
+    else:
+        nominal_fps = round(fps)
+        return (h * 3600 + m * 60 + s) * nominal_fps + f
+```
+
+**23.976 pulldown:** 23.976fps footage telecined to 29.97fps for broadcast has a 3:2 pulldown pattern. EDLs from tape-based 29.97 workflows reference telecined timecodes. Conforming to the original 23.976 source requires removing the pulldown and recalculating timecodes. The parser detects this when the EDL frame rate is 29.97 but source media is 23.976.
+
+**Mixed frame rates in the same EDL:** Some EDLs contain events from different frame rate sources (e.g., 24fps A-camera and 60fps B-camera). Each event's source timecode must be interpreted at the source's native frame rate, while record timecodes use the timeline's frame rate. The parser validates source frame rates against media metadata during conform.
+
+---
+
+## Improvement 15: AI Color Matching — Color Science Deep-Dive
+
+Feature 5 defines the color matching pipeline (analysis, characterization, correction generation, verification) but treats color spaces as an afterthought. This improvement details the color science underpinning every stage.
+
+### Color Space Primer for the Pipeline
+
+Every pixel in the pipeline has a color space context. Operating on pixels without knowing their color space produces incorrect results — a "warmer" adjustment means different things in Rec.709 vs. S-Log3.
+
+| Color Space | Use Case | Characteristics | Transfer Function |
+|-------------|----------|-----------------|-------------------|
+| **Rec.709** | Standard HD delivery | sRGB-like primaries, limited gamut | BT.1886 gamma (approx 2.4) |
+| **Rec.2020** | UHD/HDR delivery | Wide gamut, covers ~76% of visible spectrum | PQ (ST 2084) or HLG |
+| **DCI-P3** | Digital cinema, Apple displays | Wider than 709, narrower than 2020 | Gamma 2.6 (cinema) or sRGB (Apple) |
+| **ACES** (AP0/AP1) | Scene-referred interchange | Encompasses all visible colors | Linear (AP0) or ACEScct log (AP1) |
+| **S-Log3** (Sony) | Camera LOG capture | Preserves dynamic range for grading | Sony proprietary log curve |
+| **V-Log** (Panasonic) | Camera LOG capture | Similar to Cineon film log | Panasonic proprietary log curve |
+| **Log-C** (ARRI) | Camera LOG capture | Scene-referred, wide DR | ARRI proprietary (variant per EI) |
+| **REDLogFilm** | Camera LOG capture (RED) | RED proprietary log encoding | RED proprietary curve |
+
+### Working Color Space: ACES as Intermediate
+
+All color operations in the pipeline execute in **ACEScct** (ACES Color Correction Transform), which is the recommended working space for color correction:
+
+```python
+@dataclass
+class ColorPipelineConfig:
+    """Color pipeline configuration for all color matching operations."""
+    working_space: str = "ACEScct"  # All operations happen here
+    # Input transforms (per source footage type)
+    input_transforms: dict = {
+        "rec709":     "ACEScsc.Academy.Rec709_100nits_dim_to_ACES",
+        "slog3":      "ACEScsc.Academy.SLog3_SGamut3Cine_to_ACES",
+        "vlog":       "ACEScsc.Academy.VLog_VGamut_to_ACES",
+        "logc3":      "ACEScsc.Academy.LogC3_EI800_to_ACES",
+        "logc4":      "ACEScsc.Academy.LogC4_to_ACES",
+        "redlogfilm": "ACEScsc.Academy.REDLogFilm_REDWideGamutRGB_to_ACES",
+        "braw":       "ACEScsc.Academy.BMDFilm_Gen5_WideGamut_to_ACES",
+        "raw_linear": "identity",  # Already linear
+    }
+    # Output transforms (per delivery target)
+    output_transforms: dict = {
+        "rec709_sdr":    "ACEScsc.Academy.ACES_to_Rec709_100nits_dim",
+        "rec2020_pq":    "ACEScsc.Academy.ACES_to_Rec2020_1000nits_P3D65lim",
+        "rec2020_hlg":   "ACEScsc.Academy.ACES_to_Rec2020_HLG_1000nits",
+        "p3_d65":        "ACEScsc.Academy.ACES_to_P3D65",
+    }
+```
+
+**Why ACEScct and not ACEScc or raw ACES (AP0)?**
+- ACEScct has a toe region below 0.0 that prevents negative values during lift/offset operations — this avoids artifacts when crushing blacks
+- ACEScc (without the toe) produces artifacts when offset operations push values below zero
+- AP0 linear is too wide for practical color correction — small parameter changes produce large visual shifts
+
+### Skin Tone Protection
+
+The color matching algorithm must preserve natural skin tones even when applying dramatic look transformations. Skin tones occupy a predictable region in vectorscope space:
+
+```python
+@dataclass
+class SkinToneRegion:
+    """Defines the protected skin tone region in YCbCr space."""
+    # Skin tone hue range (in degrees on vectorscope, I-line axis)
+    hue_center: float = 123.0      # degrees (between yellow and red)
+    hue_width: float = 30.0        # +/- 15 degrees from center
+    # Saturation range (normalized 0-1)
+    saturation_min: float = 0.1    # Below this is too desaturated to be skin
+    saturation_max: float = 0.55   # Above this is too saturated to be skin
+    # Luminance range (normalized 0-1)
+    # Fitzpatrick scale awareness: types I-VI span a wide luminance range
+    luminance_min: float = 0.15    # Type VI (darkest)
+    luminance_max: float = 0.85    # Type I (lightest)
+
+def compute_skin_protection_mask(frame_rgb: np.ndarray, region: SkinToneRegion) -> np.ndarray:
+    """
+    Returns a per-pixel mask (0.0-1.0) indicating skin tone probability.
+    Used to blend between the color-matched result and the original values
+    in skin regions, preserving natural skin appearance.
+    """
+    # Convert RGB to YCbCr
+    ycbcr = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2YCrCb)
+    y, cr, cb = ycbcr[:,:,0], ycbcr[:,:,1], ycbcr[:,:,2]
+
+    # Compute hue angle on vectorscope
+    hue = np.degrees(np.arctan2(cr.astype(float) - 128, cb.astype(float) - 128)) % 360
+    sat = np.sqrt((cr.astype(float) - 128)**2 + (cb.astype(float) - 128)**2) / 128.0
+    lum = y.astype(float) / 255.0
+
+    # Compute membership in skin region (soft edges via sigmoid)
+    hue_dist = angular_distance(hue, region.hue_center)
+    hue_mask = sigmoid_falloff(hue_dist, region.hue_width, sharpness=5.0)
+    sat_mask = soft_range(sat, region.saturation_min, region.saturation_max)
+    lum_mask = soft_range(lum, region.luminance_min, region.luminance_max)
+
+    return hue_mask * sat_mask * lum_mask
+```
+
+The correction is applied as: `output = matched * (1 - skin_mask) + (original * global_exposure_adjustment) * skin_mask`. This allows the overall exposure to track the target look while preserving the skin's hue and saturation.
+
+### LUT Generation Algorithm
+
+```python
+def generate_3d_lut(
+    source_profile: "ColorProfile",
+    target_profile: "ColorProfile",
+    lut_size: int = 33,
+    skin_protection: bool = True,
+) -> str:
+    """
+    Generate a 33x33x33 .cube LUT that transforms source to target.
+    Returns the .cube file content as a string.
+    """
+    # Step 1: Compute CDL parameters from profiles
+    cdl = compute_cdl(source_profile, target_profile)
+
+    # Step 2: Compute per-channel curves for non-linear parts
+    r_curve = fit_channel_curve(source_profile.red_curve, target_profile.red_curve)
+    g_curve = fit_channel_curve(source_profile.green_curve, target_profile.green_curve)
+    b_curve = fit_channel_curve(source_profile.blue_curve, target_profile.blue_curve)
+
+    # Step 3: Build the LUT grid
+    lines = [f'TITLE "Color Match LUT"', f"LUT_3D_SIZE {lut_size}", ""]
+    lines.append("DOMAIN_MIN 0.0 0.0 0.0")
+    lines.append("DOMAIN_MAX 1.0 1.0 1.0")
+    lines.append("")
+
+    for b_idx in range(lut_size):
+        for g_idx in range(lut_size):
+            for r_idx in range(lut_size):
+                # Normalized input values
+                r_in = r_idx / (lut_size - 1)
+                g_in = g_idx / (lut_size - 1)
+                b_in = b_idx / (lut_size - 1)
+
+                # Apply CDL: (input * slope + offset) ^ power
+                r_cdl = max(0, (r_in * cdl.slope[0] + cdl.offset[0])) ** cdl.power[0]
+                g_cdl = max(0, (g_in * cdl.slope[1] + cdl.offset[1])) ** cdl.power[1]
+                b_cdl = max(0, (b_in * cdl.slope[2] + cdl.offset[2])) ** cdl.power[2]
+
+                # Apply per-channel curves
+                r_out = evaluate_curve(r_curve, r_cdl)
+                g_out = evaluate_curve(g_curve, g_cdl)
+                b_out = evaluate_curve(b_curve, b_cdl)
+
+                # Apply saturation
+                luma = 0.2126 * r_out + 0.7152 * g_out + 0.0722 * b_out
+                r_out = luma + (r_out - luma) * cdl.saturation
+                g_out = luma + (g_out - luma) * cdl.saturation
+                b_out = luma + (b_out - luma) * cdl.saturation
+
+                # Clamp to valid range
+                r_out = max(0.0, min(1.0, r_out))
+                g_out = max(0.0, min(1.0, g_out))
+                b_out = max(0.0, min(1.0, b_out))
+
+                lines.append(f"{r_out:.6f} {g_out:.6f} {b_out:.6f}")
+
+    return "\n".join(lines)
+```
+
+### Per-NLE Application Detail
+
+**Premiere (Lumetri Color input LUT):** The generated `.cube` file is placed in `workspace/renders/luts/`. When exporting to Premiere via `sequence-export-premiere`, the LUT is applied as the first node in the Lumetri Color effect chain (Creative > Look dropdown). The `.prproj` export encodes the LUT file path as an absolute reference.
+
+**Resolve (node-based color pipeline):** The LUT is loaded into a Corrector node via `clip.SetCDL()` for CDL parameters, or placed as a LUT node in the node graph. For ACES workflows in Resolve, the LUT must be applied AFTER the Input Color Space transform — the pipeline detects Resolve's project color science setting and adjusts node placement accordingly.
+
+**FCP (Custom LUT effect):** FCP's Custom LUT effect is applied via FCPXML `<filter-video>` element. The LUT path must be absolute. FCP does not support CDL natively — only LUT-based color correction is available via FCPXML import.
+
+---
+
+## Improvement 16: Revision History — Storage-Efficient Diff Algorithm
+
+Feature 6 uses RFC 6902 JSON Patch for delta storage. This works but is suboptimal: JSON Patch operates at the JSON document level (paths like `/tracks/0/clips/3/trim_end_seconds`) and does not understand the semantic structure of timelines. This improvement replaces JSON Patch with a semantic diff algorithm purpose-built for the abstract timeline model.
+
+### Why Not Git
+
+Git is designed for source code — line-oriented text files where diffs are insertions and deletions of lines. Timeline sequences are structured documents where:
+
+- A "clip move" is semantically one operation but appears as a delete + insert in a line-based diff
+- Property changes on deeply nested objects produce unreadable diffs (`/tracks/0/clips/12/transform/scale_x`)
+- JSON key ordering changes produce spurious diffs
+- Git requires a CLI installation — users do not have developer tools
+
+### Semantic Diff Operations
+
+The custom diff algorithm recognizes timeline-specific operations:
+
+```python
+from dataclasses import dataclass
+from enum import Enum
+from typing import Any
+
+class DiffOpType(Enum):
+    CLIP_ADD = "clip_add"
+    CLIP_REMOVE = "clip_remove"
+    CLIP_MOVE = "clip_move"         # Cross-track or within-track repositioning
+    CLIP_TRIM = "clip_trim"         # trim_start or trim_end changed
+    CLIP_PROPERTY = "clip_property" # Any other clip property changed
+    TRACK_ADD = "track_add"
+    TRACK_REMOVE = "track_remove"
+    TRANSITION_ADD = "transition_add"
+    TRANSITION_REMOVE = "transition_remove"
+    TRANSITION_MODIFY = "transition_modify"
+    CAPTION_ADD = "caption_add"
+    CAPTION_REMOVE = "caption_remove"
+    CAPTION_MODIFY = "caption_modify"
+    MARKER_ADD = "marker_add"
+    MARKER_REMOVE = "marker_remove"
+    MARKER_MODIFY = "marker_modify"
+    TEXT_OVERLAY_ADD = "text_overlay_add"
+    TEXT_OVERLAY_REMOVE = "text_overlay_remove"
+    TEXT_OVERLAY_MODIFY = "text_overlay_modify"
+    SEQUENCE_PROPERTY = "sequence_property"  # Name, fps, dimensions changed
+
+@dataclass
+class DiffOp:
+    """A single semantic diff operation."""
+    type: DiffOpType
+    entity_id: str              # Clip ID, transition ID, etc.
+    track_id: str | None        # Track context (for clips, transitions)
+    timecode: float | None      # Timeline position (for ordering in reports)
+    before: dict | None         # Previous state of changed fields
+    after: dict | None          # New state of changed fields
+    # For moves: both old and new position
+    old_track_id: str | None
+    old_position: float | None
+    new_track_id: str | None
+    new_position: float | None
+    # Human-readable description
+    description: str
+
+    def byte_size(self) -> int:
+        """Estimate serialized size for storage budgeting."""
+        import json
+        return len(json.dumps({
+            "t": self.type.value,
+            "id": self.entity_id,
+            "b": self.before,
+            "a": self.after,
+        }, separators=(",", ":")))
+
+
+@dataclass
+class SemanticDiff:
+    """Complete diff between two sequence states."""
+    base_checkpoint_id: str
+    target_checkpoint_id: str
+    operations: list[DiffOp]
+    # Aggregate metrics
+    clips_added: int
+    clips_removed: int
+    clips_modified: int
+    clips_moved: int
+    duration_delta: float        # Seconds gained/lost
+    total_byte_size: int         # Serialized size of this diff
+```
+
+### Diff Algorithm
+
+```python
+def compute_semantic_diff(before: dict, after: dict) -> SemanticDiff:
+    """
+    Compute a semantic diff between two sequence JSON states.
+    Identifies clips by their stable 'id' field, not by array index.
+    """
+    ops = []
+
+    # Index clips by ID for O(1) lookup
+    before_clips = {c["id"]: (track_id, c)
+                    for track in before.get("tracks", [])
+                    for track_id in [track["id"]]
+                    for c in track.get("clips", [])}
+    after_clips = {c["id"]: (track_id, c)
+                   for track in after.get("tracks", [])
+                   for track_id in [track["id"]]
+                   for c in track.get("clips", [])}
+
+    # Detect removals
+    for clip_id, (track_id, clip) in before_clips.items():
+        if clip_id not in after_clips:
+            ops.append(DiffOp(
+                type=DiffOpType.CLIP_REMOVE,
+                entity_id=clip_id,
+                track_id=track_id,
+                timecode=clip.get("position_seconds"),
+                before=clip, after=None,
+                old_track_id=None, old_position=None,
+                new_track_id=None, new_position=None,
+                description=f"Removed {clip.get('source_path', 'clip')} from {track_id}"
+            ))
+
+    # Detect additions
+    for clip_id, (track_id, clip) in after_clips.items():
+        if clip_id not in before_clips:
+            ops.append(DiffOp(
+                type=DiffOpType.CLIP_ADD,
+                entity_id=clip_id,
+                track_id=track_id,
+                timecode=clip.get("position_seconds"),
+                before=None, after=clip,
+                old_track_id=None, old_position=None,
+                new_track_id=None, new_position=None,
+                description=f"Added {clip.get('source_path', 'clip')} to {track_id} at {clip.get('position_seconds', 0):.1f}s"
+            ))
+
+    # Detect modifications and moves
+    for clip_id in before_clips:
+        if clip_id in after_clips:
+            b_track, b_clip = before_clips[clip_id]
+            a_track, a_clip = after_clips[clip_id]
+
+            # Detect move (track or position changed)
+            if b_track != a_track or b_clip.get("position_seconds") != a_clip.get("position_seconds"):
+                ops.append(DiffOp(
+                    type=DiffOpType.CLIP_MOVE,
+                    entity_id=clip_id,
+                    track_id=a_track,
+                    timecode=a_clip.get("position_seconds"),
+                    before=None, after=None,
+                    old_track_id=b_track,
+                    old_position=b_clip.get("position_seconds"),
+                    new_track_id=a_track,
+                    new_position=a_clip.get("position_seconds"),
+                    description=f"Moved clip from {b_track}@{b_clip.get('position_seconds', 0):.1f}s to {a_track}@{a_clip.get('position_seconds', 0):.1f}s"
+                ))
+
+            # Detect trim changes
+            trim_changes = {}
+            for field in ("trim_start_seconds", "trim_end_seconds"):
+                if b_clip.get(field) != a_clip.get(field):
+                    trim_changes[field] = {"before": b_clip.get(field), "after": a_clip.get(field)}
+            if trim_changes:
+                ops.append(DiffOp(
+                    type=DiffOpType.CLIP_TRIM,
+                    entity_id=clip_id, track_id=a_track,
+                    timecode=a_clip.get("position_seconds"),
+                    before=trim_changes, after=None,
+                    old_track_id=None, old_position=None,
+                    new_track_id=None, new_position=None,
+                    description=f"Trimmed clip: {trim_changes}"
+                ))
+
+            # Detect other property changes
+            SKIP_FIELDS = {"id", "position_seconds", "trim_start_seconds", "trim_end_seconds"}
+            prop_changes = {}
+            for key in set(list(b_clip.keys()) + list(a_clip.keys())):
+                if key in SKIP_FIELDS:
+                    continue
+                if b_clip.get(key) != a_clip.get(key):
+                    prop_changes[key] = {"before": b_clip.get(key), "after": a_clip.get(key)}
+            if prop_changes:
+                ops.append(DiffOp(
+                    type=DiffOpType.CLIP_PROPERTY,
+                    entity_id=clip_id, track_id=a_track,
+                    timecode=a_clip.get("position_seconds"),
+                    before=prop_changes, after=None,
+                    old_track_id=None, old_position=None,
+                    new_track_id=None, new_position=None,
+                    description=f"Changed properties: {list(prop_changes.keys())}"
+                ))
+
+    # [Similar logic for tracks, transitions, captions, markers, text overlays]
+    # ...
+
+    return SemanticDiff(
+        base_checkpoint_id="", target_checkpoint_id="",
+        operations=ops,
+        clips_added=sum(1 for o in ops if o.type == DiffOpType.CLIP_ADD),
+        clips_removed=sum(1 for o in ops if o.type == DiffOpType.CLIP_REMOVE),
+        clips_modified=sum(1 for o in ops if o.type in (DiffOpType.CLIP_TRIM, DiffOpType.CLIP_PROPERTY)),
+        clips_moved=sum(1 for o in ops if o.type == DiffOpType.CLIP_MOVE),
+        duration_delta=0.0,  # computed from sequence metadata
+        total_byte_size=sum(o.byte_size() for o in ops),
+    )
+```
+
+### Storage Strategy: Base + Delta Chain with Periodic Re-basing
+
+```
+Checkpoint chain for a branch:
+
+[S0] -> [D1] -> [D2] -> [D3] -> ... -> [D19] -> [S20] -> [D21] -> ...
+ ^                                                 ^
+ Full snapshot                                     Re-base snapshot
+ (every 20th)                                      (every 20th)
+```
+
+- **S** = full snapshot (compressed with zstd level 3, typically 2-8KB for a 20-clip sequence)
+- **D** = semantic delta (list of DiffOps, typically 50-500 bytes)
+- Re-base interval: every 20 deltas (up from Feature 6's 10, because semantic deltas are smaller)
+- Worst-case reconstruction: apply 19 deltas to the nearest snapshot (~5ms total)
+
+**Space budget validation:** A typical editing session produces 30 checkpoints/hour. At an average delta size of 200 bytes (with zstd compression): 30 * 200 = 6KB/hour. Full snapshots every 20th: 1.5 snapshots/hour * 4KB = 6KB/hour. Total: ~12KB/hour, or ~100KB/day. 100 versions of a typical sequence: well under the 1MB target.
+
+### Merge Algorithm Pseudocode
+
+```python
+def merge_branches(base: dict, branch_a: dict, branch_b: dict) -> tuple[dict, list["Conflict"]]:
+    """
+    Three-way merge of two branches diverging from a common base.
+    Returns (merged_state, conflicts).
+    """
+    diff_a = compute_semantic_diff(base, branch_a)
+    diff_b = compute_semantic_diff(base, branch_b)
+    conflicts = []
+    merged = deep_copy(base)
+
+    # Partition operations by entity_id
+    ops_a_by_entity = group_by(diff_a.operations, key=lambda o: o.entity_id)
+    ops_b_by_entity = group_by(diff_b.operations, key=lambda o: o.entity_id)
+
+    all_entities = set(ops_a_by_entity.keys()) | set(ops_b_by_entity.keys())
+
+    for entity_id in all_entities:
+        a_ops = ops_a_by_entity.get(entity_id, [])
+        b_ops = ops_b_by_entity.get(entity_id, [])
+
+        if not b_ops:
+            # Only branch A touched this entity — apply A's changes
+            apply_ops(merged, a_ops)
+        elif not a_ops:
+            # Only branch B touched this entity — apply B's changes
+            apply_ops(merged, b_ops)
+        else:
+            # Both branches touched the same entity — check for conflicts
+            for a_op in a_ops:
+                for b_op in b_ops:
+                    if ops_conflict(a_op, b_op):
+                        conflicts.append(Conflict(entity_id, a_op, b_op))
+                    else:
+                        # Non-conflicting ops on same entity (different properties)
+                        apply_ops(merged, [a_op, b_op])
+
+    return merged, conflicts
+
+def ops_conflict(a: DiffOp, b: DiffOp) -> bool:
+    """Two operations conflict if they modify the same property of the same entity,
+    or if one deletes an entity the other modifies."""
+    if a.type == DiffOpType.CLIP_REMOVE or b.type == DiffOpType.CLIP_REMOVE:
+        return True  # Delete vs. any modification = conflict
+    if a.type == b.type and a.type in (DiffOpType.CLIP_TRIM, DiffOpType.CLIP_PROPERTY):
+        # Check if they modify the same fields
+        a_fields = set(a.before.keys()) if a.before else set()
+        b_fields = set(b.before.keys()) if b.before else set()
+        return bool(a_fields & b_fields)  # Overlapping fields = conflict
+    return False
+```
+
+---
+
+## Improvement 17: Client Review Portal — Real-Time Comment Sync Protocol
+
+Feature 7 describes the review portal and comment data model but does not specify the real-time sync protocol between the portal web app and the editor's local backend. This improvement details the WebSocket message schema, drawing annotation format, and offline comment handling.
+
+### WebSocket Protocol: Review Sync
+
+The review portal connects to the editor's backend via a WebSocket relay (the same infrastructure as the collaboration relay, but using a dedicated review channel). The connection URL:
+
+```
+wss://review-sync.wideframe.app/ws?review_token=<token>&participant_type=<reviewer|editor>
+```
+
+### Message Schema
+
+All messages are JSON with a `type` field and a `payload` field:
+
+```python
+@dataclass
+class ReviewSyncMessage:
+    type: str                    # Message type (see table below)
+    review_id: str               # Review ID
+    participant_id: str          # Sender identifier
+    timestamp: str               # ISO 8601 timestamp
+    payload: dict                # Type-specific data
+    message_id: str              # UUID for deduplication
+
+# Message types and payloads:
+
+REVIEW_MESSAGES = {
+    "comment_added": {
+        "comment_id": "str (UUID)",
+        "timestamp_seconds": "float",
+        "text": "str (max 2000 chars)",
+        "author_name": "str",
+        "author_email": "str | null",
+        "has_annotation": "bool",
+    },
+
+    "comment_reply_added": {
+        "comment_id": "str (parent comment UUID)",
+        "reply_id": "str (UUID)",
+        "text": "str",
+        "author_name": "str",
+    },
+
+    "comment_resolved": {
+        "comment_id": "str",
+        "resolved_by": "str (participant name)",
+    },
+
+    "annotation_added": {
+        "annotation_id": "str (UUID)",
+        "comment_id": "str (associated comment)",
+        "timestamp_seconds": "float",
+        "frame_width": "int",
+        "frame_height": "int",
+        "elements": "list[AnnotationElement]",  # See drawing format below
+    },
+
+    "decision_submitted": {
+        "status": "str ('approved' | 'needs_changes' | 'rejected')",
+        "notes": "str",
+        "author_name": "str",
+    },
+
+    "playback_sync": {
+        "current_time_seconds": "float",
+        "is_playing": "bool",
+        "initiated_by": "str (participant_id)",
+    },
+
+    "viewer_joined": {
+        "participant_id": "str",
+        "participant_name": "str",
+        "participant_type": "str ('reviewer' | 'editor')",
+    },
+
+    "viewer_left": {
+        "participant_id": "str",
+    },
+
+    "typing_indicator": {
+        "participant_id": "str",
+        "is_typing": "bool",
+        "context": "str ('comment' | 'reply' | 'decision')",
+    },
+
+    "marker_synced": {
+        # Sent by editor's backend to confirm a comment was synced as a marker
+        "comment_id": "str",
+        "marker_id": "str",
+        "marker_color": "str",
+        "nle": "str ('premiere' | 'resolve' | 'fcp')",
+    },
+}
+```
+
+### Drawing Annotation Format
+
+Annotations are vector-based SVG-like primitives stored as compact JSON. All coordinates are normalized (0.0-1.0 relative to frame dimensions) for resolution independence.
+
+```python
+@dataclass
+class AnnotationElement:
+    """A single drawing primitive in an annotation."""
+    type: str                    # "circle", "rectangle", "arrow", "freehand", "text", "highlight"
+    color: str                   # Hex color "#RRGGBB"
+    stroke_width: float          # Normalized (0.001-0.05 relative to frame diagonal)
+    opacity: float               # 0.0-1.0 (default 1.0)
+    fill: str | None             # Hex fill color (None = no fill, stroke only)
+
+    # Type-specific geometry:
+    # circle:    points = [(cx, cy), (edge_x, edge_y)]
+    # rectangle: points = [(x1, y1), (x2, y2)]  # top-left, bottom-right
+    # arrow:     points = [(start_x, start_y), (end_x, end_y)]
+    # freehand:  points = [(x1,y1), (x2,y2), ..., (xN,yN)]  # path samples
+    # text:      points = [(x, y)]  # anchor position
+    # highlight: points = [(x1,y1), (x2,y2)]  # rectangular highlight region
+    points: list[tuple[float, float]]
+
+    # Text-specific fields
+    text_content: str | None     # Only for type="text"
+    font_size: float | None      # Normalized (0.02-0.1 relative to frame height)
+
+# Example annotation: circle around a logo + arrow pointing to text + note
+EXAMPLE_ANNOTATION = [
+    AnnotationElement(
+        type="circle", color="#FF3B30", stroke_width=0.003,
+        opacity=1.0, fill=None,
+        points=[(0.85, 0.12), (0.92, 0.12)],  # Circle center + edge
+        text_content=None, font_size=None,
+    ),
+    AnnotationElement(
+        type="arrow", color="#FF3B30", stroke_width=0.003,
+        opacity=1.0, fill=None,
+        points=[(0.78, 0.20), (0.84, 0.14)],  # Arrow from label to circle
+        text_content=None, font_size=None,
+    ),
+    AnnotationElement(
+        type="text", color="#FF3B30", stroke_width=0.0,
+        opacity=1.0, fill=None,
+        points=[(0.60, 0.22)],
+        text_content="Logo is cut off here", font_size=0.03,
+    ),
+]
+
+# Serialized size: ~350 bytes for this 3-element annotation
+# Typical annotation: 2-5 elements, 200-800 bytes
+```
+
+### Offline Comments: Queue and Sync
+
+When the reviewer loses network connectivity while viewing the review portal:
+
+```python
+@dataclass
+class OfflineCommentQueue:
+    """Persisted in the reviewer's browser via IndexedDB."""
+    review_token: str
+    queued_messages: list[ReviewSyncMessage]  # Ordered by creation time
+    last_sync_timestamp: str                  # Last successfully synced message time
+
+    def enqueue(self, message: ReviewSyncMessage) -> None:
+        """Add a message to the offline queue."""
+        self.queued_messages.append(message)
+        # Persist to IndexedDB immediately
+        self._persist()
+
+    def flush(self, websocket) -> None:
+        """
+        Send all queued messages when connectivity is restored.
+        Conflict resolution: server assigns final timestamps.
+        Messages that duplicate existing server-side comments
+        (matched by message_id) are silently dropped.
+        """
+        for msg in self.queued_messages:
+            websocket.send(json.dumps(asdict(msg)))
+        self.queued_messages.clear()
+        self._persist()
+```
+
+The portal web app detects connectivity via the `navigator.onLine` API and WebSocket `close` events. While offline, the UI shows a "You're offline — comments will sync when reconnected" banner. Comments are saved locally and the review remains fully interactive (playback, drawing, commenting).
+
+### Comment Export Formats
+
+```python
+def export_comments_as_srt(review: "Review") -> str:
+    """Export timestamped comments as SRT subtitle file for import into NLEs."""
+    lines = []
+    for i, comment in enumerate(sorted(review.comments, key=lambda c: c.timestamp_seconds), 1):
+        start = format_srt_time(comment.timestamp_seconds)
+        end = format_srt_time(comment.timestamp_seconds + 3.0)  # 3s display duration
+        lines.append(f"{i}")
+        lines.append(f"{start} --> {end}")
+        lines.append(f"[{comment.author_name}] {comment.text}")
+        lines.append("")
+    return "\n".join(lines)
+
+def export_comments_as_csv(review: "Review") -> str:
+    """Export as CSV for spreadsheet import."""
+    rows = [["Timecode", "Author", "Comment", "Has Annotation", "Created"]]
+    for c in sorted(review.comments, key=lambda c: c.timestamp_seconds):
+        rows.append([
+            format_timecode(c.timestamp_seconds),
+            c.author_name,
+            c.text,
+            "Yes" if c.has_annotation else "No",
+            c.created_at.isoformat(),
+        ])
+    return "\n".join(",".join(f'"{cell}"' for cell in row) for row in rows)
+```
+
+---
+
+## Improvement 18: Automated QC — Broadcast Delivery Specifications
+
+Feature 8 provides the QC framework and a summary preset table but does not detail the full check specifications for major delivery targets. This improvement provides the complete Netflix and YouTube delivery spec check tables and the integration with the render pipeline.
+
+### Full Netflix Delivery Spec Check Table
+
+Based on Netflix Partner Help Center technical specifications (version 2026):
+
+```python
+NETFLIX_4K_HDR_SPEC = DeliverySpec(
+    name="Netflix 4K HDR (Dolby Vision / HDR10)",
+    category="streaming",
+
+    # Video
+    resolution_min=(3840, 2160),
+    resolution_max=None,
+    resolution_exact=None,
+    aspect_ratio=Fraction(16, 9),
+    aspect_ratio_tolerance=0.005,
+    fps_allowed=[23.976, 24.0, 25.0, 29.97, 30.0, 47.952, 48.0, 50.0, 59.94, 60.0],
+    fps_preferred=23.976,
+    codec_allowed=["prores_4444_xq", "prores_4444", "prores_422_hq", "tiff_dpx_sequence"],
+    container_allowed=["mov", "mxf"],
+    max_bitrate_mbps=None,  # Netflix specifies codec, not bitrate
+    color_space="rec2020",
+    hdr_required=True,
+    pixel_aspect_ratio=Fraction(1, 1),
+
+    # Audio
+    loudness_target_lufs=-27.0,
+    loudness_tolerance_lu=2.0,
+    true_peak_max_dbtp=-2.0,
+    loudness_range_max_lu=20.0,
+    audio_channels=[6, 8, 12, 16],  # 5.1, 7.1, Atmos object beds
+    audio_sample_rate=48000,
+    audio_codec=["pcm_s24le"],  # 24-bit PCM only for delivery
+
+    # Duration
+    duration_min_seconds=None,
+    duration_max_seconds=None,
+
+    # Safe zones (Netflix specific — tighter than standard)
+    title_safe_inset=0.10,
+    action_safe_inset=0.05,
+    platform_ui_zones=[
+        UIOverlayZone(name="netflix_title_bar", rect=(0.0, 0.0, 1.0, 0.08),
+                      description="Netflix title/navigation bar"),
+        UIOverlayZone(name="netflix_progress_bar", rect=(0.0, 0.92, 1.0, 0.08),
+                      description="Netflix playback progress bar"),
+    ],
+
+    # Accessibility
+    caption_required=True,
+    caption_min_duration_seconds=0.833,  # 20 frames at 24fps
+    caption_max_chars_per_line=42,
+    caption_max_reading_speed_cps=20.0,
+    caption_min_contrast_ratio=4.5,
+)
+
+# Additional Netflix-specific checks beyond the standard DeliverySpec model:
+NETFLIX_ADDITIONAL_CHECKS = {
+    "hdr_metadata": {
+        "check": "MaxCLL and MaxFALL metadata present in container",
+        "maxcll_range": (400, 4000),   # Typical MaxCLL nits
+        "maxfall_range": (200, 1000),  # Typical MaxFALL nits
+        "auto_fixable": False,
+        "note": "MaxCLL/MaxFALL must be measured from the actual content, not estimated"
+    },
+    "color_volume": {
+        "check": "No pixels exceed P3 container gamut when mastered in Rec.2020",
+        "auto_fixable": True,
+        "fix": "Apply gamut compression to clip out-of-gamut values"
+    },
+    "slate_requirements": {
+        "check": "First 3 seconds must contain a text slate with title, episode, runtime, aspect ratio",
+        "auto_fixable": False,
+        "note": "Slate must match Netflix's text slate template"
+    },
+    "textless_requirement": {
+        "check": "Textless version must be provided (same cut without burned-in titles/credits)",
+        "auto_fixable": False,
+        "note": "Check that a textless sequence or render exists in the workspace"
+    },
+    "audio_channel_layout": {
+        "check": "5.1 layout must be L, R, C, LFE, Ls, Rs (SMPTE/ITU standard order)",
+        "auto_fixable": True,
+        "fix": "Remap audio channels to SMPTE order"
+    },
+    "dialog_normalization": {
+        "check": "Dialogue-gated loudness (dialogue-only segments) within -27 LKFS +/- 2",
+        "auto_fixable": True,
+        "fix": "Apply gain adjustment to dialogue-identified segments"
+    },
+    "silence_at_boundaries": {
+        "check": "No audio pops or clicks in first/last 2 frames",
+        "auto_fixable": True,
+        "fix": "Apply 2-frame audio fade at boundaries"
+    },
+}
+```
+
+### Full YouTube Delivery Spec Check Table
+
+YouTube's specifications are recommendations, not hard requirements — YouTube accepts nearly any format and transcodes server-side. However, following recommendations avoids quality loss from double-transcoding.
+
+```python
+YOUTUBE_1080P_SPEC = DeliverySpec(
+    name="YouTube 1080p (Recommended)",
+    category="social",
+
+    resolution_min=(1920, 1080),
+    resolution_max=(3840, 2160),
+    resolution_exact=None,
+    aspect_ratio=Fraction(16, 9),
+    aspect_ratio_tolerance=0.02,  # YouTube handles non-16:9 with pillarboxing
+    fps_allowed=[24.0, 25.0, 30.0, 48.0, 50.0, 60.0],
+    fps_preferred=None,
+    codec_allowed=["h264", "h265", "vp9", "av1", "prores"],
+    container_allowed=["mp4", "mov", "webm", "mkv", "avi", "flv"],
+    max_bitrate_mbps=68.0,  # YouTube's max for 4K60 uploads
+    color_space=None,  # YouTube accepts all common color spaces
+    hdr_required=False,
+    pixel_aspect_ratio=Fraction(1, 1),
+
+    loudness_target_lufs=-14.0,
+    loudness_tolerance_lu=1.0,  # YouTube normalizes to -14 anyway
+    true_peak_max_dbtp=-1.0,
+    loudness_range_max_lu=None,
+    audio_channels=[1, 2],  # Mono or stereo (5.1 accepted but downmixed for most viewers)
+    audio_sample_rate=48000,
+    audio_codec=["aac", "opus", "vorbis", "mp3", "pcm"],
+
+    duration_min_seconds=None,
+    duration_max_seconds=43200.0,  # 12 hours for verified accounts
+
+    title_safe_inset=0.05,
+    action_safe_inset=0.03,
+    platform_ui_zones=[
+        UIOverlayZone(name="youtube_end_screen", rect=(0.0, 0.0, 1.0, 1.0),
+                      description="Last 20 seconds: end screen cards overlay the entire frame"),
+        UIOverlayZone(name="youtube_progress_bar", rect=(0.0, 0.95, 1.0, 0.05),
+                      description="YouTube playback bar at bottom"),
+        UIOverlayZone(name="youtube_watermark", rect=(0.88, 0.88, 0.12, 0.12),
+                      description="Channel branding watermark area (bottom-right)"),
+    ],
+
+    caption_required=False,  # Recommended for accessibility, not required
+    caption_min_duration_seconds=1.0,
+    caption_max_chars_per_line=42,
+    caption_max_reading_speed_cps=25.0,  # YouTube is more lenient than broadcast
+    caption_min_contrast_ratio=3.0,
+)
+```
+
+### Render Pipeline Integration
+
+The QC system integrates with the render pipeline as a pre-render validation gate:
+
+```python
+@dataclass
+class RenderWithQC:
+    """Orchestrates QC check before and after rendering."""
+
+    async def execute(self, sequence_id: str, spec_name: str, output_path: str) -> "RenderResult":
+        spec = get_delivery_spec(spec_name)
+
+        # Phase 1: Pre-render QC (fast, operates on sequence model)
+        pre_qc = await run_pre_render_checks(sequence_id, spec)
+        # Pre-render checks: resolution, aspect ratio, duration, safe zones,
+        # caption accessibility, track configuration
+
+        if pre_qc.has_failures:
+            # Block render if fixable issues exist
+            if pre_qc.auto_fixable_count > 0:
+                return RenderResult(
+                    status="blocked_auto_fixable",
+                    qc_report=pre_qc,
+                    message=f"{pre_qc.failed} issues found, {pre_qc.auto_fixable_count} auto-fixable. Fix before rendering?"
+                )
+            else:
+                return RenderResult(
+                    status="blocked_manual",
+                    qc_report=pre_qc,
+                    message=f"{pre_qc.failed} issues require manual attention before rendering."
+                )
+
+        # Phase 2: Render
+        render_result = await sequence_render_final(sequence_id, output_path, spec)
+
+        # Phase 3: Post-render QC (measures the actual rendered file)
+        post_qc = await run_post_render_checks(output_path, spec)
+        # Post-render checks: actual loudness measurement, true peak,
+        # black frame detection, flash frame detection, codec validation
+
+        if post_qc.has_failures:
+            return RenderResult(
+                status="rendered_with_issues",
+                qc_report=post_qc,
+                render_path=output_path,
+                message=f"Rendered successfully but {post_qc.failed} post-render issues detected."
+            )
+
+        return RenderResult(
+            status="success",
+            qc_report=post_qc,
+            render_path=output_path,
+            message=f"Rendered and validated against {spec_name}. All checks passed."
+        )
+```
+
+---
+
+## Improvement 19: Scene Detection — Shot Boundary Classification Taxonomy
+
+Feature 9 describes the scene detection algorithm (luma/RGB boundary detection + Gemini content analysis) but lacks a formal classification taxonomy. This improvement provides the hierarchical classification system and the detection pipeline architecture.
+
+### Classification Taxonomy (Hierarchical Tree)
+
+```
+Shot Classification
+├── Shot Scale
+│   ├── Extreme Wide Shot (EWS)    — subject < 10% of frame height
+│   ├── Wide Shot (WS)              — full body visible with environment
+│   ├── Medium Wide Shot (MWS)      — knees to head
+│   ├── Medium Shot (MS)            — waist to head
+│   ├── Medium Close-Up (MCU)       — chest to head
+│   ├── Close-Up (CU)               — head and shoulders fill frame
+│   ├── Extreme Close-Up (ECU)      — single feature fills frame (eye, hand, product detail)
+│   └── Insert / Detail             — non-character detail shot (object, text, screen)
+│
+├── Camera Movement
+│   ├── Static                      — locked-off, no movement
+│   ├── Pan (Left / Right)          — horizontal rotation on fixed axis
+│   ├── Tilt (Up / Down)            — vertical rotation on fixed axis
+│   ├── Dolly (In / Out)            — camera physically moves toward/away from subject
+│   ├── Truck (Left / Right)        — camera physically moves laterally
+│   ├── Crane / Jib (Up / Down)     — camera physically moves vertically
+│   ├── Zoom (In / Out)             — lens zoom (distinct from dolly by parallax)
+│   ├── Handheld                    — operator-held, visible micro-movements
+│   ├── Steadicam / Gimbal          — stabilized movement, smooth glide
+│   ├── Drone / Aerial              — UAV-mounted, typically wide and high
+│   └── Compound                    — multiple movements combined (pan + dolly)
+│
+├── Camera Angle
+│   ├── Eye Level                   — camera at subject's eye height
+│   ├── Low Angle                   — camera below subject, looking up
+│   ├── High Angle                  — camera above subject, looking down
+│   ├── Bird's Eye / Top-Down       — directly overhead
+│   ├── Dutch Angle / Canted        — camera tilted on the roll axis
+│   └── Over-the-Shoulder (OTS)     — camera behind one subject's shoulder, facing another
+│
+├── Content Type
+│   ├── Interview / Talking Head    — subject speaking to camera or interviewer
+│   ├── Dialogue / Conversation     — two or more subjects in conversation
+│   ├── B-Roll                      — supplementary footage, no sync dialogue
+│   ├── Product Shot                — commercial product as primary subject
+│   ├── Establishing Shot           — wide shot introducing a location
+│   ├── Action                      — physical activity, movement, event
+│   ├── Reaction                    — subject responding to off-screen event
+│   ├── Cutaway                     — brief shot away from main action
+│   ├── Title Card / Slate          — text-based frame (title, credits, slate)
+│   ├── Screen Recording            — captured computer/phone screen
+│   ├── Animation / Motion Graphics — generated visual content
+│   └── Transition Element          — whip pan, flash, or decorative transition shot
+│
+├── Lighting
+│   ├── Natural Daylight            — outdoor, sun-lit
+│   ├── Golden Hour                 — warm, low-angle natural light
+│   ├── Overcast / Diffused         — soft, even natural light
+│   ├── Blue Hour / Twilight        — cool, low-light natural
+│   ├── Night / Dark                — minimal available light
+│   ├── Studio Key + Fill           — controlled 2-3 point lighting
+│   ├── High Key                    — bright, minimal shadows
+│   ├── Low Key                     — dramatic, heavy shadows
+│   ├── Practical Lighting          — motivated by in-scene light sources
+│   ├── Mixed                       — combination of natural and artificial
+│   └── Backlit / Silhouette        — subject lit from behind
+│
+├── Mood / Energy
+│   ├── Calm / Serene
+│   ├── Energetic / Upbeat
+│   ├── Dramatic / Intense
+│   ├── Intimate / Personal
+│   ├── Playful / Fun
+│   ├── Professional / Corporate
+│   ├── Tense / Suspenseful
+│   ├── Melancholic / Somber
+│   └── Neutral / Documentary
+│
+└── Audio Content
+    ├── Dialogue (on-camera)
+    ├── Dialogue (off-camera / voiceover)
+    ├── Music (foreground)
+    ├── Music (background / underscore)
+    ├── Ambient / Room Tone
+    ├── Sound Effects (prominent)
+    ├── Silence (intentional)
+    └── Mixed (dialogue + music)
+```
+
+### Detection Pipeline Architecture
+
+```
+Source Media File
+       │
+       ▼
+┌──────────────────────────────────────────────────────────┐
+│  Phase 1: Boundary Detection (Local, No API Cost)        │
+│                                                          │
+│  ┌─────────────────┐  ┌─────────────────┐               │
+│  │ Luma Adaptive    │  │ RGB Adaptive     │               │
+│  │ Analysis         │  │ Analysis         │               │
+│  │ (brightness      │  │ (color change    │               │
+│  │  discontinuity)  │  │  detection)      │               │
+│  └────────┬─────────┘  └────────┬─────────┘              │
+│           │                      │                        │
+│           └──────────┬───────────┘                        │
+│                      ▼                                    │
+│           ┌──────────────────────┐                        │
+│           │ Boundary Candidates  │                        │
+│           │ (timestamp, type,    │                        │
+│           │  confidence)         │                        │
+│           └──────────┬───────────┘                        │
+│                      ▼                                    │
+│           ┌──────────────────────┐                        │
+│           │ Threshold Filtering  │                        │
+│           │ (adaptive per-clip)  │                        │
+│           └──────────┬───────────┘                        │
+└──────────────────────┼───────────────────────────────────┘
+                       ▼
+┌──────────────────────────────────────────────────────────┐
+│  Phase 2: Segment Extraction                             │
+│                                                          │
+│  Split source into segments at detected boundaries.      │
+│  Extract thumbnail at visual centroid of each segment.   │
+│  Compute per-segment audio type (VAD + spectral).        │
+└──────────────────────┬───────────────────────────────────┘
+                       ▼
+┌──────────────────────────────────────────────────────────┐
+│  Phase 3: Content Classification (Gemini API)            │
+│                                                          │
+│  media-analyze-content-batch with classification prompt. │
+│  Parallel: 2 concurrent analysis jobs.                   │
+│  Output: per-segment classification across all taxonomy  │
+│  dimensions (shot scale, camera movement, content type,  │
+│  lighting, mood, subjects detected).                     │
+└──────────────────────┬───────────────────────────────────┘
+                       ▼
+┌──────────────────────────────────────────────────────────┐
+│  Phase 4: Subject Clustering                             │
+│                                                          │
+│  Group subject descriptions across segments using        │
+│  embedding similarity (text embedding of AI-generated    │
+│  visual descriptors). Merge subjects that appear across  │
+│  multiple clips into unified Subject entities.           │
+│  Compute screen time, appearance count, prominence.      │
+└──────────────────────┬───────────────────────────────────┘
+                       ▼
+┌──────────────────────────────────────────────────────────┐
+│  Phase 5: Indexing                                       │
+│                                                          │
+│  Write Scene, Subject, and SubjectAppearance records.    │
+│  Update FTS5 search index.                               │
+│  Generate SmartCollections.                               │
+│  Compute temporal clusters and duplicate groups.          │
+└──────────────────────────────────────────────────────────┘
+```
+
+### Confidence Scoring
+
+Each classification dimension gets an independent confidence score from the AI analysis:
+
+```python
+@dataclass
+class ClassificationResult:
+    shot_scale: str
+    shot_scale_confidence: float       # 0.0-1.0
+    camera_movement: str
+    camera_movement_confidence: float
+    camera_angle: str
+    camera_angle_confidence: float
+    content_type: str
+    content_type_confidence: float
+    lighting: str
+    lighting_confidence: float
+    mood: str
+    mood_confidence: float
+
+    def low_confidence_fields(self, threshold: float = 0.6) -> list[str]:
+        """Return field names where confidence is below threshold."""
+        fields = []
+        for attr in ("shot_scale", "camera_movement", "camera_angle",
+                      "content_type", "lighting", "mood"):
+            if getattr(self, f"{attr}_confidence") < threshold:
+                fields.append(attr)
+        return fields
+```
+
+Low-confidence classifications (< 0.6) are flagged in the UI with a "?" indicator. The editor can correct them, and corrections are stored as `manual_tags` that override `auto_tags` for future searches.
+
+---
+
+## Improvement 20: Cross-NLE Translation — Lossy Translation Audit Report
+
+Feature 10 defines the translation pipeline and provides an example fidelity report, but the report is a static text format. This improvement specifies the structured audit report data model, the effect mapping database schema, and the visual before/after comparison system.
+
+### Why Translations Are Lossy
+
+Each NLE has capabilities that are architecturally impossible to replicate in others:
+
+- **Premiere's Warp Stabilizer** analyzes pixel motion across frames — the stabilization data is a binary blob specific to Premiere's GPU implementation. There is no parameter set that can reproduce the same result in Resolve's Stabilizer.
+- **Resolve's Fusion nodes** are a complete compositing environment embedded in the timeline. A Fusion comp with 50 nodes has no equivalent in Premiere or FCP — it would need to be recreated in After Effects or Motion.
+- **FCP's magnetic timeline** automatically ripples all downstream clips when an edit is made. This behavior is not a property of individual clips — it is a property of the timeline model itself. Track-based NLEs cannot replicate this behavior.
+- **Third-party plugins** (Boris FX, Red Giant, iZotope) may be installed on one machine but not another. Plugin parameters are vendor-specific binary blobs.
+
+### Effect Mapping Database Schema
+
+The mapping database is a JSON file shipped with the plugin and updated via auto-update:
+
+```python
+@dataclass
+class EffectMappingEntry:
+    """Maps a single effect between two NLEs."""
+    source_nle: str                      # "premiere", "resolve", "fcp"
+    source_effect_id: str                # Internal ID (MatchName for PPro, plugin name for Resolve)
+    source_effect_name: str              # Human-readable name
+    source_category: str                 # "color", "audio", "video", "transition", "generator"
+
+    target_nle: str
+    target_effect_id: str | None         # None if no equivalent exists
+    target_effect_name: str | None
+
+    fidelity: str                        # "exact", "approximate", "degraded", "unsupported"
+    parameter_mapping: dict[str, str] | None  # source_param -> target_param
+    parameter_transforms: dict[str, str] | None  # source_param -> transform formula
+    notes: str
+    manual_steps: list[str]              # Steps user must take if not auto-translatable
+    lut_fallback: bool                   # Whether to render + export as LUT when direct mapping fails
+
+# Example entries:
+MAPPINGS = [
+    EffectMappingEntry(
+        source_nle="premiere", source_effect_id="AE.ADBE Cross Dissolve",
+        source_effect_name="Cross Dissolve", source_category="transition",
+        target_nle="resolve", target_effect_id="CrossDissolve",
+        target_effect_name="Cross Dissolve",
+        fidelity="exact",
+        parameter_mapping={"duration": "duration", "alignment": "alignment"},
+        parameter_transforms=None,
+        notes="Direct equivalent. Duration and alignment preserved.",
+        manual_steps=[], lut_fallback=False,
+    ),
+    EffectMappingEntry(
+        source_nle="premiere", source_effect_id="AE.ADBE Gaussian Blur 2",
+        source_effect_name="Gaussian Blur", source_category="video",
+        target_nle="resolve", target_effect_id="GaussianBlur",
+        target_effect_name="Gaussian Blur",
+        fidelity="approximate",
+        parameter_mapping={"blurriness": "horizontal_strength"},
+        parameter_transforms={"blurriness": "value * 0.8"},  # Resolve's blur is ~20% stronger
+        notes="Blur radius maps approximately. Resolve's implementation produces slightly different edge behavior.",
+        manual_steps=["Verify blur intensity visually and adjust if needed"],
+        lut_fallback=False,
+    ),
+    EffectMappingEntry(
+        source_nle="premiere", source_effect_id="AE.ADBE Warp Stabilizer",
+        source_effect_name="Warp Stabilizer", source_category="video",
+        target_nle="resolve", target_effect_id=None,
+        target_effect_name=None,
+        fidelity="unsupported",
+        parameter_mapping=None, parameter_transforms=None,
+        notes="Warp Stabilizer is Premiere-specific. Resolve has a Stabilizer in the Color page but it cannot import Premiere's stabilization data.",
+        manual_steps=["Apply Resolve's Stabilizer manually. Use 'Smooth' mode with ~50% smoothing."],
+        lut_fallback=False,
+    ),
+]
+```
+
+### Structured Audit Report Data Model
+
+```python
+@dataclass
+class AuditReport:
+    """Complete structured audit report for a cross-NLE translation."""
+    translation_id: str
+    generated_at: str                    # ISO 8601
+    source_nle: str
+    source_version: str
+    source_file: str
+    target_nle: str
+    target_file: str
+
+    # Summary metrics
+    total_features_analyzed: int
+    exact_count: int
+    approximate_count: int
+    degraded_count: int
+    unsupported_count: int
+    fidelity_score: float                # (exact + 0.75*approx + 0.25*degraded) / total
+
+    # Detailed items grouped by category
+    items: list["AuditItem"]
+
+    # Visual comparisons (paths to rendered before/after frames)
+    frame_comparisons: list["FrameComparison"]
+
+    # Ordered list of manual steps for the editor
+    manual_steps: list["ManualStep"]
+
+    # Round-trip tracking
+    previous_translations: list[str]     # IDs of prior translations in this chain
+    cumulative_losses: list[str]         # Features lost across all translations
+
+@dataclass
+class AuditItem:
+    feature_id: str                      # Unique within the report
+    category: str                        # "clip_timing", "transition", "color", "effect", "audio", "structure", "metadata"
+    feature_name: str                    # "Cross Dissolve at 0:15"
+    fidelity: str                        # "exact", "approximate", "degraded", "unsupported"
+    source_description: str              # What it is in the source NLE
+    target_description: str              # What it becomes (or "DROPPED")
+    timecode: float | None               # Timeline position
+    affected_clips: list[str]            # Clip names
+    parameter_deltas: dict | None        # {param: {source: val, target: val, delta: val}}
+    visual_impact: str                   # "none", "subtle", "noticeable", "significant"
+    lut_file: str | None                 # Path if a LUT was exported as fallback
+
+@dataclass
+class FrameComparison:
+    """Before/after frame comparison at a specific timecode."""
+    timecode: float
+    description: str                     # "Transition at 0:15", "Color grade on clip 3"
+    source_frame_path: str               # Rendered frame from source NLE (or source sequence)
+    target_frame_path: str               # Rendered frame from target translation
+    # Visual difference metrics
+    ssim_score: float                    # Structural Similarity (0-1, 1=identical)
+    psnr_db: float                       # Peak Signal-to-Noise Ratio (higher=more similar)
+    delta_e_mean: float                  # Mean color difference (< 2 = imperceptible)
+
+@dataclass
+class ManualStep:
+    priority: int                        # 1 = most important
+    description: str
+    affected_items: list[str]            # AuditItem feature_ids
+    estimated_time_minutes: int          # Rough estimate of manual work
+```
+
+### Round-Trip Tracking
+
+When a project is translated A to B and then B to A, cumulative losses compound. The audit report tracks this chain:
+
+```python
+@dataclass
+class TranslationChain:
+    """Tracks the complete history of a project through multiple NLE translations."""
+    original_nle: str
+    original_file: str
+    translations: list["TranslationLink"]
+
+    def cumulative_fidelity(self) -> float:
+        """Product of fidelity scores across all links."""
+        score = 1.0
+        for link in self.translations:
+            score *= link.fidelity_score
+        return score
+
+    def irrecoverably_lost(self) -> list[str]:
+        """Features that cannot be recovered by translating back to the original NLE."""
+        lost = set()
+        for link in self.translations:
+            for item in link.report.items:
+                if item.fidelity == "unsupported":
+                    lost.add(item.feature_name)
+        return sorted(lost)
+
+@dataclass
+class TranslationLink:
+    source_nle: str
+    target_nle: str
+    report: AuditReport
+    fidelity_score: float
+    timestamp: str
+```
+
+Example: A project goes Premiere -> Resolve -> FCP -> Premiere. The cumulative fidelity might be 0.87 * 0.82 * 0.79 = 0.564 (56.4%). The report shows that certain features (Warp Stabilizer, specific MOGRTs) were irrecoverably lost in the first translation and cannot be restored even though the project is back in Premiere. This information helps editors decide whether a round-trip is worth the fidelity cost or whether they should maintain separate NLE-specific versions.
+
+
+---
+
+
 ## Summary
 
 This plan transforms the Wideframe agent from a standalone video editing assistant into a native plugin platform spanning Adobe Premiere Pro, DaVinci Resolve, and Final Cut Pro. The core intelligence — media analysis, transcript processing, sequence building, editing workflows, AI generation, and cloud integrations — transfers directly. The new engineering work centers on three areas: NLE-specific adapter layers (ExtendScript bridge for Premiere, Python scripting bridge for Resolve, FCPXML interchange for FCP), an FCPXML generator that translates the track-based abstract model to FCP's spine-based data model, and a client-server architecture that lets multiple NLE plugins share one backend.
