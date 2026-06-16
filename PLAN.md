@@ -5683,8 +5683,6 @@ The following elements change when moving from standalone app to NLE plugin arch
 
 ---
 
----
-
 ## Error Recovery, Crash Handling, and Disaster Recovery
 
 The system is designed so that no single crash — whether in the plugin, the NLE, or the backend — causes data loss. Every component assumes the others can fail at any time and structures its persistence model accordingly. Conversation history is auto-saved after every message. Workspace state is filesystem-persistent. Analysis and transcription results are cached on disk. The user's source media is never modified. Recovery is automatic wherever possible and guided wherever it is not.
@@ -7365,6 +7363,7 @@ These risks supplement the 18 risks already documented in the existing Risk Regi
 | 32 | **Intellectual property concerns — user worried that their media is used to train AI models** | Low | High | No user media is ever sent to Wideframe servers. All analysis is sent directly from the user's machine to the API providers (Google Gemini, AssemblyAI). Both providers offer data processing agreements that explicitly exclude training on customer data: Google's Gemini API terms state that API data is not used for model training; AssemblyAI's enterprise terms include a no-training clause. Document these guarantees prominently in the privacy policy, FAQ, and onboarding flow. The agent's system prompt and BRIEF.md never leave the user's machine — they are injected into Claude API calls, which are covered by Anthropic's API data policy (API data is not used for training). | If a user requires absolute certainty that no media touches any cloud service: offer a "Local Only" mode (future feature) where content analysis runs on local ML models (no cloud API calls). Transcription can use Whisper locally. Chat reasoning can use local LLMs (Llama, Mistral). This eliminates all external data transfer. Quality will be lower than cloud models, but data sovereignty is absolute. For enterprise customers: provide a signed data processing agreement and offer audit logs showing exactly which files were sent to which APIs and when. |
 | 33 | **Accessibility compliance failure — plugin UI is inaccessible to users with disabilities** | Medium | Medium | Design the UI with accessibility from the start, not as an afterthought. Requirements: full keyboard navigation (every control reachable without a mouse), screen reader compatibility (VoiceOver on macOS, NVDA/JAWS on Windows), sufficient color contrast (WCAG 2.1 AA minimum, AAA preferred), resizable text (all text scales with system font size), no information conveyed by color alone (always include text labels or patterns). Test with VoiceOver during development. Include accessibility testing in the QA checklist for every release. | If accessibility issues are discovered post-launch: prioritize fixes as P1 (high severity) — accessibility is not a P3 cosmetic issue. Engage an accessibility consultant for a formal audit. Publish an accessibility statement on the website documenting current compliance level, known limitations, and timeline for remediation. Accept user-reported accessibility issues through the standard support channels with priority routing. |
 | 34 | **Localization demand — non-English-speaking editors request localized UI** | Low (initially) | Low | The initial release is English-only. All user-facing strings are externalized into a string table (not hardcoded) from day one, making future localization straightforward. The agent's conversational interface naturally handles multiple languages (Claude responds in the user's language), so the chat experience works in any language without UI localization. For the plugin UI (buttons, labels, settings), the string table can be translated incrementally. | If demand for localization materializes: prioritize the top 3 languages by user demand (likely Japanese, Spanish, and Portuguese based on NLE market demographics). Use professional translators, not machine translation, for UI strings. The agent's chat responses do not need separate localization — Claude handles this natively. Community-contributed translations can supplement professional translations for lower-demand languages. |
+
 ---
 
 ## Detailed Appendices: Section-Level Expansions
@@ -20407,9 +20406,6 @@ def resample_keyframes(track: KeyframeTrack, target_fps: float,
         ))
     return resampled
 ```
-
----
-
 
 ---
 
