@@ -2,7 +2,7 @@
 
 ## Executive Summary
 
-SKILL.md is an 11,680-line operational cookbook that encodes how an AI video editing agent thinks, decides, and acts. Today it runs inside Wideframe (a standalone app with its own sequence format and `caltools` CLI). The goal is to bring this same intelligence directly into the three major NLEs — Premiere Pro, DaVinci Resolve, and Final Cut Pro — as **native plugins** that live inside each editor and operate on its own timeline, media pool, and project structure.
+SKILL.md is an 11,680-line operational cookbook that encodes how an AI video editing agent thinks, decides, and acts. Today it runs inside Cutframe (a standalone app with its own sequence format and `caltools` CLI). The goal is to bring this same intelligence directly into the three major NLEs — Premiere Pro, DaVinci Resolve, and Final Cut Pro — as **native plugins** that live inside each editor and operate on its own timeline, media pool, and project structure.
 
 This is not a port. Each NLE has a fundamentally different extension architecture, API surface, and data model. The plan decomposes the work into a **shared core** (the "brain"), a **local backend server**, and three **platform-specific plugins** (the "hands"). The UI follows Apple's design philosophy — simple, intuitive, minimal chrome — with an agentic chat interface, collapsible sidebars, and contextual inspectors.
 
@@ -305,7 +305,7 @@ class ColorCorrection:
 ---
 ## Premiere Pro Plugin
 
-This section details the architecture, implementation, and edge cases for building a native UXP plugin for Adobe Premiere Pro that embeds the Wideframe AI video editing agent directly inside the NLE. The plugin provides a thin client UI panel while delegating all heavy processing (LLM inference, media analysis, transcription, sequence computation) to a local backend server communicating over REST and WebSocket on localhost.
+This section details the architecture, implementation, and edge cases for building a native UXP plugin for Adobe Premiere Pro that embeds the Cutframe AI video editing agent directly inside the NLE. The plugin provides a thin client UI panel while delegating all heavy processing (LLM inference, media analysis, transcription, sequence computation) to a local backend server communicating over REST and WebSocket on localhost.
 
 ### Extension Architecture
 
@@ -365,7 +365,7 @@ Critical ExtendScript APIs for the plugin:
 For complex batch operations where live API calls would be unreliable, slow, or impossible (e.g., 30-clip stringouts, full multicam layouts, sequences with transitions + captions + markers), the plugin falls back to generating a `.prproj` file using the existing caltools infrastructure. This is a battle-tested code path already handling production workloads.
 
 The .prproj generation fallback works by:
-1. Building the desired state as a Wideframe sequence JSON
+1. Building the desired state as a Cutframe sequence JSON
 2. Exporting to `.prproj` via `caltools sequence-export-premiere` or constructing via `caltools prproj create` + `caltools prproj edit`
 3. Importing the generated `.prproj` back into the active project using Premiere's `app.project.importSequences()` (available in UXP) or ExtendScript's `app.project.importFiles()`
 4. Relinking media paths as needed
@@ -377,7 +377,7 @@ This fallback is the only option for operations that neither UXP nor ExtendScrip
 ### Plugin Directory Structure
 
 ```
-com.wideframe.premiere-agent/
+com.cutframe.premiere-agent/
 ├── manifest.json                       # UXP plugin manifest (plugin ID, version, host requirements)
 ├── plugin/
 │   ├── index.html                      # Main panel entry point
@@ -460,7 +460,7 @@ The following table maps every supported editing operation to its execution path
 | **Read/write metadata** | `projectItem.getProjectMetadata()`, `projectItem.setXMPMetadata(fieldName, value)`. Fully functional for XMP metadata fields. Can read and write custom metadata schemas. | `projectItem.getProjectMetadata()` (identical API). | `caltools prproj inspect` for reading. Metadata writes require the live API — .prproj metadata editing is not exposed through caltools edit operations. |
 | **Import media to project** | `app.project.importFiles(pathArray)`. Fully functional. Accepts absolute file paths. Auto-probes media metadata on import. Can target specific bins via `app.project.importFiles(paths, suppressUI, targetBin)`. | `app.project.importFiles(pathArray)` (identical). | `caltools prproj edit --operations '[{"op":"import_media","bin_uid":"...","paths":[...]}]'`. Auto-probes metadata. Deduplicates against existing project media. |
 | **Create bins/folders** | `rootItem.createBin(name)` or `parentBin.createBin(name)`. Fully functional. Returns the new bin's project item for further operations (nested bin creation, media import targeting). | `rootItem.createBin(name)` (identical). | `caltools prproj edit --operations '[{"op":"create_bin","name":"...","parent_path":"FOOTAGE/A-Roll"}]'`. Supports slash-separated paths for nested bin creation. |
-| **Export/render** | `app.encoder.encodeSequence(sequence, outputPath, presetPath, workAreaType)`. Functional — sends the active sequence to Adobe Media Encoder with a specified preset. Requires AME to be installed. UXP can also trigger in-app export via `app.project.exportAAF()` and `app.project.exportFinalCutProXML()`. | `app.encoder.encodeSequence()` (identical). | `caltools sequence-render-final` for Wideframe sequence rendering (bypasses Premiere entirely — uses CalAV/AVFoundation). Not equivalent to Premiere rendering (no Premiere effects applied), but useful for preview renders. |
+| **Export/render** | `app.encoder.encodeSequence(sequence, outputPath, presetPath, workAreaType)`. Functional — sends the active sequence to Adobe Media Encoder with a specified preset. Requires AME to be installed. UXP can also trigger in-app export via `app.project.exportAAF()` and `app.project.exportFinalCutProXML()`. | `app.encoder.encodeSequence()` (identical). | `caltools sequence-render-final` for Cutframe sequence rendering (bypasses Premiere entirely — uses CalAV/AVFoundation). Not equivalent to Premiere rendering (no Premiere effects applied), but useful for preview renders. |
 | **Apply effects** | **Partial.** `projectItem.setScaleToFrameSize()` works. Generic effect application is not available — UXP cannot enumerate or apply effects from the Effects panel. | `clip.components` allows reading the component tree. Adding new effects requires `qe.project.getVideoEffectByName(name)` via the undocumented QE DOM, which is fragile and version-dependent. Modifying existing effect parameters (e.g., Lumetri) works via `component.properties[N].setValue()` once the effect is already applied. | Not available via .prproj for arbitrary effects. Effects in .prproj require matching the exact plugin `MatchName`, parameter structure, and serialization format, which varies per effect. The caltools surface covers basic motion/opacity/volume but not third-party or complex built-in effects. |
 | **Multicam setup** | **Not available.** UXP has no multicam creation API. | **Partial.** ExtendScript can create multi-track sequences and nest them, but cannot set the `Source.Monitor.Multicam.Enabled` property or inject the 32-channel `AudioComponentChain` infrastructure that Premiere requires to recognize a sequence as a multicam source. | `caltools prproj edit --operations '[{"op":"set_multicam","sequence_uid":"...","enabled":true}]'`. Full multicam workflow: create multi-track source sequence, promote to multicam, create target sequence, place multicam clips with angle selection, link V/A pairs. **This is the only complete path for multicam.** |
 | **Set clip transform** (position, scale, rotation) | **Not available.** UXP does not expose the Motion component. | `clip.components[0].properties` — Motion is component index 0. Properties: Position (index 0), Scale (index 1, or Scale Height index 2 if uniform scale is off), Rotation (index 4), Anchor Point (index 5). Setting values works: `clip.components[0].properties[1].setValue(scalePct)`. Scale is percentage-based (100 = native size). Position is in pixels from top-left. Reliable for uniform operations; keyframing is possible but complex. | `caltools prproj edit --operations '[{"op":"update_clip_motion","position":[x,y],"scale":s,"rotation":r}]'`. All transform properties in one atomic operation. |
@@ -795,7 +795,7 @@ const { entrypoints } = require("uxp");
 
 entrypoints.setup({
   panels: {
-    "wideframe-agent": {
+    "cutframe-agent": {
       show: async () => {
         await initializePlugin();
       },
@@ -812,12 +812,12 @@ entrypoints.setup({
 });
 ```
 
-The panel appears in Premiere's `Window > Extensions > Wideframe Agent` menu. On first launch, the user must manually open it. Subsequent sessions remember the panel's visibility and position.
+The panel appears in Premiere's `Window > Extensions > Cutframe Agent` menu. On first launch, the user must manually open it. Subsequent sessions remember the panel's visibility and position.
 
 #### Step 2: Render the Shell UI
 
 Before the backend is available, the plugin renders a minimal shell:
-- The Wideframe logo and panel header
+- The Cutframe logo and panel header
 - A connection status indicator (pulsing "Connecting...")
 - A disabled input bar (grayed out, placeholder text: "Connecting to backend...")
 - No chat history (loaded after backend handshake)
@@ -856,15 +856,15 @@ const backendPath = path.join(pluginRoot, "backend", "launch.sh");
 await shell.launchProcess(backendPath, {
   detached: true,  // Survives plugin reload
   env: {
-    WIDEFRAME_PORT: "9427",
-    WIDEFRAME_LOG_LEVEL: "info",
-    WIDEFRAME_WORKSPACE_ROOT: "~/Documents/Wideframe"
+    CUTFRAME_PORT: "9427",
+    CUTFRAME_LOG_LEVEL: "info",
+    CUTFRAME_WORKSPACE_ROOT: "~/Documents/Cutframe"
   }
 });
 ```
 
 After launch, the plugin retries the health check every 500ms for up to 15 seconds. If the backend does not become healthy within 15 seconds:
-- Show an error state in the panel: "Could not start backend. Check logs at ~/Library/Logs/Wideframe/"
+- Show an error state in the panel: "Could not start backend. Check logs at ~/Library/Logs/Cutframe/"
 - Provide a "Retry" button
 - Log diagnostic information (launch.sh exit code, stderr output if captured)
 
@@ -4315,7 +4315,7 @@ The plugin panel must adapt gracefully to a wide range of sizes, from a narrow d
 
 The backend server operates under strict confinement. It binds exclusively to `localhost` (127.0.0.1) on a dynamically assigned port, meaning no machine on the local network or the internet can reach it. There are no inbound connections from external sources, no open firewall rules, and no UPnP port forwarding. The only consumers of the backend HTTP/WebSocket API are the NLE plugins running on the same machine.
 
-All sensitive credentials are stored in macOS Keychain Services, never in plaintext configuration files, environment variables, or application preferences plists. The Keychain entry uses a per-service identifier (e.g., `com.wideframe.agent.claude-api-key`) and is protected by the user's login keychain, which inherits the macOS login password and biometric unlock policies.
+All sensitive credentials are stored in macOS Keychain Services, never in plaintext configuration files, environment variables, or application preferences plists. The Keychain entry uses a per-service identifier (e.g., `com.cutframe.agent.claude-api-key`) and is protected by the user's login keychain, which inherits the macOS login password and biometric unlock policies.
 
 Each NLE plugin respects its host application's sandbox constraints:
 
@@ -4345,7 +4345,7 @@ Key lifecycle:
 5. **Rotation**: Users can update any key at any time from Settings. The old key is overwritten in Keychain immediately. Active sessions using the old key will fail on next API call and automatically retry with the new key.
 6. **Deletion**: Removing a key deletes it from Keychain and disables dependent features immediately. The UI updates to show which features are unavailable.
 
-No keys are ever transmitted to any third party. All API calls are made directly from the user's machine to the respective service endpoints. The backend acts as a direct client, not a proxy through Wideframe servers.
+No keys are ever transmitted to any third party. All API calls are made directly from the user's machine to the respective service endpoints. The backend acts as a direct client, not a proxy through Cutframe servers.
 
 Graceful degradation when keys are missing:
 
@@ -4362,7 +4362,7 @@ Source media protection is a non-negotiable architectural constraint, enforced a
 2. **No deletion**: The backend never calls `unlink`, `remove`, or any deletion API on paths outside the workspace `renders/` and `analysis/` directories. This is enforced by a path-validation layer that rejects any destructive operation targeting a path outside the allowed set.
 3. **Symlinks over copies**: Workspace `source/` and `bins/` directories contain symbolic links to original media, never duplicated files. This preserves disk space and ensures the original files remain untouched in their original locations.
 4. **Destructive operation confirmation**: Operations that delete data within workspaces (clearing renders, purging analysis cache, deleting a workspace) require explicit user confirmation through a modal dialog in the plugin UI. The backend rejects these operations unless accompanied by a confirmation token generated by the UI.
-5. **Path confinement**: All file write operations are validated against an allowlist of directory prefixes (`~/Documents/Wideframe/`, the system temp directory, and the backend's own data directory). Writes to any other path are rejected with an error.
+5. **Path confinement**: All file write operations are validated against an allowlist of directory prefixes (`~/Documents/Cutframe/`, the system temp directory, and the backend's own data directory). Writes to any other path are rejected with an error.
 
 ### Network Security
 
@@ -4370,7 +4370,7 @@ All outbound network traffic follows these rules:
 
 - **HTTPS only**: Every external API call uses TLS 1.2 or higher. The backend does not make any plaintext HTTP requests to external services. Certificate validation is enforced; self-signed certificates are not accepted.
 - **No telemetry**: The backend does not collect, transmit, or store usage analytics, feature flags, or behavioral data. There is no telemetry endpoint, no analytics SDK, no tracking pixels.
-- **No phone-home**: The backend does not contact any Wideframe server on startup or at any point during operation. It does not check for updates, report health, or sync state with a remote service. Update checks happen only when the user explicitly clicks "Check for Updates" in the Settings panel.
+- **No phone-home**: The backend does not contact any Cutframe server on startup or at any point during operation. It does not check for updates, report health, or sync state with a remote service. Update checks happen only when the user explicitly clicks "Check for Updates" in the Settings panel.
 - **Crash reports opt-in**: If the backend crashes, a crash report is generated locally. The user is shown a dialog asking whether they want to submit it. The report contains only the stack trace and system information (OS version, plugin version, NLE version) — no media filenames, API keys, conversation content, or file paths.
 - **OAuth scope minimization**: Cloud storage OAuth tokens request the minimum scopes required:
   - Dropbox: `files.content.read`, `files.content.write` (for upload only), `files.metadata.read`
@@ -4383,7 +4383,7 @@ All outbound network traffic follows these rules:
 Each NLE plugin operates within the security model of its host application:
 
 **Premiere Pro (UXP)**:
-- Filesystem access limited to paths the user explicitly selects via the UXP file picker or to the plugin's persistent data directory (`~/Library/Application Support/Adobe/CEP/extensions/com.wideframe.agent/`).
+- Filesystem access limited to paths the user explicitly selects via the UXP file picker or to the plugin's persistent data directory (`~/Library/Application Support/Adobe/CEP/extensions/com.cutframe.agent/`).
 - The plugin communicates with the backend exclusively over localhost HTTP/WebSocket. No direct filesystem operations for media access — all media paths are sent to the backend, which performs the actual file operations.
 - UXP's Content Security Policy is respected: no `eval()`, no inline scripts, no loading remote scripts.
 
@@ -4499,7 +4499,7 @@ Cloud storage integrations use OAuth 2.0 flows where available:
 3. Browser opens to Dropbox OAuth consent page with the localhost redirect URI.
 4. User approves access. Dropbox redirects to the localhost callback with an authorization code.
 5. Backend exchanges the code for access and refresh tokens.
-6. Tokens are encrypted and stored in macOS Keychain under `com.wideframe.agent.dropbox-oauth`.
+6. Tokens are encrypted and stored in macOS Keychain under `com.cutframe.agent.dropbox-oauth`.
 7. The temporary localhost server shuts down.
 8. Settings panel shows "Dropbox: Connected (user@email.com)" with a "Disconnect" button.
 
@@ -4556,7 +4556,7 @@ The Settings panel is accessible from the sidebar menu in all three NLE plugins.
 **About**:
 - Agent version, backend version, plugin version for the current NLE.
 - Changelog link (opens browser to release notes).
-- Support link (opens email to founders@wideframe.com).
+- Support link (opens email to founders@cutframe.com).
 - "Check for Updates" button.
 
 ---
@@ -4785,7 +4785,7 @@ The system is transparent about disk usage and proactive about preventing proble
 **Temporary files**:
 - The backend uses the system temp directory (`/tmp/` or `$TMPDIR`) for intermediate processing (ffmpeg transcodes, analysis upload preparation).
 - Temporary files are cleaned up immediately after use. As a safety net, the backend cleans all its temp files on startup and shutdown.
-- Temp file naming uses a unique prefix (`wideframe-agent-*`) so cleanup never affects other applications.
+- Temp file naming uses a unique prefix (`cutframe-agent-*`) so cleanup never affects other applications.
 
 **Disk space monitoring**:
 - The backend checks available disk space on startup and every 10 minutes during operation.
@@ -5346,7 +5346,7 @@ For each test FCPXML:
 The backend server (Python-based local server handling LLM orchestration, media analysis, and workspace management) ships with each plugin:
 
 - **Bundled**: The backend is included in every plugin installer, not downloaded separately
-- **Shared installation**: If a user installs both the Premiere and FCP plugins, the second installer detects the existing backend and skips reinstallation. A shared `backend/` directory (e.g., `~/Library/Application Support/Wideframe/backend/` on macOS) is used by all plugins
+- **Shared installation**: If a user installs both the Premiere and FCP plugins, the second installer detects the existing backend and skips reinstallation. A shared `backend/` directory (e.g., `~/Library/Application Support/Cutframe/backend/` on macOS) is used by all plugins
 - **Version locking**: The backend version must exactly match the plugin version. On plugin update, the backend is updated simultaneously. Version mismatch between plugin and backend triggers an automatic backend update before the plugin connects
 - **Startup lifecycle**: Plugin launch → check backend process → start if not running → connect via localhost WebSocket → handshake with version check
 - **Graceful shutdown**: Backend process exits when the last connected plugin disconnects (with a 30-second grace period to handle NLE restarts)
@@ -5389,16 +5389,16 @@ The backend server (Python-based local server handling LLM orchestration, media 
 
 ### Milestone 1: Core Extraction + Premiere Pro Plugin
 
-**Goal**: Premiere Pro users get the full agent intelligence as a native UXP panel, with the same capabilities currently available in the standalone Wideframe app.
+**Goal**: Premiere Pro users get the full agent intelligence as a native UXP panel, with the same capabilities currently available in the standalone Cutframe app.
 
 **Duration**: 12-16 weeks
 
 **Work items:**
 
 1. **Core extraction** (4 weeks)
-   - Extract shared logic from caltools into standalone Python package (`wideframe-core`)
+   - Extract shared logic from caltools into standalone Python package (`cutframe-core`)
    - Modules: abstract model, workspace management, analysis orchestration, transcript processing, sequence builder, BRIEF.md management, media utilities
-   - Ensure all existing caltools commands can be reimplemented as thin wrappers around `wideframe-core`
+   - Ensure all existing caltools commands can be reimplemented as thin wrappers around `cutframe-core`
    - Write comprehensive unit tests for extracted modules (target: 90% coverage)
 
 2. **Backend server** (3 weeks)
@@ -5407,7 +5407,7 @@ The backend server (Python-based local server handling LLM orchestration, media 
    - WebSocket endpoint for streaming chat (agent responses, progress updates, job notifications)
    - Process management: auto-start, health check, graceful shutdown
    - API key management: read/write OS keychain (macOS Keychain, Windows Credential Manager)
-   - Logging: structured JSON logs to `~/Library/Logs/Wideframe/` with rotation
+   - Logging: structured JSON logs to `~/Library/Logs/Cutframe/` with rotation
 
 3. **UXP panel** (4 weeks)
    - Three-zone layout: workspace browser (left), chat (center), preview/inspector (right)
@@ -5583,7 +5583,7 @@ The backend server (Python-based local server handling LLM orchestration, media 
 
 ### Stays the Same (from Existing Agent Architecture)
 
-The following elements transfer directly from the standalone Wideframe agent to the NLE plugin architecture with no architectural changes:
+The following elements transfer directly from the standalone Cutframe agent to the NLE plugin architecture with no architectural changes:
 
 **Core intelligence and behavior:**
 - Agent personality, communication style, and interaction patterns — the agent is still "Agent," an expert assistant video editor
@@ -5740,7 +5740,7 @@ If the NLE itself crashes (Premiere, Resolve, or FCP terminates unexpectedly), t
 The backend server is the most critical component — it holds session state, manages jobs, and coordinates all plugin communication. Its crash recovery is the most thorough.
 
 **Stale PID detection:**
-- On startup, the backend writes its PID to `~/.wideframe/backend.pid`.
+- On startup, the backend writes its PID to `~/.cutframe/backend.pid`.
 - When a plugin starts and needs to connect to the backend, it first reads `backend.pid`. If the PID exists but the process is not running (checked via `kill(pid, 0)` or `ps`), the PID file is stale. The plugin deletes the stale PID file and launches a new backend instance.
 - If the PID exists and the process is running, the plugin connects to it normally.
 - If no PID file exists, the plugin launches a new backend instance.
@@ -5753,11 +5753,11 @@ The backend server is the most critical component — it holds session state, ma
 
 | State Component | Storage | Recovery |
 |----------------|---------|----------|
-| Workspace structure | Filesystem (`~/Documents/Wideframe/`) | Survives crash entirely — it is just directories and files |
+| Workspace structure | Filesystem (`~/Documents/Cutframe/`) | Survives crash entirely — it is just directories and files |
 | Sequence JSON files | Filesystem (`sequences/*.wfseq.json`) | Survives crash — atomic writes mean no partial files |
 | Analysis results | Filesystem (`analysis/`) | Survives crash — each result is a complete file |
 | Transcription results | Filesystem (cached per-file) | Survives crash — each result is a complete file |
-| Conversation history | JSON files in `~/.wideframe/sessions/` | Recovered on backend restart — each message is appended individually |
+| Conversation history | JSON files in `~/.cutframe/sessions/` | Recovered on backend restart — each message is appended individually |
 | Active jobs | Job queue in memory + checkpoint files on disk | Jobs that were running are marked as "interrupted" — checkpoint files record which files were processed |
 | API keys | macOS Keychain | Unaffected by backend crash — Keychain is a system service |
 | Cloud OAuth tokens | macOS Keychain | Unaffected by backend crash |
@@ -5767,12 +5767,12 @@ The backend server is the most critical component — it holds session state, ma
 - Transcription cache follows the same pattern. Partially written transcript JSON files are detected by attempting to parse them. If parsing fails (truncated JSON), the cached result is deleted and the file is re-queued for transcription.
 
 **Session history recovery:**
-- Session data is stored in `~/.wideframe/sessions/{session-id}.jsonl` — one JSON object per line (message).
+- Session data is stored in `~/.cutframe/sessions/{session-id}.jsonl` — one JSON object per line (message).
 - Each message is appended to the file individually using `O_APPEND` mode, which is atomic on macOS for writes under the filesystem block size (typically 4KB — well above the size of a single message metadata record).
 - On backend restart, the session manager reads all `.jsonl` files in the sessions directory and reconstructs the session index. The most recent session is loaded by default when the plugin connects.
 
 **Job recovery:**
-- Jobs that were actively running when the backend crashed cannot be resumed (the subprocess or API call is lost). These jobs are marked as "interrupted" in the job log (`~/.wideframe/jobs/{job-id}.json`).
+- Jobs that were actively running when the backend crashed cannot be resumed (the subprocess or API call is lost). These jobs are marked as "interrupted" in the job log (`~/.cutframe/jobs/{job-id}.json`).
 - When the plugin reconnects after a backend crash, the agent reviews the interrupted jobs and prompts the user: "A transcription job for 8 files was interrupted by a restart. 5 of 8 files were already processed and cached. Want me to retry the remaining 3?"
 - The retry automatically skips already-cached results (analysis and transcription tools check for cached results before processing).
 
@@ -5818,7 +5818,7 @@ The backend performs an orderly shutdown sequence when it receives a termination
 5. **Persist session state**: Write any unsaved session data to disk. This is typically a no-op because session data is saved after every message, but this step catches any edge cases.
 6. **Stop job queue**: Cancel any running jobs gracefully (send SIGTERM to subprocesses, cancel pending API requests). Jobs are marked as "interrupted" in their checkpoint files so they can be resumed on next startup.
 7. **Clean up temp files**: Delete any orphaned temporary files in workspace `analysis/.tmp.*` directories and the system temp directory.
-8. **Remove PID file**: Delete `~/.wideframe/backend.pid`.
+8. **Remove PID file**: Delete `~/.cutframe/backend.pid`.
 9. **Exit**: Process exits with code 0.
 
 **Signal handling:**
@@ -5843,7 +5843,7 @@ The backend includes a watchdog thread that runs alongside the main server and m
 - This typically indicates a stuck ffmpeg process (e.g., encoding a corrupted source file that causes an infinite loop in a decoder).
 
 **Disk space monitoring:**
-- The watchdog checks available disk space on the volume containing `~/Documents/Wideframe/`.
+- The watchdog checks available disk space on the volume containing `~/Documents/Cutframe/`.
 - At 5GB free: log a WARN event. The agent informs the user: "Your disk is getting full (5GB remaining). Consider cleaning up old renders or moving files to external storage."
 - At 2GB free: log a WARN event. New render operations are blocked with a clear message: "Not enough disk space to render (2GB remaining). Free up space and try again." Analysis and transcription jobs (which produce small output files) are still allowed.
 - At 1GB free: log an ERROR event. All disk-intensive operations are blocked (renders, exports, downloads, AI generation). The agent suggests: "Critically low disk space. I can help identify large files in your workspaces that could be cleaned up."
@@ -5858,7 +5858,7 @@ The backend includes a watchdog thread that runs alongside the main server and m
 - The agent reports stale job cleanup to the user: "A transcription job for clip_045.mp4 appears to have stalled. I've cancelled it. Want me to retry?"
 
 **Watchdog logging:**
-- All watchdog interventions are logged to `~/.wideframe/logs/watchdog.log` in the same structured JSON format as other logs.
+- All watchdog interventions are logged to `~/.cutframe/logs/watchdog.log` in the same structured JSON format as other logs.
 - Each entry includes: timestamp, metric that triggered the intervention, measured value, threshold, action taken.
 - The watchdog log is included in the "Export Debug Bundle" (see Logging section) and is useful for diagnosing chronic resource issues.
 
@@ -5870,7 +5870,7 @@ The logging system is designed for a product that runs entirely on the user's ma
 
 ### Log Architecture
 
-All components log to `~/.wideframe/logs/`. This directory is created on first backend startup and is never written to by the NLE plugins directly — all log writes go through the backend.
+All components log to `~/.cutframe/logs/`. This directory is created on first backend startup and is never written to by the NLE plugins directly — all log writes go through the backend.
 
 **Log format:** Structured JSON logging, one JSON object per line (JSONL format). Every log entry is a self-contained JSON object that can be parsed independently. This enables `jq`-based filtering and analysis without loading entire log files into memory.
 
@@ -5884,7 +5884,7 @@ All components log to `~/.wideframe/logs/`. This directory is created on first b
 | `ERROR` | Failures that prevent an operation from completing | `"Failed to parse sequence JSON: unexpected token at position 4521"` |
 | `FATAL` | Failures that require the backend to restart | `"Out of memory: RSS exceeded 4GB threshold"` |
 
-**Default log level:** `INFO` in production builds. `DEBUG` in development builds (controlled by `--debug` flag or `WIDEFRAME_LOG_LEVEL` environment variable).
+**Default log level:** `INFO` in production builds. `DEBUG` in development builds (controlled by `--debug` flag or `CUTFRAME_LOG_LEVEL` environment variable).
 
 **Log rotation:** Each log file is rotated at 10MB. The system keeps 5 rotated copies per log file (e.g., `backend.jsonl`, `backend.1.jsonl`, `backend.2.jsonl`, ... `backend.4.jsonl`). When a new rotation occurs, the oldest file is deleted. Total maximum disk usage for logs: approximately 300MB (6 log files x 5 rotations x 10MB).
 
@@ -5963,13 +5963,13 @@ Located in Settings > Support > Export Debug Bundle. Creates a ZIP file containi
 4. **Recent session metadata**: Conversation metadata (timestamps, message counts, session duration) WITHOUT conversation text. Conversation text is opt-in — the user must check "Include conversation history" before exporting, and even then only the last session is included.
 5. **Crash reports**: Any crash reports from the backend (stack traces) generated in the last 7 days.
 
-The ZIP file is saved to the user's Desktop with a timestamped name: `wideframe-debug-2026-01-15-1430.zip`. The user sends this to `support@wideframe.com`.
+The ZIP file is saved to the user's Desktop with a timestamped name: `cutframe-debug-2026-01-15-1430.zip`. The user sends this to `support@cutframe.com`.
 
 **In-app error reporting:**
 
 When the agent encounters an error it cannot recover from, it displays an error message in the chat with a "Report This Issue" button. Clicking this button:
 1. Captures the current error context (stack trace, recent log entries, operation that failed).
-2. Opens the user's default email client with a pre-filled email to `founders@wideframe.com` containing the error context and system info.
+2. Opens the user's default email client with a pre-filled email to `founders@cutframe.com` containing the error context and system info.
 3. The user can review the email contents before sending.
 
 ### Developer Debugging
@@ -6003,22 +6003,22 @@ The backend exposes a Prometheus-compatible metrics endpoint at `GET /metrics` o
 
 | Metric | Type | Description |
 |--------|------|-------------|
-| `wideframe_http_request_duration_seconds` | Histogram | Request latency by endpoint and method (p50, p95, p99) |
-| `wideframe_http_requests_total` | Counter | Total request count by endpoint, method, and status code |
-| `wideframe_websocket_connections_active` | Gauge | Current number of active WebSocket connections |
-| `wideframe_websocket_messages_total` | Counter | Total WebSocket messages sent/received |
-| `wideframe_job_queue_depth` | Gauge | Number of jobs in queue by type (analysis, transcription, generation, render) |
-| `wideframe_job_duration_seconds` | Histogram | Job duration by type |
-| `wideframe_jobs_total` | Counter | Total jobs by type and outcome (success, failure, cancelled, timeout) |
-| `wideframe_analysis_cache_hits_total` | Counter | Cache hit count for analysis results |
-| `wideframe_analysis_cache_misses_total` | Counter | Cache miss count |
-| `wideframe_transcription_cache_hits_total` | Counter | Cache hit count for transcription results |
-| `wideframe_transcription_cache_misses_total` | Counter | Cache miss count |
-| `wideframe_process_memory_bytes` | Gauge | Backend process RSS in bytes |
-| `wideframe_process_cpu_percent` | Gauge | Backend process CPU usage (0-100) |
-| `wideframe_disk_free_bytes` | Gauge | Available disk space on the workspace volume |
-| `wideframe_nle_api_call_duration_seconds` | Histogram | NLE API call latency by NLE and operation |
-| `wideframe_fallback_tier_used_total` | Counter | Count of operations by tier (primary, fallback, last_resort) and NLE |
+| `cutframe_http_request_duration_seconds` | Histogram | Request latency by endpoint and method (p50, p95, p99) |
+| `cutframe_http_requests_total` | Counter | Total request count by endpoint, method, and status code |
+| `cutframe_websocket_connections_active` | Gauge | Current number of active WebSocket connections |
+| `cutframe_websocket_messages_total` | Counter | Total WebSocket messages sent/received |
+| `cutframe_job_queue_depth` | Gauge | Number of jobs in queue by type (analysis, transcription, generation, render) |
+| `cutframe_job_duration_seconds` | Histogram | Job duration by type |
+| `cutframe_jobs_total` | Counter | Total jobs by type and outcome (success, failure, cancelled, timeout) |
+| `cutframe_analysis_cache_hits_total` | Counter | Cache hit count for analysis results |
+| `cutframe_analysis_cache_misses_total` | Counter | Cache miss count |
+| `cutframe_transcription_cache_hits_total` | Counter | Cache hit count for transcription results |
+| `cutframe_transcription_cache_misses_total` | Counter | Cache miss count |
+| `cutframe_process_memory_bytes` | Gauge | Backend process RSS in bytes |
+| `cutframe_process_cpu_percent` | Gauge | Backend process CPU usage (0-100) |
+| `cutframe_disk_free_bytes` | Gauge | Available disk space on the workspace volume |
+| `cutframe_nle_api_call_duration_seconds` | Histogram | NLE API call latency by NLE and operation |
+| `cutframe_fallback_tier_used_total` | Counter | Count of operations by tier (primary, fallback, last_resort) and NLE |
 
 These metrics can be scraped by a local Prometheus instance or any Prometheus-compatible tool (e.g., Grafana Agent running locally for personal dashboards). No documentation or UI encourages this — it is a developer affordance for performance profiling and debugging.
 
@@ -6298,7 +6298,7 @@ User documentation is the primary support channel. It must be comprehensive enou
 
 **Platform and hosting:**
 - Self-hosted documentation site using a modern docs framework (Mintlify, GitBook, or Nextra). The site is searchable, versioned, and mobile-responsive.
-- Accessible from `docs.wideframe.com` and from in-app links.
+- Accessible from `docs.cutframe.com` and from in-app links.
 - Documentation source lives in the main repository alongside code (`docs/` directory) to ensure docs are updated when features change.
 
 **Information architecture:**
@@ -6448,20 +6448,20 @@ Internal documentation for the engineering team, covering architecture, setup, a
 
 ### Data Privacy Principles
 
-The system is designed around a core principle: **user data stays on the user's machine.** There is no Wideframe-operated cloud service that stores user media, conversations, or project files. All processing happens locally (on the user's machine) or via direct API calls to third-party services that the user has explicitly configured with their own API keys.
+The system is designed around a core principle: **user data stays on the user's machine.** There is no Cutframe-operated cloud service that stores user media, conversations, or project files. All processing happens locally (on the user's machine) or via direct API calls to third-party services that the user has explicitly configured with their own API keys.
 
 **What data exists and where:**
 
 | Data Type | Location | Who Controls It | Transmitted Externally? |
 |-----------|----------|-----------------|------------------------|
 | Source media files | User's filesystem | User | Only when user explicitly requests analysis/transcription (sent to Gemini/AssemblyAI) |
-| Workspace files (sequences, analysis, renders) | `~/Documents/Wideframe/` | User | Never |
-| Conversation history | `~/.wideframe/sessions/` | User | Sent to Claude API for LLM inference (user's own API key) |
+| Workspace files (sequences, analysis, renders) | `~/Documents/Cutframe/` | User | Never |
+| Conversation history | `~/.cutframe/sessions/` | User | Sent to Claude API for LLM inference (user's own API key) |
 | API keys | macOS Keychain | User | Each key sent only to its respective service |
 | Cloud OAuth tokens | macOS Keychain | User | Sent only to the respective cloud service |
-| Log files | `~/.wideframe/logs/` | User | Never (unless user manually sends debug bundle) |
-| Application preferences | `~/Library/Preferences/com.wideframe.agent.plist` | User | Never |
-| Cached analysis results | `~/.wideframe/cache/` | User | Never |
+| Log files | `~/.cutframe/logs/` | User | Never (unless user manually sends debug bundle) |
+| Application preferences | `~/Library/Preferences/com.cutframe.agent.plist` | User | Never |
+| Cached analysis results | `~/.cutframe/cache/` | User | Never |
 
 ### GDPR Compliance
 
@@ -6475,17 +6475,17 @@ The General Data Protection Regulation applies to users in the European Economic
 - API calls to third-party services send only the minimum data required: media files for analysis (downscaled before upload to reduce data transfer), audio for transcription, text prompts for LLM inference.
 
 **Right to access:**
-- All user data is on the user's machine in accessible formats (JSON files, filesystem directories). The user can browse, read, and export their data at any time without needing to request it from Wideframe.
+- All user data is on the user's machine in accessible formats (JSON files, filesystem directories). The user can browse, read, and export their data at any time without needing to request it from Cutframe.
 
 **Right to erasure ("Delete All My Data"):**
 - A "Delete All My Data" button in Settings > Privacy performs a complete data purge:
-  1. All workspaces and their contents (`~/Documents/Wideframe/`) — with a clear warning that this includes sequences, renders, analysis results, and bin organization. Source media (the symlink targets) are NOT deleted — only the symlinks and workspace artifacts.
-  2. All analysis and transcription cache (`~/.wideframe/cache/`)
-  3. All session history (`~/.wideframe/sessions/`)
+  1. All workspaces and their contents (`~/Documents/Cutframe/`) — with a clear warning that this includes sequences, renders, analysis results, and bin organization. Source media (the symlink targets) are NOT deleted — only the symlinks and workspace artifacts.
+  2. All analysis and transcription cache (`~/.cutframe/cache/`)
+  3. All session history (`~/.cutframe/sessions/`)
   4. All API keys from macOS Keychain (Claude, Gemini, AssemblyAI, ElevenLabs, OpenAI)
   5. All cloud OAuth tokens from macOS Keychain (Dropbox, Google Drive, Frame.io, Backblaze)
-  6. All log files (`~/.wideframe/logs/`)
-  7. Application preferences (`~/Library/Preferences/com.wideframe.agent.plist`)
+  6. All log files (`~/.cutframe/logs/`)
+  7. Application preferences (`~/Library/Preferences/com.cutframe.agent.plist`)
   8. Backend PID file and any temporary files
 - The operation requires explicit confirmation through a two-step dialog:
   - Step 1: "This will permanently delete all Agent data, including workspaces, analysis results, and settings. Your source media files will NOT be affected. Type 'DELETE' to confirm."
@@ -6500,15 +6500,15 @@ The General Data Protection Regulation applies to users in the European Economic
 - Conversation history is JSONL — standard structured format.
 
 **Data Protection Officer:**
-- Not required for the current company size and processing activities, but a privacy contact is designated: `privacy@wideframe.com`.
+- Not required for the current company size and processing activities, but a privacy contact is designated: `privacy@cutframe.com`.
 
 ### CCPA Compliance
 
 The California Consumer Privacy Act applies to California residents. The product's local-only architecture makes CCPA compliance straightforward.
 
-- **Right to know**: All data is on the user's machine. No data is collected by Wideframe.
+- **Right to know**: All data is on the user's machine. No data is collected by Cutframe.
 - **Right to delete**: "Delete All My Data" (same as GDPR erasure).
-- **Right to opt-out of sale**: Wideframe does not sell user data. There is no data to sell — we don't have it.
+- **Right to opt-out of sale**: Cutframe does not sell user data. There is no data to sell — we don't have it.
 - **Non-discrimination**: No features are withheld from users who exercise privacy rights.
 
 ### Third-Party API Data Handling
@@ -6528,8 +6528,8 @@ When the user enters each API key, a brief disclosure explains what data will be
 
 Each disclosure includes a link to the respective provider's privacy policy and terms of service. The user must acknowledge the disclosure (checkbox: "I understand") before the key is saved.
 
-**No Wideframe intermediary:**
-API calls go directly from the user's machine to the service endpoint. Wideframe does not operate a proxy, relay, or any intermediary server. The user's API key is used for authentication — Wideframe never sees the request or the response.
+**No Cutframe intermediary:**
+API calls go directly from the user's machine to the service endpoint. Cutframe does not operate a proxy, relay, or any intermediary server. The user's API key is used for authentication — Cutframe never sees the request or the response.
 
 ### NLE Vendor Agreement Compliance
 
@@ -6574,7 +6574,7 @@ Each NLE distribution channel has its own compliance requirements.
 - The product does not add watermarks or metadata to AI-generated content beyond what the provider adds natively.
 
 **Indemnification:**
-- The EULA includes a standard indemnification clause: the user agrees not to hold Wideframe liable for damages resulting from use of the product, except where prohibited by law.
+- The EULA includes a standard indemnification clause: the user agrees not to hold Cutframe liable for damages resulting from use of the product, except where prohibited by law.
 - This is particularly relevant for AI-generated content used in commercial productions — the user bears responsibility for clearance and rights.
 
 ### Intellectual Property
@@ -6607,8 +6607,8 @@ Each NLE distribution channel has its own compliance requirements.
 
 Before public launch, the following legal documents must be drafted, reviewed by legal counsel, and published:
 
-1. **Terms of Service (ToS)**: Covers acceptable use, limitation of liability, dispute resolution, termination. Hosted at `wideframe.com/terms`.
-2. **Privacy Policy**: Covers what data is (not) collected, third-party API data flows, user rights (GDPR/CCPA), contact information for privacy inquiries. Hosted at `wideframe.com/privacy`.
+1. **Terms of Service (ToS)**: Covers acceptable use, limitation of liability, dispute resolution, termination. Hosted at `cutframe.com/terms`.
+2. **Privacy Policy**: Covers what data is (not) collected, third-party API data flows, user rights (GDPR/CCPA), contact information for privacy inquiries. Hosted at `cutframe.com/privacy`.
 3. **End User License Agreement (EULA)**: Covers software license grant, restrictions (no reverse engineering, no redistribution), warranty disclaimer, limitation of liability. Presented during installation and on first launch.
 4. **Cookie Policy**: For the documentation website (if it uses analytics or cookies). The product itself uses no cookies.
 5. **Acceptable Use Policy**: Covers prohibited uses of the AI agent (no generation of harmful content, no circumvention of NLE license restrictions).
@@ -6731,7 +6731,7 @@ Professional editors working under deadline pressure need reliable, fast support
 
 ### Support Channels
 
-**Email support**: support@wideframe.com routed to a ticketing system (Linear for engineering integration, or Zendesk for dedicated support tooling). Every email generates a ticket with auto-assigned priority based on tier and keyword analysis. Users receive an auto-reply with ticket number and expected response time. All ticket history is searchable and linked to user accounts.
+**Email support**: support@cutframe.com routed to a ticketing system (Linear for engineering integration, or Zendesk for dedicated support tooling). Every email generates a ticket with auto-assigned priority based on tier and keyword analysis. Users receive an auto-reply with ticket number and expected response time. All ticket history is searchable and linked to user accounts.
 
 **Discord community server**: The primary gathering place for users. Channel structure:
 
@@ -6752,7 +6752,7 @@ Professional editors working under deadline pressure need reliable, fast support
 **In-app feedback**: A "Report Issue" button in the plugin's Settings panel. When clicked:
 1. The plugin collects a debug bundle: plugin version, backend version, NLE name and version, OS version, last 50 log lines (sanitized — no API keys, no file paths, no conversation content), and current workspace state summary (number of files, sequence count, active jobs).
 2. The user sees a form with fields for: issue description (free text), severity (dropdown: "Blocking my work," "Annoying but I can work around it," "Minor/cosmetic," "Feature request"), and an optional screenshot attachment.
-3. On submit, the debug bundle and user description are packaged into an email and opened in the user's default mail client, pre-addressed to support@wideframe.com. The user reviews the email before sending — nothing is sent without their explicit action.
+3. On submit, the debug bundle and user description are packaged into an email and opened in the user's default mail client, pre-addressed to support@cutframe.com. The user reviews the email before sending — nothing is sent without their explicit action.
 4. Alternatively, the user can copy the debug bundle to clipboard and paste it into a Discord #bugs message.
 
 **Documentation / knowledge base**: A self-service documentation site (likely hosted on a static site generator like Mintlify or Docusaurus) covering:
@@ -6798,14 +6798,14 @@ Every reported issue follows a structured triage process:
    - Post-mortem published internally (and externally if the issue was public-facing)
 
 6. **Tracking and reporting**:
-   - All issues tracked in project management tool with public-facing status page (e.g., status.wideframe.com)
+   - All issues tracked in project management tool with public-facing status page (e.g., status.cutframe.com)
    - Weekly support metrics: ticket volume, MTTR (mean time to resolution), satisfaction scores, top issue categories
    - Monthly support review: identify recurring issues, prioritize systemic fixes, update documentation for common problems
 
 ### Bug Bounty and Responsible Disclosure
 
 **Security vulnerability reporting**:
-- Report to security@wideframe.com with a description of the vulnerability, reproduction steps, and potential impact
+- Report to security@cutframe.com with a description of the vulnerability, reproduction steps, and potential impact
 - Responsible disclosure policy published on the website and linked from the plugin's Settings panel
 - Acknowledgment of receipt within 24 hours
 - Assessment and initial response within 72 hours
@@ -6860,15 +6860,15 @@ Every reported issue follows a structured triage process:
 
 ---
 
-## Data Migration from Wideframe to Plugin Architecture
+## Data Migration from Cutframe to Plugin Architecture
 
 ### Migration Scope
 
-Existing Wideframe users have accumulated data across multiple storage layers. A complete migration must account for all of the following:
+Existing Cutframe users have accumulated data across multiple storage layers. A complete migration must account for all of the following:
 
 | Data Category | Storage Location | Volume (Typical) | Migration Complexity |
 |---------------|-----------------|-------------------|---------------------|
-| Workspaces | `~/Documents/Wideframe/` | 5-50 workspaces, 100MB-10GB (mostly symlinks) | Low — directory structure is compatible |
+| Workspaces | `~/Documents/Cutframe/` | 5-50 workspaces, 100MB-10GB (mostly symlinks) | Low — directory structure is compatible |
 | Sequence files | `[workspace]/sequences/*.wfseq.json` | 10-200 files, 1-50MB | None — format is identical |
 | Analysis cache | `[workspace]/analysis/` | 50-500 files, 10-100MB | None — cache key format is identical |
 | Transcription cache | `[workspace]/analysis/transcripts/` | 10-100 files, 5-50MB | None — format is identical |
@@ -6884,7 +6884,7 @@ Existing Wideframe users have accumulated data across multiple storage layers. A
 
 #### Workspaces
 
-**Full compatibility, zero migration**. The plugin backend uses the exact same workspace directory structure as Wideframe:
+**Full compatibility, zero migration**. The plugin backend uses the exact same workspace directory structure as Cutframe:
 
 ```
 [workspace root]/
@@ -6896,30 +6896,30 @@ Existing Wideframe users have accumulated data across multiple storage layers. A
 └── BRIEF.md         # Workspace brief — plain markdown
 ```
 
-The abstract timeline model (`.wfseq.json`) is the same data structure in both systems. No schema changes, no field renames, no version bumps. A sequence created in Wideframe opens identically in the plugin backend.
+The abstract timeline model (`.wfseq.json`) is the same data structure in both systems. No schema changes, no field renames, no version bumps. A sequence created in Cutframe opens identically in the plugin backend.
 
-The analysis cache is keyed by file content hash (SHA-256 of the first 64KB + file size + modification time). This key format is identical between Wideframe and the plugin backend. Analysis results generated in Wideframe are immediately available to the plugin without re-analysis.
+The analysis cache is keyed by file content hash (SHA-256 of the first 64KB + file size + modification time). This key format is identical between Cutframe and the plugin backend. Analysis results generated in Cutframe are immediately available to the plugin without re-analysis.
 
-**Workspace directory**: The plugin defaults to `~/Documents/Wideframe/` as its workspace root — the same directory Wideframe uses. If the user has customized the workspace directory in Wideframe, the migration flow detects this and offers to use the same custom path.
+**Workspace directory**: The plugin defaults to `~/Documents/Cutframe/` as its workspace root — the same directory Cutframe uses. If the user has customized the workspace directory in Cutframe, the migration flow detects this and offers to use the same custom path.
 
 #### API Keys
 
-**Migration path**: Wideframe stores API keys in its own application support directory (likely as encrypted JSON or in the macOS Keychain under CalUI's access group). The plugin stores keys exclusively in macOS Keychain under the `com.wideframe.agent.*` access group.
+**Migration path**: Cutframe stores API keys in its own application support directory (likely as encrypted JSON or in the macOS Keychain under CalUI's access group). The plugin stores keys exclusively in macOS Keychain under the `com.cutframe.agent.*` access group.
 
 Migration steps:
-1. Plugin's first-run setup checks for existing Wideframe key storage
-2. If keys are found: "I found API keys from your Wideframe installation. Import them?" with a list of detected keys (service names only, not key values)
-3. If user approves: keys are read from Wideframe's storage, validated against each service's API, and written to Keychain
+1. Plugin's first-run setup checks for existing Cutframe key storage
+2. If keys are found: "I found API keys from your Cutframe installation. Import them?" with a list of detected keys (service names only, not key values)
+3. If user approves: keys are read from Cutframe's storage, validated against each service's API, and written to Keychain
 4. If validation fails for any key (expired, revoked): user is prompted to enter a new key for that service
-5. After successful import: offer to delete keys from Wideframe's old storage location (optional — user may want to keep both apps running)
+5. After successful import: offer to delete keys from Cutframe's old storage location (optional — user may want to keep both apps running)
 
-On Windows (for Resolve): keys migrate from Wideframe's storage to Windows Credential Manager using the same validation flow.
+On Windows (for Resolve): keys migrate from Cutframe's storage to Windows Credential Manager using the same validation flow.
 
 #### Conversation History
 
-**Session format conversion**: Wideframe's conversation history may use a different internal format (message schema, metadata fields, storage structure) than the plugin backend. Migration converts old sessions to the new format:
+**Session format conversion**: Cutframe's conversation history may use a different internal format (message schema, metadata fields, storage structure) than the plugin backend. Migration converts old sessions to the new format:
 
-1. Read all session files from Wideframe's session storage directory
+1. Read all session files from Cutframe's session storage directory
 2. Parse each session: extract messages (user and agent), timestamps, referenced files, workspace associations
 3. Convert to the plugin's session schema: map message roles, normalize timestamps, resolve file paths
 4. Write converted sessions to the plugin's session database
@@ -6928,7 +6928,7 @@ On Windows (for Resolve): keys migrate from Wideframe's storage to Windows Crede
 Converted sessions are fully searchable via the plugin's session search (`sessions search <query>`). The search index is rebuilt after migration to include all imported sessions.
 
 **Data that may not survive migration**:
-- In-flight job state (jobs that were running when Wideframe last closed) — these are re-submittable, not resumable
+- In-flight job state (jobs that were running when Cutframe last closed) — these are re-submittable, not resumable
 - UI state (panel positions, sidebar width, scroll position) — reset to defaults in the new UI
 - Notification preferences — reset to defaults, user reconfigures
 
@@ -6944,18 +6944,18 @@ Converted sessions are fully searchable via the plugin's session search (`sessio
 | Tokens expired or revoked | User re-authenticates via OAuth flow (one-time per service) |
 
 For each cloud service (Dropbox, Google Drive, Frame.io, Backblaze B2):
-1. Attempt to read token from Wideframe's storage
+1. Attempt to read token from Cutframe's storage
 2. Validate token by making a lightweight API call (e.g., `/2/users/get_current_account` for Dropbox)
 3. If valid: store in plugin's Keychain entry, show "Connected" in Settings
 4. If invalid: show "Needs reconnection" with a one-click OAuth re-authentication button
 
 ### Migration UX
 
-The migration flow is triggered on first launch of the plugin when an existing Wideframe installation is detected:
+The migration flow is triggered on first launch of the plugin when an existing Cutframe installation is detected:
 
 **Step 1: Detection**
-- Plugin scans for Wideframe's workspace directory (`~/Documents/Wideframe/`)
-- Checks for Wideframe's application support directory (`~/Library/Application Support/CAL/`)
+- Plugin scans for Cutframe's workspace directory (`~/Documents/Cutframe/`)
+- Checks for Cutframe's application support directory (`~/Library/Application Support/CAL/`)
 - If neither found: skip migration entirely, proceed to normal first-run setup
 - If found: proceed to step 2
 
@@ -6964,7 +6964,7 @@ The migration flow is triggered on first launch of the plugin when an existing W
 ┌─────────────────────────────────────────────────┐
 │  Welcome to Agent for [Premiere/Resolve/FCP]    │
 │                                                 │
-│  I found an existing Wideframe installation     │
+│  I found an existing Cutframe installation     │
 │  with:                                          │
 │    • 12 workspaces                              │
 │    • 847 analysis results                       │
@@ -6997,7 +6997,7 @@ The migration flow is triggered on first launch of the plugin when an existing W
 │  ✓ 2 cloud services connected                   │
 │                                                 │
 │  Your data is exactly where you left it.        │
-│  Wideframe workspaces are shared — changes      │
+│  Cutframe workspaces are shared — changes      │
 │  in either app are visible in both.             │
 │                                                 │
 │                        [Get Started →]          │
@@ -7006,33 +7006,33 @@ The migration flow is triggered on first launch of the plugin when an existing W
 
 **Step 5: Post-migration**
 - User enters the main plugin interface with all workspaces visible in the workspace browser
-- A one-time tooltip: "Your Wideframe workspaces are here. Open one to pick up where you left off."
+- A one-time tooltip: "Your Cutframe workspaces are here. Open one to pick up where you left off."
 - Settings panel shows all imported API keys and cloud connections with validation status
 
 ### Backward Compatibility
 
-**Plugin reads Wideframe workspaces**: Always maintained. The plugin backend is a strict superset of Wideframe's workspace capabilities. Any workspace created in Wideframe opens in the plugin without conversion.
+**Plugin reads Cutframe workspaces**: Always maintained. The plugin backend is a strict superset of Cutframe's workspace capabilities. Any workspace created in Cutframe opens in the plugin without conversion.
 
-**Wideframe reads plugin workspaces**: Best effort. The plugin may add new features that extend the workspace format:
-- New fields in `.wfseq.json` (e.g., NLE-specific metadata, linked NLE project path): Wideframe ignores unknown fields gracefully (JSON parsing skips unrecognized keys)
-- New directories in workspace structure (e.g., `nle-state/` for NLE project snapshots): Wideframe ignores unknown directories
-- New analysis types (e.g., NLE-specific clip analysis): Wideframe ignores unknown analysis files
+**Cutframe reads plugin workspaces**: Best effort. The plugin may add new features that extend the workspace format:
+- New fields in `.wfseq.json` (e.g., NLE-specific metadata, linked NLE project path): Cutframe ignores unknown fields gracefully (JSON parsing skips unrecognized keys)
+- New directories in workspace structure (e.g., `nle-state/` for NLE project snapshots): Cutframe ignores unknown directories
+- New analysis types (e.g., NLE-specific clip analysis): Cutframe ignores unknown analysis files
 
-If a user edits a workspace in the plugin and then opens it in Wideframe, no data is lost. Plugin-specific data is invisible to Wideframe but preserved on disk.
+If a user edits a workspace in the plugin and then opens it in Cutframe, no data is lost. Plugin-specific data is invisible to Cutframe but preserved on disk.
 
-**Dual usage**: A user can run both Wideframe standalone and NLE plugins simultaneously. They share the same workspaces directory. Concurrency considerations:
+**Dual usage**: A user can run both Cutframe standalone and NLE plugins simultaneously. They share the same workspaces directory. Concurrency considerations:
 - Workspace files (BRIEF.md, analysis cache) are not locked — both apps can read simultaneously without conflict
 - Sequence files: if both apps edit the same sequence simultaneously, the last writer wins. This is an unlikely scenario (the user would be editing the same sequence in two interfaces at once), but if it occurs, the workspace's file modification time resolves the conflict
-- Analysis cache: both apps check the cache before submitting analysis jobs. If Wideframe is analyzing a file, the plugin skips it (cache hit on next check). No duplicate work.
+- Analysis cache: both apps check the cache before submitting analysis jobs. If Cutframe is analyzing a file, the plugin skips it (cache hit on next check). No duplicate work.
 - Backend server: if both apps need a backend, they can share one instance (same API contract) or run separate instances on different ports. The plugin backend detects an existing backend on the expected port and connects to it rather than spawning a duplicate.
 
 ### Rollback
 
 If migration causes issues, the user can rollback:
 1. Settings > Migration > "Revert to Fresh Installation"
-2. This removes imported API keys from Keychain (original Wideframe keys are untouched), clears the plugin's session database, and resets preferences to defaults
+2. This removes imported API keys from Keychain (original Cutframe keys are untouched), clears the plugin's session database, and resets preferences to defaults
 3. Workspaces are not affected — they were never copied, only referenced
-4. The user can re-run migration at any time from Settings > Migration > "Import from Wideframe"
+4. The user can re-run migration at any time from Settings > Migration > "Import from Cutframe"
 
 ---
 
@@ -7277,7 +7277,7 @@ Regardless of opt-in status, the following data is architecturally prevented fro
 - "No Thanks" dismisses the prompt permanently. It never appears again. No reminder, no re-prompt, no guilt trip.
 
 **Local event collection (when opted in)**:
-- Usage events are logged locally as JSON lines to `~/.wideframe/analytics/events.jsonl`
+- Usage events are logged locally as JSON lines to `~/.cutframe/analytics/events.jsonl`
 - Events are minimal: `{"event": "workflow_used", "workflow": "selects", "timestamp": "2025-03-15T14:00:00Z"}`
 - Events accumulate throughout the day. The file is rotated daily (yesterday's events are deleted after aggregation).
 - No events are written if the user has not opted in. The event logging code checks the opt-in flag before writing.
@@ -7305,7 +7305,7 @@ Regardless of opt-in status, the following data is architecturally prevented fro
 - The summary is the only data that leaves the machine. Individual events are discarded after aggregation.
 
 **Transmission**:
-- Summaries are sent via HTTPS POST to `https://analytics.wideframe.com/v1/report`
+- Summaries are sent via HTTPS POST to `https://analytics.cutframe.com/v1/report`
 - The request includes the `installation_id` (a random UUID generated at first opt-in, stored locally, not linked to any account or email)
 - No cookies, no browser fingerprinting, no tracking parameters
 - If the request fails (network error, server error), the summary is queued locally and retried at the next aggregation cycle. Queued summaries expire after 7 days.
@@ -7322,7 +7322,7 @@ Regardless of opt-in status, the following data is architecturally prevented fro
 
 For users who opt out of sending data (or as a standalone feature regardless of opt-in status), the plugin offers a local-only analytics dashboard that helps users understand their own usage patterns.
 
-**Storage**: Usage metrics are tracked locally in `~/.wideframe/analytics.db` (SQLite database). This database exists regardless of opt-in status — it tracks metrics for the user's own benefit, not for transmission.
+**Storage**: Usage metrics are tracked locally in `~/.cutframe/analytics.db` (SQLite database). This database exists regardless of opt-in status — it tracks metrics for the user's own benefit, not for transmission.
 
 **Dashboard** (Settings > Analytics > "My Usage"):
 - **Most-used workflows**: Bar chart showing workflow frequency over the past 30 days (selects, multicam, analysis, transcription, ad creation, etc.)
@@ -7348,7 +7348,7 @@ These risks supplement the 18 risks already documented in the existing Risk Regi
 | # | Risk | Likelihood | Impact | Mitigation | Fallback |
 |---|------|-----------|--------|------------|----------|
 | 19 | **User adoption failure — professional editors reject AI assistance as unreliable or threatening** | Medium | Critical | Focus on time-saving workflows (selects, stringouts, bin organization) that have clear, measurable ROI. Position the agent as an assistant that handles tedious work, not a replacement for editorial judgment. Launch with a closed beta program of 20-30 working editors across genres (documentary, commercial, social, corporate) to validate value propositions before public launch. Collect and publish testimonials with specific time savings ("saved 6 hours on a 2-hour interview stringout"). | If professional editors reject the tool broadly: pivot to specific niches where adoption friction is lower — podcast editors (highly repetitive workflow), social media teams (high volume, low complexity), corporate video departments (non-editors who need to produce video). These segments are less attached to their manual workflows and more receptive to automation. |
-| 20 | **GDPR/CCPA regulatory action for media sent to third-party AI APIs for analysis and transcription** | Low | High | Clear, specific consent at API key setup: "Media files you analyze will be sent to Google (Gemini) and AssemblyAI for processing. These services process your media according to their privacy policies. No media is sent to Wideframe servers." Display data processing agreements (DPAs) from Gemini and AssemblyAI. Maintain a privacy policy that explicitly lists every third-party service that receives user data, what data is sent, and the legal basis for processing. Offer the option to disable cloud analysis entirely (future: local-only ML models). | If regulatory action occurs or enterprise customers require data residency: invest in local analysis models (Whisper for transcription, open-source vision models for content analysis) that run entirely on the user's machine. This eliminates third-party data transfer for sensitive workflows. The local models will be lower quality than cloud models initially but address the compliance requirement completely. |
+| 20 | **GDPR/CCPA regulatory action for media sent to third-party AI APIs for analysis and transcription** | Low | High | Clear, specific consent at API key setup: "Media files you analyze will be sent to Google (Gemini) and AssemblyAI for processing. These services process your media according to their privacy policies. No media is sent to Cutframe servers." Display data processing agreements (DPAs) from Gemini and AssemblyAI. Maintain a privacy policy that explicitly lists every third-party service that receives user data, what data is sent, and the legal basis for processing. Offer the option to disable cloud analysis entirely (future: local-only ML models). | If regulatory action occurs or enterprise customers require data residency: invest in local analysis models (Whisper for transcription, open-source vision models for content analysis) that run entirely on the user's machine. This eliminates third-party data transfer for sensitive workflows. The local models will be lower quality than cloud models initially but address the compliance requirement completely. |
 | 21 | **Claude API deprecation, major pricing change, or terms-of-service change that prohibits the use case** | Low | Critical | Abstract the LLM interface behind a provider-agnostic adapter. The backend communicates with a `LLMProvider` interface that can be implemented for Claude, GPT-4, Gemini, Llama, or any future model. Switching providers requires changing a configuration value, not a code change. Maintain working adapters for at least two providers (Claude primary, Gemini fallback) at all times. Monitor Anthropic's changelog, pricing page, and terms of service weekly. | If Claude becomes unavailable: switch to Gemini or GPT-4 as the primary reasoning model. If all commercial APIs become untenable: invest in local model inference (Llama 3, Mistral) running on the user's machine. Apple Silicon hardware is increasingly capable of running 7B-13B parameter models at acceptable speed. Local inference eliminates API dependency entirely at the cost of reasoning quality. |
 | 22 | **Anthropic/Google/OpenAI rate limiting during peak usage causes degraded user experience** | Medium | Medium | Client-side rate limiting: the backend tracks API call frequency and proactively throttles before hitting provider limits. Retry with exponential backoff for transient rate limit errors (429 status codes). Queue non-urgent operations (batch analysis, background transcription) at lower priority than user-facing operations (chat responses, immediate timeline edits). Display rate limit status to the user: "Analysis is queued — high demand on the analysis service. Expected wait: ~2 minutes." | If rate limiting is persistent: degrade gracefully. Queue non-urgent analysis and transcription jobs. Prioritize user-facing chat responses (which use Claude API and are rarely rate-limited at typical usage volumes). For Team/Enterprise tiers, explore dedicated API capacity agreements with Anthropic. For free tier users, implement daily limits that prevent any single user from consuming disproportionate API capacity. |
 | 23 | **Market saturation — competitors ship similar NLE plugin AI assistants before launch** | Low | High | Move fast. The Premiere plugin is the MVP — launch it before achieving perfection. Iterate based on real user feedback rather than speculating about features. First-mover advantage in the NLE plugin space is significant because users are reluctant to switch AI tools once they have analysis cache, workspaces, and workflow muscle memory. Focus on depth over breadth: a few workflows done exceptionally well beat many workflows done adequately. | If a competitor launches first: study their product, identify gaps (there will be many — no first version covers everything), and position as the "professional-grade" alternative. If the competitor is consumer-focused (likely), the professional positioning is available. If the competitor covers the same professional workflows: compete on NLE coverage (three NLEs vs. one), cross-NLE value, and workflow depth. Consider strategic partnerships or acquisition discussions. |
@@ -7360,7 +7360,7 @@ These risks supplement the 18 risks already documented in the existing Risk Regi
 | 29 | **Backend server flagged as malware by antivirus/security software (common for unsigned local servers on Windows)** | Medium (Windows) | Medium | Code-sign the backend executable with an EV (Extended Validation) code signing certificate on Windows. EV certificates provide immediate SmartScreen reputation — unsigned or OV-signed executables trigger Windows Defender warnings. On macOS, notarize the backend via Apple's notarization service (already required for direct-download distribution). Include the backend in the NLE plugin's installer package so it inherits the installer's code signature trust. On Windows, whitelist the backend's hash in the installer's post-install script. Document expected antivirus interactions and provide a FAQ entry: "My antivirus flagged Agent — is it safe?" | If antivirus false positives persist despite code signing: submit the backend to major antivirus vendors (Windows Defender, Norton, Kaspersky, Bitdefender) for whitelisting. Provide a manual bypass guide in documentation. For enterprise deployments, provide IT administrators with the backend's file hash and code signing certificate thumbprint for pre-approval in group policy. |
 | 30 | **User runs out of disk space during workspace operations (large renders, analysis cache accumulation)** | Medium | Medium | Check available disk space before operations that produce large files (renders, .prproj generation, proxy creation). If available space is below a threshold (2x the estimated output size, minimum 1GB), warn the user before proceeding: "This render will produce approximately 2.3GB. You have 1.8GB free. Free up space or choose a different output location." Monitor analysis cache size and offer periodic cleanup: "Your analysis cache is 4.2GB. Purge results older than 90 days?" Symlink-over-copy policy prevents the most common cause of unexpected disk usage (copying multi-GB source files). | If disk space runs out mid-operation: the operation fails gracefully with a clear error message ("Render failed — disk full. 0 bytes remaining on /Volumes/SSD. Free up space and try again."). Partial output files are cleaned up automatically. The user's source media and existing workspace data are never affected — they are read-only during all operations. Offer to identify large files in the workspace that could be deleted (old renders, cached analysis for deleted media). |
 | 31 | **Session context window overflow — user's conversation history exceeds Claude's context limit** | Medium | Medium | Implement conversation summarization: when the conversation approaches 80% of the context window, the backend summarizes older messages into a compressed context block. The summary preserves: key decisions made, editing instructions given, workspace and sequence state, file paths referenced, and the user's stated goals. Recent messages (last 20 turns) are kept verbatim. The summary is injected at the start of the context window, giving the LLM access to historical context without consuming the full token budget. Display a subtle indicator when summarization occurs: "Earlier context has been summarized to keep the conversation focused." | If summarization quality is insufficient (the agent "forgets" important context): implement retrieval-augmented generation (RAG) over conversation history. Embed all past messages in a vector database. When the user references something from earlier in the conversation, retrieve the relevant messages and inject them into the context window. This is more complex than summarization but preserves arbitrarily long context without quality degradation. As a simpler fallback: the BRIEF.md system captures the most important context (editing instructions, goals, constraints) and is always included in the context window regardless of conversation length. |
-| 32 | **Intellectual property concerns — user worried that their media is used to train AI models** | Low | High | No user media is ever sent to Wideframe servers. All analysis is sent directly from the user's machine to the API providers (Google Gemini, AssemblyAI). Both providers offer data processing agreements that explicitly exclude training on customer data: Google's Gemini API terms state that API data is not used for model training; AssemblyAI's enterprise terms include a no-training clause. Document these guarantees prominently in the privacy policy, FAQ, and onboarding flow. The agent's system prompt and BRIEF.md never leave the user's machine — they are injected into Claude API calls, which are covered by Anthropic's API data policy (API data is not used for training). | If a user requires absolute certainty that no media touches any cloud service: offer a "Local Only" mode (future feature) where content analysis runs on local ML models (no cloud API calls). Transcription can use Whisper locally. Chat reasoning can use local LLMs (Llama, Mistral). This eliminates all external data transfer. Quality will be lower than cloud models, but data sovereignty is absolute. For enterprise customers: provide a signed data processing agreement and offer audit logs showing exactly which files were sent to which APIs and when. |
+| 32 | **Intellectual property concerns — user worried that their media is used to train AI models** | Low | High | No user media is ever sent to Cutframe servers. All analysis is sent directly from the user's machine to the API providers (Google Gemini, AssemblyAI). Both providers offer data processing agreements that explicitly exclude training on customer data: Google's Gemini API terms state that API data is not used for model training; AssemblyAI's enterprise terms include a no-training clause. Document these guarantees prominently in the privacy policy, FAQ, and onboarding flow. The agent's system prompt and BRIEF.md never leave the user's machine — they are injected into Claude API calls, which are covered by Anthropic's API data policy (API data is not used for training). | If a user requires absolute certainty that no media touches any cloud service: offer a "Local Only" mode (future feature) where content analysis runs on local ML models (no cloud API calls). Transcription can use Whisper locally. Chat reasoning can use local LLMs (Llama, Mistral). This eliminates all external data transfer. Quality will be lower than cloud models, but data sovereignty is absolute. For enterprise customers: provide a signed data processing agreement and offer audit logs showing exactly which files were sent to which APIs and when. |
 | 33 | **Accessibility compliance failure — plugin UI is inaccessible to users with disabilities** | Medium | Medium | Design the UI with accessibility from the start, not as an afterthought. Requirements: full keyboard navigation (every control reachable without a mouse), screen reader compatibility (VoiceOver on macOS, NVDA/JAWS on Windows), sufficient color contrast (WCAG 2.1 AA minimum, AAA preferred), resizable text (all text scales with system font size), no information conveyed by color alone (always include text labels or patterns). Test with VoiceOver during development. Include accessibility testing in the QA checklist for every release. | If accessibility issues are discovered post-launch: prioritize fixes as P1 (high severity) — accessibility is not a P3 cosmetic issue. Engage an accessibility consultant for a formal audit. Publish an accessibility statement on the website documenting current compliance level, known limitations, and timeline for remediation. Accept user-reported accessibility issues through the standard support channels with priority routing. |
 | 34 | **Localization demand — non-English-speaking editors request localized UI** | Low (initially) | Low | The initial release is English-only. All user-facing strings are externalized into a string table (not hardcoded) from day one, making future localization straightforward. The agent's conversational interface naturally handles multiple languages (Claude responds in the user's language), so the chat experience works in any language without UI localization. For the plugin UI (buttons, labels, settings), the string table can be translated incrementally. | If demand for localization materializes: prioritize the top 3 languages by user demand (likely Japanese, Spanish, and Portuguese based on NLE market demographics). Use professional translators, not machine translation, for UI strings. The agent's chat responses do not need separate localization — Claude handles this natively. Community-contributed translations can supplement professional translations for lower-demand languages. |
 
@@ -7462,9 +7462,9 @@ When all three tiers fail for a single operation, the system performs the follow
    > 1. [First suggestion based on root cause]
    > 2. [Second suggestion]
    >
-   > I've saved a diagnostic log at [path] — if this keeps happening, share it with the Wideframe team at founders@wideframe.com.
+   > I've saved a diagnostic log at [path] — if this keeps happening, share it with the Cutframe team at founders@cutframe.com.
 
-4. **Persist diagnostic bundle**: Write a JSON file to `~/.wideframe/diagnostics/` containing the full error chain, timing data, operation parameters, NLE version, plugin version, and backend version. This file is referenced in the user-facing error message.
+4. **Persist diagnostic bundle**: Write a JSON file to `~/.cutframe/diagnostics/` containing the full error chain, timing data, operation parameters, NLE version, plugin version, and backend version. This file is referenced in the user-facing error message.
 
 #### Retry Policy
 
@@ -7486,7 +7486,7 @@ Retries happen within the same tier. The retry count does not reset when escalat
 
 #### Logging
 
-Every tier attempt is logged with structured data for post-hoc debugging. Logs are written to `~/.wideframe/logs/fallback_chain.jsonl` as newline-delimited JSON.
+Every tier attempt is logged with structured data for post-hoc debugging. Logs are written to `~/.cutframe/logs/fallback_chain.jsonl` as newline-delimited JSON.
 
 Each log entry contains:
 
@@ -7532,7 +7532,7 @@ The single-process model also simplifies deployment: one PID file, one port, one
 
 #### Port Selection
 
-The backend attempts to bind to port `9427` on `127.0.0.1` (localhost only — never binds to `0.0.0.0`). If port 9427 is occupied (e.g., another Wideframe backend instance or an unrelated service), the backend increments by 1 and retries, up to port `9437` (11 attempts total).
+The backend attempts to bind to port `9427` on `127.0.0.1` (localhost only — never binds to `0.0.0.0`). If port 9427 is occupied (e.g., another Cutframe backend instance or an unrelated service), the backend increments by 1 and retries, up to port `9437` (11 attempts total).
 
 ```python
 DEFAULT_PORT = 9427
@@ -7552,22 +7552,22 @@ async def find_available_port() -> int:
             continue
     raise RuntimeError(
         f"No available port in range {DEFAULT_PORT}-{MAX_PORT}. "
-        "Is another Wideframe instance running?"
+        "Is another Cutframe instance running?"
     )
 ```
 
-Once a port is selected, the backend writes it to `~/.wideframe/backend.port` as a plain-text integer. Plugins read this file to discover the backend's port on startup. The file is deleted on backend shutdown.
+Once a port is selected, the backend writes it to `~/.cutframe/backend.port` as a plain-text integer. Plugins read this file to discover the backend's port on startup. The file is deleted on backend shutdown.
 
-If all 11 ports are occupied, the backend fails to start and writes an error to `~/.wideframe/logs/startup.log`. The plugin detects the missing `.port` file and displays: "Could not start the backend server. Another instance may be running, or ports 9427-9437 are in use."
+If all 11 ports are occupied, the backend fails to start and writes an error to `~/.cutframe/logs/startup.log`. The plugin detects the missing `.port` file and displays: "Could not start the backend server. Another instance may be running, or ports 9427-9437 are in use."
 
 #### Process Management
 
-The backend writes its PID to `~/.wideframe/backend.pid` on startup. Plugin discovery follows this lifecycle:
+The backend writes its PID to `~/.cutframe/backend.pid` on startup. Plugin discovery follows this lifecycle:
 
-1. **Plugin starts** → Reads `~/.wideframe/backend.pid`.
+1. **Plugin starts** → Reads `~/.cutframe/backend.pid`.
 2. **PID file exists** → Checks if the process is alive:
    - macOS: `kill(pid, 0)` (signal 0 checks existence without sending a signal).
-   - If alive → Read `~/.wideframe/backend.port`, connect.
+   - If alive → Read `~/.cutframe/backend.port`, connect.
    - If dead (stale PID) → Delete `backend.pid` and `backend.port`, launch a new backend instance.
 3. **PID file does not exist** → Launch a new backend instance.
 4. **Backend launches** → Writes PID file, selects port, writes port file, opens log file, signals readiness via `GET /health` returning 200.
@@ -7579,7 +7579,7 @@ Stale PID detection handles the case where the backend crashed without cleaning 
 1. Backend receives SIGTERM (or all plugins disconnect and idle timeout expires).
 2. Close the WebSocket connections (send `close` frame with code 1001 "Going Away").
 3. Cancel all pending async tasks (jobs in progress are abandoned; they will be retried on next startup if the job source supports idempotent retry).
-4. Delete `~/.wideframe/backend.pid` and `~/.wideframe/backend.port`.
+4. Delete `~/.cutframe/backend.pid` and `~/.cutframe/backend.port`.
 5. Flush log buffers.
 6. Exit with code 0.
 
@@ -7612,7 +7612,7 @@ Plugin version-check rules:
 | Major version match, minor version match | Full compatibility. Proceed normally. |
 | Major version match, minor version mismatch (plugin newer) | Allowed. Plugin may use features the backend doesn't support — the plugin must handle `404 Not Found` on new endpoints gracefully. |
 | Major version match, minor version mismatch (backend newer) | Allowed. Backend may have new endpoints the plugin doesn't call. No issues. |
-| Major version mismatch | **Incompatible.** Plugin displays: "Your Wideframe backend is version X.x.x, but this plugin requires version Y.x.x. Please update [the backend / the plugin]." The message specifies which component is older and links to the update mechanism. |
+| Major version mismatch | **Incompatible.** Plugin displays: "Your Cutframe backend is version X.x.x, but this plugin requires version Y.x.x. Please update [the backend / the plugin]." The message specifies which component is older and links to the update mechanism. |
 
 Major version bumps indicate breaking changes in the REST/WebSocket API contract (removed endpoints, changed request/response schemas, incompatible WebSocket message types). Minor version bumps add new endpoints or optional fields. Patch versions are bug fixes only.
 
@@ -7622,21 +7622,21 @@ The backend is intentionally stateless at the process level — all persistent s
 
 | State Category | Storage Location | Format | Lifecycle |
 |----------------|-----------------|--------|-----------|
-| Workspaces | `~/Documents/Wideframe/<workspace_name>/` | Directory tree | Created by user/agent. Persist indefinitely. |
-| BRIEF.md | `~/Documents/Wideframe/<workspace>/BRIEF.md` | Markdown | Created per workspace. Updated as goals evolve. |
-| Session history | `~/.wideframe/sessions/<session_id>.json` | JSON | One file per chat session. Retained for 90 days. |
-| Analysis cache | `~/Documents/Wideframe/<workspace>/analysis/` | Markdown + JSON | Per-file analysis results. Invalidated if source file changes (mtime + size check). |
-| Transcript cache | `~/Documents/Wideframe/<workspace>/analysis/transcripts/` | JSON | Per-file transcripts. Same invalidation as analysis. |
+| Workspaces | `~/Documents/Cutframe/<workspace_name>/` | Directory tree | Created by user/agent. Persist indefinitely. |
+| BRIEF.md | `~/Documents/Cutframe/<workspace>/BRIEF.md` | Markdown | Created per workspace. Updated as goals evolve. |
+| Session history | `~/.cutframe/sessions/<session_id>.json` | JSON | One file per chat session. Retained for 90 days. |
+| Analysis cache | `~/Documents/Cutframe/<workspace>/analysis/` | Markdown + JSON | Per-file analysis results. Invalidated if source file changes (mtime + size check). |
+| Transcript cache | `~/Documents/Cutframe/<workspace>/analysis/transcripts/` | JSON | Per-file transcripts. Same invalidation as analysis. |
 | API keys | macOS Keychain | Keychain items | Managed via `security` CLI. No filesystem copy. |
-| User preferences | `~/.wideframe/settings.json` | JSON | Notification preferences, default workspace root, etc. |
+| User preferences | `~/.cutframe/settings.json` | JSON | Notification preferences, default workspace root, etc. |
 | Job state | In-memory only | Python objects | Lost on crash. Jobs from external services (Gemini, AssemblyAI) are idempotent — re-submitting the same file skips already-processed items. |
-| Backend logs | `~/.wideframe/logs/` | JSONL + plain text | Rotated daily, 14-day retention. |
-| Diagnostic bundles | `~/.wideframe/diagnostics/` | JSON | Created on total failure. Retained for 30 days. |
+| Backend logs | `~/.cutframe/logs/` | JSONL + plain text | Rotated daily, 14-day retention. |
+| Diagnostic bundles | `~/.cutframe/diagnostics/` | JSON | Created on total failure. Retained for 30 days. |
 
 On startup, the backend:
-1. Creates `~/.wideframe/` if it does not exist.
-2. Scans `~/Documents/Wideframe/` for existing workspaces (directories containing a `BRIEF.md` or `sequences/` subdirectory).
-3. Loads `~/.wideframe/settings.json` for user preferences.
+1. Creates `~/.cutframe/` if it does not exist.
+2. Scans `~/Documents/Cutframe/` for existing workspaces (directories containing a `BRIEF.md` or `sequences/` subdirectory).
+3. Loads `~/.cutframe/settings.json` for user preferences.
 4. Does **not** pre-load analysis caches — these are loaded lazily when a workspace is accessed.
 
 ---
@@ -7730,7 +7730,7 @@ No `request_id` — this is a push notification. `percent` is an integer 0-100. 
     "job_id": "job_media_analysis_001",
     "job_type": "media_analysis",
     "status": "completed",
-    "output_path": "/Users/editor/Documents/Wideframe/my_project/analysis/media_analyze_content/",
+    "output_path": "/Users/editor/Documents/Cutframe/my_project/analysis/media_analyze_content/",
     "files_processed": 11,
     "duration_seconds": 47.3
   },
@@ -7787,10 +7787,10 @@ Change types: `clips_added`, `clips_removed`, `clips_moved`, `clips_trimmed`, `s
 {
   "type": "workspace.updated",
   "payload": {
-    "workspace_path": "/Users/editor/Documents/Wideframe/my_project",
+    "workspace_path": "/Users/editor/Documents/Cutframe/my_project",
     "change_type": "sequence_created",
     "details": {
-      "sequence_path": "/Users/editor/Documents/Wideframe/my_project/sequences/rough_cut.wfseq.json"
+      "sequence_path": "/Users/editor/Documents/Cutframe/my_project/sequences/rough_cut.wfseq.json"
     }
   },
   "timestamp": "2026-06-12T14:27:00.000Z"
@@ -7880,7 +7880,7 @@ The abstract timeline model is serialized as JSON with the following conventions
 - **Fractions** (frame rate): Serialized as `{"num": 30000, "den": 1001}` rather than a float to preserve exact rational representation. On deserialization, the `Fraction` type is reconstructed from `num`/`den`. The float representation (`29.97`) is also included as a convenience field (`fps_float`) but is never used for calculations.
 - **File paths**: Absolute POSIX paths (e.g., `/Users/editor/Media/clip.mp4`). Tilde expansion (`~`) is resolved before serialization. Symlinks are stored as-is (the symlink path, not the target).
 - **Colors**: Hexadecimal strings with leading `#` (e.g., `#FFFFFF`, `#00000080` for RGBA). Marker colors use named constants from the NLE's palette (e.g., `"Blue"`, `"Red"`, `"Green"`).
-- **File extension**: `.wfseq.json`. This matches the existing Wideframe sequence format for backward compatibility. The abstract model is a superset of the current format — existing `.wfseq.json` files are valid abstract model instances.
+- **File extension**: `.wfseq.json`. This matches the existing Cutframe sequence format for backward compatibility. The abstract model is a superset of the current format — existing `.wfseq.json` files are valid abstract model instances.
 - **Encoding**: UTF-8 without BOM. Newlines are `\n` (Unix-style). The file ends with a single newline.
 
 Example serialized clip:
@@ -7888,7 +7888,7 @@ Example serialized clip:
 ```json
 {
   "id": "clip_a1b2c3d4",
-  "source_path": "/Users/editor/Documents/Wideframe/project/bins/hooks/opening.mp4",
+  "source_path": "/Users/editor/Documents/Cutframe/project/bins/hooks/opening.mp4",
   "track_id": "track_v1",
   "position_seconds": 0.0,
   "duration_seconds": 5.338667,
@@ -8108,7 +8108,7 @@ Recovery procedure:
 
 1. `executeScript()` returns an error object (not an exception — UXP wraps ExtendScript errors in the return value).
 2. The bridge inspects the error message for known syntax error patterns.
-3. The bridge logs the failing script source (first 500 characters) and the full error to `~/.wideframe/logs/extendscript_errors.jsonl`.
+3. The bridge logs the failing script source (first 500 characters) and the full error to `~/.cutframe/logs/extendscript_errors.jsonl`.
 4. Syntax errors are **not retried** — they indicate a code defect, not a transient failure. The bridge immediately escalates to the `.prproj` fallback tier.
 5. The error log entry includes the `.jsx` filename, the parameter set, and the Premiere version, enabling developers to reproduce and fix the issue.
 
@@ -8214,7 +8214,7 @@ Recovery:
 
 When Adobe fully deprecates ExtendScript (projected September 2026), the bridge must degrade gracefully:
 
-**Kill switch**: The bridge has a configuration flag `EXTSCRIPT_ENABLED` in `~/.wideframe/settings.json`:
+**Kill switch**: The bridge has a configuration flag `EXTSCRIPT_ENABLED` in `~/.cutframe/settings.json`:
 
 ```json
 {
@@ -8698,7 +8698,7 @@ The collaboration system consists of three layers:
 **Technology stack:**
 - Runtime: Rust (Tokio async runtime) for the relay server, matching the local backend's stack
 - Transport: WebSocket with TLS (wss://), using `tokio-tungstenite`
-- Authentication: JWT tokens issued by the Wideframe auth service, scoped per workspace
+- Authentication: JWT tokens issued by the Cutframe auth service, scoped per workspace
 - Persistence: PostgreSQL for workspace metadata, sync state, and message history; S3-compatible object storage for analysis result blobs
 - Deployment: Container-based (Docker), horizontally scalable behind a load balancer with sticky sessions (WebSocket connections must pin to a single relay instance for the duration of the connection; the backing store handles cross-instance consistency)
 
@@ -8713,7 +8713,7 @@ The collaboration system consists of three layers:
 - Enterprise customers can deploy the relay server on their own infrastructure
 - Docker Compose file provided with PostgreSQL and MinIO (S3-compatible) as backing stores
 - Configuration via environment variables: `COLLAB_DB_URL`, `COLLAB_S3_ENDPOINT`, `COLLAB_S3_BUCKET`, `COLLAB_JWT_SECRET`
-- No phone-home or license check on the relay server itself; entitlement is enforced client-side via the Wideframe subscription tier
+- No phone-home or license check on the relay server itself; entitlement is enforced client-side via the Cutframe subscription tier
 
 #### 1.2.3 Workspace Sync
 
@@ -8825,7 +8825,7 @@ class CursorPosition:
 
 @dataclass
 class Participant:
-    id: str                    # Wideframe user ID
+    id: str                    # Cutframe user ID
     display_name: str          # Human-readable name
     email: str                 # For invite/notification purposes
     avatar_url: Optional[str]  # Profile picture URL
@@ -8947,7 +8947,7 @@ All three NLE plugins connect to the collaboration relay via WebSocket -- this i
 **Resolve-specific considerations:**
 - Resolve's scripting API (`DaVinciResolveScript`) does not support real-time event subscriptions. The local backend polls Resolve's state (current timeline, playhead position) every 2 seconds and translates that into presence updates sent to the collaboration relay.
 - When Resolve's active timeline changes, the local backend updates the participant's `current_activity` and broadcasts it.
-- Lock acquisition is triggered when the local backend detects that the user has opened a timeline that corresponds to a Wideframe sequence.
+- Lock acquisition is triggered when the local backend detects that the user has opened a timeline that corresponds to a Cutframe sequence.
 
 #### 1.4.3 Final Cut Pro (Workflow Extension / SwiftUI)
 
@@ -8956,13 +8956,13 @@ All three NLE plugins connect to the collaboration relay via WebSocket -- this i
 **Presence UI.** The SwiftUI sidebar renders participant presence using native SwiftUI views (`HStack`, `Circle` for status dots, `AsyncImage` for avatars). The visual design matches the web-based panels but uses native rendering for better integration with macOS UI conventions.
 
 **FCP-specific considerations:**
-- FCP's Workflow Extension API does not expose the current timeline or playhead position. The participant's `cursor_position` is limited to what the user is viewing in the Wideframe panel (which workspace, which sequence metadata) rather than what they're viewing in FCP itself.
+- FCP's Workflow Extension API does not expose the current timeline or playhead position. The participant's `cursor_position` is limited to what the user is viewing in the Cutframe panel (which workspace, which sequence metadata) rather than what they're viewing in FCP itself.
 - Lock acquisition is manual: the user clicks a "Start Editing" button next to a sequence name in the panel. This is because FCP does not notify extensions when the user opens a project or timeline.
 - Notes left by FCP users can reference timecodes, but the timecodes are entered manually (typed into the note) rather than captured from FCP's playhead.
 
 #### 1.4.4 Web-Only Participants (Producers/Reviewers)
 
-Participants without an NLE can join a workspace via a web browser at `https://app.wideframe.com/workspace/<id>`. They see:
+Participants without an NLE can join a workspace via a web browser at `https://app.cutframe.com/workspace/<id>`. They see:
 - Full workspace state: bins, analysis results, sequence metadata, BRIEF.md
 - Activity feed and participant presence
 - Note and marker creation interface
@@ -8991,7 +8991,7 @@ When a participant makes a change (e.g., adds a symlink to a bin), the local bac
 
 #### 1.5.3 Offline Support
 
-**Queueing.** When the collaboration WebSocket disconnects (network failure, laptop sleep, airplane mode), the local backend queues all local changes in a persistent file (`~/.wideframe/collab_queue/<workspace_id>.jsonl`). The queue is append-only JSONL, one event per line.
+**Queueing.** When the collaboration WebSocket disconnects (network failure, laptop sleep, airplane mode), the local backend queues all local changes in a persistent file (`~/.cutframe/collab_queue/<workspace_id>.jsonl`). The queue is append-only JSONL, one event per line.
 
 **Reconnection.** When the WebSocket reconnects, the local backend:
 1. Sends all queued events to the relay server in order
@@ -9030,7 +9030,7 @@ Typical sync payloads:
 - **Limitations:** E2EE means the relay server cannot perform server-side search or indexing of workspace content. Full-text search across workspaces is performed client-side.
 
 **Authentication and authorization:**
-- Workspace access is controlled by invite. The workspace owner generates an invite link (`https://app.wideframe.com/invite/<token>`) that can optionally be password-protected.
+- Workspace access is controlled by invite. The workspace owner generates an invite link (`https://app.cutframe.com/invite/<token>`) that can optionally be password-protected.
 - Invite tokens are single-use (consumed on first accept) or multi-use (for team invites, with an optional cap on the number of uses).
 - Each invite specifies a role: Owner, Editor, or Viewer.
 
@@ -9103,15 +9103,15 @@ A template is a self-contained package that encodes both structure and creative 
 
 **Example output.** An optional reference sequence (stored as a `.wfseq.json` file) showing what the result should look like. The agent can analyze this reference to understand pacing, rhythm, and structure beyond what the textual instructions convey.
 
-**Metadata.** Name, description, author, category, tags, version, license (free or premium), preview images/video URL, creation date, last updated date, compatibility (minimum Wideframe version).
+**Metadata.** Name, description, author, category, tags, version, license (free or premium), preview images/video URL, creation date, last updated date, compatibility (minimum Cutframe version).
 
 ### 2.2 Template Format (Specification)
 
 ```json
 {
-  "$schema": "https://templates.wideframe.com/schema/v1.json",
+  "$schema": "https://templates.cutframe.com/schema/v1.json",
   "template_version": "1.0",
-  "min_wideframe_version": "2.4.0",
+  "min_cutframe_version": "2.4.0",
 
   "metadata": {
     "id": "tmpl_9f8e7d6c5b4a",
@@ -9126,10 +9126,10 @@ A template is a self-contained package that encodes both structure and creative 
     "tags": ["tiktok", "product", "short-form", "15-second", "e-commerce"],
     "license": "premium",
     "price_usd": 4.99,
-    "preview_video_url": "https://templates.wideframe.com/preview/tmpl_9f8e7d6c5b4a.mp4",
+    "preview_video_url": "https://templates.cutframe.com/preview/tmpl_9f8e7d6c5b4a.mp4",
     "preview_images": [
-      "https://templates.wideframe.com/preview/tmpl_9f8e7d6c5b4a_thumb1.jpg",
-      "https://templates.wideframe.com/preview/tmpl_9f8e7d6c5b4a_thumb2.jpg"
+      "https://templates.cutframe.com/preview/tmpl_9f8e7d6c5b4a_thumb1.jpg",
+      "https://templates.cutframe.com/preview/tmpl_9f8e7d6c5b4a_thumb2.jpg"
     ],
     "created_at": "2026-03-15T10:00:00Z",
     "updated_at": "2026-05-20T14:30:00Z",
@@ -9293,13 +9293,13 @@ A template is a self-contained package that encodes both structure and creative 
 
 ### 2.3 Template Format Versioning
 
-The template format is versioned independently of the Wideframe application. The `template_version` field in the template JSON specifies which version of the format the template was authored against. The `min_wideframe_version` field specifies the minimum Wideframe version required to use the template (for templates that use features added in later versions).
+The template format is versioned independently of the Cutframe application. The `template_version` field in the template JSON specifies which version of the format the template was authored against. The `min_cutframe_version` field specifies the minimum Cutframe version required to use the template (for templates that use features added in later versions).
 
 **Version 1.0** (launch): Core schema as shown above. Supports sequence blueprints, editing instructions, caption presets, audio guidelines, and source requirements.
 
 **Future versions** may add: multi-sequence templates (e.g., a YouTube video with separate intro bumper, main content, and end card sequences), conditional logic in editing instructions (e.g., "if the product is food, use warm color grading"), template variables (e.g., `{{product_name}}` in caption text), and audio asset bundles (royalty-free music and SFX included with the template).
 
-**Backward compatibility.** The template parser ignores unknown fields, so templates authored for a future version can be loaded by older clients (with graceful degradation for unsupported features). The `min_wideframe_version` field prevents templates from being used on clients that lack critical features.
+**Backward compatibility.** The template parser ignores unknown fields, so templates authored for a future version can be loaded by older clients (with graceful degradation for unsupported features). The `min_cutframe_version` field prevents templates from being used on clients that lack critical features.
 
 ### 2.4 Marketplace Architecture
 
@@ -9336,10 +9336,10 @@ A cloud-hosted API (REST) serving template metadata, search, and downloads.
 
 #### 2.4.2 Local Cache
 
-Downloaded templates are cached on the user's machine at `~/.wideframe/templates/`. The cache directory structure:
+Downloaded templates are cached on the user's machine at `~/.cutframe/templates/`. The cache directory structure:
 
 ```
-~/.wideframe/templates/
+~/.cutframe/templates/
 ├── registry/                    # Templates from the marketplace
 │   ├── tmpl_9f8e7d6c5b4a/
 │   │   ├── template.json        # The template definition
@@ -9443,19 +9443,19 @@ Does this look right? I can adjust sections, rename them, or change the constrai
 **Step 5: User fills metadata.** The user provides: template name, description, category, tags, and source requirements (what footage someone would need to use this template). The agent suggests sensible defaults based on the sequence content.
 
 **Step 6: Save or publish.**
-- "Save locally" stores the template in `~/.wideframe/templates/local/`
+- "Save locally" stores the template in `~/.cutframe/templates/local/`
 - "Publish to marketplace" uploads the template to the registry. If the template is premium, the user sets a price.
 - Publishing requires a connected creator account (free to create).
 
 ### 2.7 Creator Program
 
-**Who can publish.** Any Wideframe user can publish free templates. Premium (paid) templates require joining the Creator Program, which involves: email verification, agreeing to the Creator Terms of Service, and connecting a Stripe account for payouts.
+**Who can publish.** Any Cutframe user can publish free templates. Premium (paid) templates require joining the Creator Program, which involves: email verification, agreeing to the Creator Terms of Service, and connecting a Stripe account for payouts.
 
-**Revenue split.** 70% to the creator, 30% to Wideframe. Payouts are monthly via Stripe Connect. Minimum payout threshold: $10.
+**Revenue split.** 70% to the creator, 30% to Cutframe. Payouts are monthly via Stripe Connect. Minimum payout threshold: $10.
 
 **Verification.** Creators who consistently produce high-rated templates and have a track record of quality can apply for "Verified Creator" status. Verified creators get a badge next to their name, higher placement in search results, and access to template analytics (download trends, demographic breakdowns).
 
-**Template review.** Published templates are reviewed by the Wideframe team before appearing in the marketplace. Review criteria: template must produce a usable result (not an empty or broken timeline), editing instructions must be coherent, source requirements must be reasonable, and the template must not contain offensive content. Review typically completes within 48 hours.
+**Template review.** Published templates are reviewed by the Cutframe team before appearing in the marketplace. Review criteria: template must produce a usable result (not an empty or broken timeline), editing instructions must be coherent, source requirements must be reasonable, and the template must not contain offensive content. Review typically completes within 48 hours.
 
 ### 2.8 Per-NLE Implementation
 
@@ -9478,9 +9478,9 @@ Does this look right? I can adjust sections, rename them, or change the constrai
 2. If not, suggests a similar system font and notes the substitution
 3. The user can install the font and re-apply, or accept the substitution
 
-**Template with outdated features.** If a template uses a `template_version` newer than the user's Wideframe version supports, the agent:
-1. Checks `min_wideframe_version` against the current version
-2. If incompatible, shows: "This template requires Wideframe 2.6+. You're on 2.4. Update to use this template, or I can apply the parts that are compatible."
+**Template with outdated features.** If a template uses a `template_version` newer than the user's Cutframe version supports, the agent:
+1. Checks `min_cutframe_version` against the current version
+2. If incompatible, shows: "This template requires Cutframe 2.6+. You're on 2.4. Update to use this template, or I can apply the parts that are compatible."
 3. Unknown fields in the template JSON are silently ignored (forward compatibility).
 
 **Insufficient source footage.** If the user's footage does not meet the template's minimum source requirements, the agent:
@@ -9646,7 +9646,7 @@ The STT engine is selected based on platform availability and quality:
 
 **Fallback: Whisper (bundled)**
 - Used when macOS Speech Recognition is unavailable (e.g., the user has disabled dictation in System Settings) or when the user explicitly requests higher accuracy
-- Whisper `base.en` model (141MB) bundled with Wideframe. `small.en` (461MB) available as an optional download for better accuracy
+- Whisper `base.en` model (141MB) bundled with Cutframe. `small.en` (461MB) available as an optional download for better accuracy
 - Runs locally via `whisper.cpp` (C++ implementation, no Python dependency)
 - Not real-time -- processes audio in chunks (buffered at 3-second intervals). Typical latency: 0.5-1s per chunk on Apple Silicon
 - Higher accuracy than macOS STT in noisy environments due to Whisper's noise robustness
@@ -9779,7 +9779,7 @@ Two modes, selectable in Settings > Voice Control > Activation Mode:
 
 **Keyboard shortcut.** The keyboard shortcut works even when the NLE (not the plugin panel) has focus. Implementation varies by NLE:
 - **Premiere (UXP):** Global keyboard shortcut registered via UXP's `uxp.shell` API. Falls back to a CEP-level event listener if UXP shortcut registration is unavailable.
-- **Resolve (Web):** No reliable way to capture global shortcuts from a webview. The shortcut only works when the Wideframe panel has focus. A system-level shortcut can be configured via macOS Accessibility > Keyboard Shortcuts as a workaround.
+- **Resolve (Web):** No reliable way to capture global shortcuts from a webview. The shortcut only works when the Cutframe panel has focus. A system-level shortcut can be configured via macOS Accessibility > Keyboard Shortcuts as a workaround.
 - **FCP (SwiftUI):** Global shortcut registered via `NSEvent.addGlobalMonitorForEvents`. This works even when FCP has focus, but requires Accessibility permissions. The Extension requests permissions on first use.
 
 #### 3.4.3 Live Transcription Display
@@ -9809,7 +9809,7 @@ During recording, a small waveform visualization appears above the chat input ba
 
 ### 3.6 Privacy
 
-**Voice data processing is local.** The STT engine (macOS SFSpeechRecognizer or Whisper) runs entirely on the user's device. Raw audio never leaves the machine. Apple's SFSpeechRecognizer may use Apple's servers for some languages/models, but this is Apple's standard behavior and covered by Apple's privacy policy, not Wideframe's.
+**Voice data processing is local.** The STT engine (macOS SFSpeechRecognizer or Whisper) runs entirely on the user's device. Raw audio never leaves the machine. Apple's SFSpeechRecognizer may use Apple's servers for some languages/models, but this is Apple's standard behavior and covered by Apple's privacy policy, not Cutframe's.
 
 **Only transcribed text is sent to the LLM.** The intent parsing step sends the transcribed text string (plus timeline context) to Claude. This is the same data path as typed commands -- no additional data is shared.
 
@@ -9955,7 +9955,7 @@ Matching logic:
 
 #### Strategy 3: Filename Pattern Rules (Configurable)
 
-Users can define custom mapping rules for their facility's naming conventions. Rules are stored in the workspace `BRIEF.md` or a dedicated `.wideframe/relink_rules.json`.
+Users can define custom mapping rules for their facility's naming conventions. Rules are stored in the workspace `BRIEF.md` or a dedicated `.cutframe/relink_rules.json`.
 
 ```json
 {
@@ -10050,7 +10050,7 @@ class RelinkSession:
     id: str                                # UUID
     workspace_id: str | None               # Associated workspace, if any
     source_project_path: str | None        # .prproj or .drp path being relinked
-    source_sequence_ids: list[str] | None  # Wideframe sequence IDs being relinked
+    source_sequence_ids: list[str] | None  # Cutframe sequence IDs being relinked
     search_paths: list[str]                # Volumes/directories to scan for originals
 
     candidates: list[RelinkCandidate]      # All media requiring relinking
@@ -10292,7 +10292,7 @@ Search path scanning behavior:
 
 The workflow starts from one of two entry points:
 
-**From a Wideframe sequence:**
+**From a Cutframe sequence:**
 1. Read the sequence JSON and extract all unique `source_path` values
 2. Check which paths are accessible (file exists and is readable)
 3. Check which paths look like proxies (filename contains `_proxy`, `_lr`, etc., or resolution is significantly below sequence canvas)
@@ -10816,7 +10816,7 @@ Each adjustment is additive to the current correction. The system regenerates th
 - If `prproj edit` supports setting Lumetri properties, apply directly
 
 **Per-clip color_correction in sequence:**
-- The Wideframe sequence model already supports `color_correction` per clip (exposure, contrast, saturation, temperature, tint)
+- The Cutframe sequence model already supports `color_correction` per clip (exposure, contrast, saturation, temperature, tint)
 - Set these values via `sequence-clips-update` before exporting to Premiere
 - These map to Lumetri Basic Correction parameters in the exported .prproj
 
@@ -10948,7 +10948,7 @@ Video editing is inherently iterative. Editors try things, undo, try again. Clie
 - **No branching** -- to try an alternative edit, you duplicate the entire project and lose the connection between versions
 - **No diffing** -- comparing two versions means opening them side by side and scrubbing through, trying to spot differences
 
-The Revision History system solves all of these by operating at the abstract timeline model layer (Wideframe sequences), providing automatic checkpointing, named branches, structural diffs, and instant rollback -- all transparent to the user's NLE workflow.
+The Revision History system solves all of these by operating at the abstract timeline model layer (Cutframe sequences), providing automatic checkpointing, named branches, structural diffs, and instant rollback -- all transparent to the user's NLE workflow.
 
 ### Core Capabilities
 
@@ -10964,7 +10964,7 @@ The Revision History system solves all of these by operating at the abstract tim
 
 #### Storage Layout
 
-Each workspace gains a `.wideframe/history/` directory (within the existing `.caldata/` machine-managed area) that stores all version control data for sequences in that workspace.
+Each workspace gains a `.cutframe/history/` directory (within the existing `.caldata/` machine-managed area) that stores all version control data for sequences in that workspace.
 
 ```
 workspace_root/
@@ -11362,7 +11362,7 @@ Over long editing sessions, checkpoint history can grow large. The system suppor
 - `keep_branches`: Keep all branch heads and fork points; compact intermediate auto-checkpoints on merged branches
 
 **Garbage collection process:**
-1. Acquire GC lock (`.wideframe/history/gc.lock`)
+1. Acquire GC lock (`.cutframe/history/gc.lock`)
 2. Identify checkpoints eligible for deletion per retention policy
 3. Ensure no full-snapshot dependency chains are broken (if deleting a full snapshot, reconstruct and store a new full snapshot for the nearest dependent)
 4. Delete eligible checkpoints
@@ -11577,7 +11577,7 @@ The review portal introduces three new components into the existing architecture
 - Receives incoming comments via webhook or long-poll from the review page
 - Triggers marker creation in the active NLE via the appropriate adapter
 - Tracks review versions and maps comments to specific render versions
-- Stores all review data locally in `~/.wideframe/reviews.db` (SQLite)
+- Stores all review data locally in `~/.cutframe/reviews.db` (SQLite)
 
 **Watermark Renderer** (backend module `core/watermark_renderer.py`):
 - Wraps the existing `sequence-render-final` pipeline with an additional ffmpeg overlay pass
@@ -11770,9 +11770,9 @@ class ReviewDecision:
 
 3. **Agent uploads to cloud storage.** The rendered video is uploaded to the configured storage provider (Backblaze B2 by default). A signed URL with the configured expiration is generated. The agent reports: "Uploading... done."
 
-4. **Agent generates review link.** The backend creates a `Review` record, generates a unique token, and constructs the review URL: `https://review.wideframe.app/r/{token}`. If password protection was requested, a password is also generated or accepted from the editor. The agent presents the link: "Review link ready: https://review.wideframe.app/r/abc123. Share this with your client. It expires in 30 days."
+4. **Agent generates review link.** The backend creates a `Review` record, generates a unique token, and constructs the review URL: `https://review.cutframe.app/r/{token}`. If password protection was requested, a password is also generated or accepted from the editor. The agent presents the link: "Review link ready: https://review.cutframe.app/r/abc123. Share this with your client. It expires in 30 days."
 
-5. **Editor shares link.** The editor copies the link and sends it to their client via email, Slack, iMessage, or any other channel. No Wideframe account is needed on the client side.
+5. **Editor shares link.** The editor copies the link and sends it to their client via email, Slack, iMessage, or any other channel. No Cutframe account is needed on the client side.
 
 6. **Client opens review page.** The client clicks the link, optionally enters the password, and sees the review page with the watermarked video player. They can play, pause, scrub, and comment.
 
@@ -11897,7 +11897,7 @@ The review workflow is largely NLE-agnostic because the heavy lifting (rendering
 - IP logging: every access to the review page logs the client IP, user agent, and timestamp. The editor can view access logs from the plugin: "Who accessed the review link?"
 
 **Data privacy:**
-- All review data (comments, decisions, annotations) is stored locally on the editor's machine in `~/.wideframe/reviews.db`. Nothing is stored on Wideframe servers.
+- All review data (comments, decisions, annotations) is stored locally on the editor's machine in `~/.cutframe/reviews.db`. Nothing is stored on Cutframe servers.
 - The review portal is a static web application — it does not have its own database. Comments are POSTed directly to the editor's backend via a webhook URL embedded in the review page. This means the editor's backend must be reachable from the internet for real-time comment sync (see "Offline Considerations" below).
 - If the editor's backend is not reachable (e.g., laptop is asleep, behind a firewall), comments are queued in the browser's local storage and synced when the backend becomes available. The review portal periodically retries the webhook.
 
@@ -12648,7 +12648,7 @@ The search interface lives in the plugin's sidebar as a new "Search" tab (alongs
 Cross-workspace search queries all workspace search indices simultaneously and returns merged, deduplicated results.
 
 **Implementation:**
-1. Enumerate all workspace directories under `~/Documents/Wideframe/`.
+1. Enumerate all workspace directories under `~/Documents/Cutframe/`.
 2. For each workspace with a `analysis/search_index.db`, open a read-only SQLite connection.
 3. Execute the search query against each index.
 4. Merge results, sort by relevance, and deduplicate (same source file + same time range = same result, even if indexed in multiple workspaces).
@@ -13303,7 +13303,7 @@ The raw `Storyboard` JSON, machine-readable, for import into other tools or for 
 
 **Sequence Blueprint**
 
-A Wideframe sequence (`.wfseq.json`) where each panel becomes a placeholder clip:
+A Cutframe sequence (`.wfseq.json`) where each panel becomes a placeholder clip:
 
 - Each panel's reference image is placed on V1 with duration matching `estimated_duration_seconds`
 - VO text (if any) is added as captions on the caption track
@@ -15709,7 +15709,7 @@ The template browser is a panel section in the plugin sidebar, consistent across
 
 Users can create custom templates through two paths:
 
-**Path 1: Design from scratch.** The user describes the desired motion graphic in the chat ("I need a lower third with my brand color #3B82F6, Montserrat Bold font, with a slide-in from the left and a thin underline accent"). The agent generates a template JSON matching the description, renders a preview, and iterates with the user until the design is finalized. The template is saved to `~/.wideframe/templates/local/`.
+**Path 1: Design from scratch.** The user describes the desired motion graphic in the chat ("I need a lower third with my brand color #3B82F6, Montserrat Bold font, with a slide-in from the left and a thin underline accent"). The agent generates a template JSON matching the description, renders a preview, and iterates with the user until the design is finalized. The template is saved to `~/.cutframe/templates/local/`.
 
 **Path 2: Extract from existing.** The user has a rendered motion graphic (a ProRes/MP4 file of a lower third animation, exported from After Effects or Motion). The agent analyzes the rendered file via `media-analyze-content-batch`, extracts timing (entrance/hold/exit durations), positioning, colors, and text, and generates a template JSON that approximates the design. The user then edits parameters to fine-tune.
 
@@ -16704,7 +16704,7 @@ Users can save pacing profiles derived from successful edits for reuse.
 1. Analyze an existing sequence's pacing
 2. The agent extracts the pacing profile (CPM, shot duration distribution, energy curve, section structure)
 3. The user names the template and optionally adds notes
-4. The template is saved to `~/.wideframe/pacing_templates/`
+4. The template is saved to `~/.cutframe/pacing_templates/`
 
 **Applying a pacing template:**
 1. The agent compares the current sequence against the template
@@ -19472,7 +19472,7 @@ class UpdateDiscoveryConfig:
     poll_interval_nightly: int = 3600    # 1 hour for nightly
     push_via_websocket: bool = True      # Backend can notify plugin of available update
     check_on_launch: bool = True         # Check immediately on backend startup
-    check_url: str = "https://updates.wideframe.com/api/v1/check"
+    check_url: str = "https://updates.cutframe.com/api/v1/check"
     # Request payload: {"channel": "stable", "current_version": "2.3.1",
     #                   "platform": "darwin-arm64", "nle": "premiere"}
     # Response: {"available": true, "version": "2.4.0",
@@ -19497,7 +19497,7 @@ class UpdatePackage:
     sha256_full: str
     sha256_delta: dict[str, str]
     signature: str                # Ed25519 signature of the package
-    signed_by: str                # "Wideframe Inc." — verified against pinned public key
+    signed_by: str                # "Cutframe Inc." — verified against pinned public key
     min_os_version: str
     release_notes: str
     breaking_changes: list[str]
@@ -19554,7 +19554,7 @@ class BackendUpdateStrategy:
 ```python
 @dataclass
 class RollbackStrategy:
-    backup_location: str = "~/Library/Application Support/Wideframe/backups/"
+    backup_location: str = "~/Library/Application Support/Cutframe/backups/"
     max_backups: int = 3           # Keep last 3 versions for rollback
     auto_rollback_triggers: list[str] = None
 
@@ -19595,7 +19595,7 @@ class CodeSigningRequirements:
 SIGNING_REQUIREMENTS = [
     CodeSigningRequirements(
         component="Backend server (bundled Python + dependencies)",
-        signing_identity="Developer ID Application: Wideframe Inc. (TEAMID)",
+        signing_identity="Developer ID Application: Cutframe Inc. (TEAMID)",
         notarization_required=True,
         hardened_runtime=True,
         entitlements=["com.apple.security.cs.allow-unsigned-executable-memory",
@@ -19615,7 +19615,7 @@ SIGNING_REQUIREMENTS = [
     ),
     CodeSigningRequirements(
         component="FCP Workflow Extension (App Store)",
-        signing_identity="Apple Distribution: Wideframe Inc. (TEAMID)",
+        signing_identity="Apple Distribution: Cutframe Inc. (TEAMID)",
         notarization_required=False,  # App Store review replaces notarization
         hardened_runtime=True,
         entitlements=["com.apple.security.app-sandbox",
@@ -19625,7 +19625,7 @@ SIGNING_REQUIREMENTS = [
     ),
     CodeSigningRequirements(
         component="FCP Workflow Extension (direct distribution)",
-        signing_identity="Developer ID Application: Wideframe Inc. (TEAMID)",
+        signing_identity="Developer ID Application: Cutframe Inc. (TEAMID)",
         notarization_required=True,
         hardened_runtime=True,
         entitlements=["com.apple.security.app-sandbox",
@@ -19635,7 +19635,7 @@ SIGNING_REQUIREMENTS = [
     ),
     CodeSigningRequirements(
         component="Bundled binaries (ffmpeg, ffprobe, jq, yt-dlp)",
-        signing_identity="Developer ID Application: Wideframe Inc. (TEAMID)",
+        signing_identity="Developer ID Application: Cutframe Inc. (TEAMID)",
         notarization_required=True,
         hardened_runtime=True,
         entitlements=["com.apple.security.cs.allow-unsigned-executable-memory"],
@@ -19802,7 +19802,7 @@ class LocalModel:
 
 @dataclass
 class ModelManager:
-    models_dir: str = "~/Library/Application Support/Wideframe/models/"
+    models_dir: str = "~/Library/Application Support/Cutframe/models/"
     max_disk_usage_gb: float = 20.0
     loaded_models: dict = None     # {model_id: loaded_instance}
 
@@ -20446,37 +20446,37 @@ class ComponentPackage:
 
 COMPONENT_PACKAGES = [
     ComponentPackage(
-        identifier="com.wideframe.backend",
+        identifier="com.cutframe.backend",
         version="1.0.0",
-        install_location="~/Library/Application Support/Wideframe/backend/",
+        install_location="~/Library/Application Support/Cutframe/backend/",
         requires=[],
         optional=False,
         size_mb=85.0,
         description="Core backend server, bundled Python runtime, ffmpeg, ffprobe, jq, yt-dlp",
     ),
     ComponentPackage(
-        identifier="com.wideframe.premiere-plugin",
+        identifier="com.cutframe.premiere-plugin",
         version="1.0.0",
-        install_location="~/Library/Application Support/Adobe/UXP/Plugins/External/com.wideframe.premiere-agent/",
-        requires=["com.wideframe.backend"],
+        install_location="~/Library/Application Support/Adobe/UXP/Plugins/External/com.cutframe.premiere-agent/",
+        requires=["com.cutframe.backend"],
         optional=True,
         size_mb=2.5,
         description="UXP panel for Adobe Premiere Pro 25.6+",
     ),
     ComponentPackage(
-        identifier="com.wideframe.resolve-plugin",
+        identifier="com.cutframe.resolve-plugin",
         version="1.0.0",
-        install_location="~/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Scripts/Comp/Wideframe/",
-        requires=["com.wideframe.backend"],
+        install_location="~/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Scripts/Comp/Cutframe/",
+        requires=["com.cutframe.backend"],
         optional=True,
         size_mb=4.0,
         description="Python bridge + companion app for DaVinci Resolve Studio 18.5+",
     ),
     ComponentPackage(
-        identifier="com.wideframe.fcp-extension",
+        identifier="com.cutframe.fcp-extension",
         version="1.0.0",
-        install_location="/Applications/Wideframe Agent.app",
-        requires=["com.wideframe.backend"],
+        install_location="/Applications/Cutframe Agent.app",
+        requires=["com.cutframe.backend"],
         optional=True,
         size_mb=12.0,
         description="Workflow Extension host app for Final Cut Pro 10.8+ (direct distribution)",
@@ -20487,9 +20487,9 @@ COMPONENT_PACKAGES = [
 ### Directory Layout After Installation
 
 ```
-~/Library/Application Support/Wideframe/
+~/Library/Application Support/Cutframe/
 ├── backend/
-│   ├── wideframe-backend              # PyInstaller-frozen single binary (or embedded Python)
+│   ├── cutframe-backend              # PyInstaller-frozen single binary (or embedded Python)
 │   ├── bin/
 │   │   ├── ffmpeg                     # Bundled, signed, notarized
 │   │   ├── ffprobe
@@ -20502,7 +20502,7 @@ COMPONENT_PACKAGES = [
 ├── config.toml                        # User preferences (created on first run, never overwritten)
 ├── backend.pid                        # PID file (runtime only)
 ├── data/
-│   ├── wideframe.db                   # SQLite database
+│   ├── cutframe.db                   # SQLite database
 │   └── blobs/                         # Large JSON blobs (analysis, transcripts)
 ├── logs/                              # Structured JSONL logs
 ├── sessions/                          # Chat session history
@@ -20512,7 +20512,7 @@ COMPONENT_PACKAGES = [
 └── cache/                             # Ephemeral caches (cleared safely)
 
 ~/Library/Application Support/Adobe/UXP/Plugins/External/
-└── com.wideframe.premiere-agent/
+└── com.cutframe.premiere-agent/
     ├── manifest.json
     ├── plugin/
     │   ├── index.html
@@ -20524,14 +20524,14 @@ COMPONENT_PACKAGES = [
     │   └── models/
     └── icons/
 
-~/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Scripts/Comp/Wideframe/
+~/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Scripts/Comp/Cutframe/
 ├── __init__.py
 ├── bridge.py
 ├── config/
 └── src/
 
 /Applications/
-└── Wideframe Agent.app                # FCP host app containing the Workflow Extension
+└── Cutframe Agent.app                # FCP host app containing the Workflow Extension
     └── Contents/
         ├── PlugIns/
         │   └── FCPAgentExtension.appex
@@ -20552,7 +20552,7 @@ set -euo pipefail
 VERSION="${1:?Usage: build-installer.sh <version>}"
 BUILD_DIR="build/installer"
 COMPONENT_DIR="${BUILD_DIR}/components"
-OUTPUT_PKG="dist/Wideframe-${VERSION}.pkg"
+OUTPUT_PKG="dist/Cutframe-${VERSION}.pkg"
 
 mkdir -p "${COMPONENT_DIR}" "dist"
 
@@ -20560,37 +20560,37 @@ mkdir -p "${COMPONENT_DIR}" "dist"
 
 # Backend
 pkgbuild \
-  --identifier "com.wideframe.backend" \
+  --identifier "com.cutframe.backend" \
   --version "${VERSION}" \
   --root "build/backend-payload/" \
-  --install-location "$HOME/Library/Application Support/Wideframe/backend/" \
+  --install-location "$HOME/Library/Application Support/Cutframe/backend/" \
   --scripts "installer/scripts/backend/" \
   "${COMPONENT_DIR}/backend.pkg"
 
 # Premiere plugin
 pkgbuild \
-  --identifier "com.wideframe.premiere-plugin" \
+  --identifier "com.cutframe.premiere-plugin" \
   --version "${VERSION}" \
   --root "build/premiere-payload/" \
-  --install-location "$HOME/Library/Application Support/Adobe/UXP/Plugins/External/com.wideframe.premiere-agent/" \
+  --install-location "$HOME/Library/Application Support/Adobe/UXP/Plugins/External/com.cutframe.premiere-agent/" \
   "${COMPONENT_DIR}/premiere.pkg"
 
 # Resolve plugin
 pkgbuild \
-  --identifier "com.wideframe.resolve-plugin" \
+  --identifier "com.cutframe.resolve-plugin" \
   --version "${VERSION}" \
   --root "build/resolve-payload/" \
-  --install-location "$HOME/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Scripts/Comp/Wideframe/" \
+  --install-location "$HOME/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Scripts/Comp/Cutframe/" \
   --scripts "installer/scripts/resolve/" \
   "${COMPONENT_DIR}/resolve.pkg"
 
 # FCP host app (installs to /Applications)
 pkgbuild \
-  --identifier "com.wideframe.fcp-extension" \
+  --identifier "com.cutframe.fcp-extension" \
   --version "${VERSION}" \
   --root "build/fcp-payload/" \
   --install-location "/Applications/" \
-  --component "build/fcp-payload/Wideframe Agent.app" \
+  --component "build/fcp-payload/Cutframe Agent.app" \
   "${COMPONENT_DIR}/fcp.pkg"
 
 # --- Step 2: Build distribution package ---
@@ -20599,7 +20599,7 @@ productbuild \
   --distribution "installer/distribution.xml" \
   --package-path "${COMPONENT_DIR}" \
   --resources "installer/resources/" \
-  --sign "Developer ID Installer: Wideframe Inc. (TEAMID)" \
+  --sign "Developer ID Installer: Cutframe Inc. (TEAMID)" \
   "${OUTPUT_PKG}"
 
 echo "Built: ${OUTPUT_PKG}"
@@ -20629,10 +20629,10 @@ INSTALLER_SCRIPTS = [
         phase="postinstall",
         component="backend",
         actions=[
-            "Set executable permissions on wideframe-backend and bin/* (chmod 755)",
+            "Set executable permissions on cutframe-backend and bin/* (chmod 755)",
             "Remove quarantine attributes: xattr -dr com.apple.quarantine .",
-            "Install LaunchAgent plist to ~/Library/LaunchAgents/com.wideframe.backend.plist",
-            "Run database migrations: ./wideframe-backend --migrate",
+            "Install LaunchAgent plist to ~/Library/LaunchAgents/com.cutframe.backend.plist",
+            "Run database migrations: ./cutframe-backend --migrate",
             "Write version.json with installed version and build number",
             "If previous config.toml exists: preserve it (never overwrite user config)",
             "If no config.toml: copy default config template",
@@ -20663,9 +20663,9 @@ The signing pipeline requires two Apple Developer ID certificates:
 set -euo pipefail
 
 VERSION="${1:?Usage: sign-and-notarize.sh <version>}"
-PKG_PATH="dist/Wideframe-${VERSION}.pkg"
-IDENTITY_APP="Developer ID Application: Wideframe Inc. (TEAMID)"
-IDENTITY_INST="Developer ID Installer: Wideframe Inc. (TEAMID)"
+PKG_PATH="dist/Cutframe-${VERSION}.pkg"
+IDENTITY_APP="Developer ID Application: Cutframe Inc. (TEAMID)"
+IDENTITY_INST="Developer ID Installer: Cutframe Inc. (TEAMID)"
 
 # --- Sign individual binaries (hardened runtime required for notarization) ---
 
@@ -20679,18 +20679,18 @@ done
 codesign --force --options runtime --timestamp \
   --sign "${IDENTITY_APP}" \
   --entitlements "signing/entitlements/backend.entitlements" \
-  "build/backend-payload/wideframe-backend"
+  "build/backend-payload/cutframe-backend"
 
 # Sign the FCP host app and embedded extension
 codesign --force --deep --options runtime --timestamp \
   --sign "${IDENTITY_APP}" \
   --entitlements "signing/entitlements/fcp-extension.entitlements" \
-  "build/fcp-payload/Wideframe Agent.app/Contents/PlugIns/FCPAgentExtension.appex"
+  "build/fcp-payload/Cutframe Agent.app/Contents/PlugIns/FCPAgentExtension.appex"
 
 codesign --force --deep --options runtime --timestamp \
   --sign "${IDENTITY_APP}" \
   --entitlements "signing/entitlements/fcp-host.entitlements" \
-  "build/fcp-payload/Wideframe Agent.app"
+  "build/fcp-payload/Cutframe Agent.app"
 
 # --- Build and sign the .pkg (already signed in build-installer.sh via productbuild --sign) ---
 
@@ -20724,7 +20724,7 @@ When a user downloads the `.pkg` from the web, macOS applies the `com.apple.quar
 
 ### Uninstaller
 
-The system includes an uninstall script (`/Applications/Wideframe Agent.app/Contents/Resources/uninstall.sh`) and a GUI uninstall option in the FCP host app's menu (Help > Uninstall Wideframe).
+The system includes an uninstall script (`/Applications/Cutframe Agent.app/Contents/Resources/uninstall.sh`) and a GUI uninstall option in the FCP host app's menu (Help > Uninstall Cutframe).
 
 ```python
 @dataclass
@@ -20735,27 +20735,27 @@ class UninstallBehavior:
 
 UNINSTALL_MANIFEST = [
     # Always removed
-    UninstallBehavior("~/Library/Application Support/Wideframe/backend/", "remove", "Application binaries"),
-    UninstallBehavior("~/Library/Application Support/Adobe/UXP/Plugins/External/com.wideframe.premiere-agent/", "remove", "Premiere plugin"),
-    UninstallBehavior("~/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Scripts/Comp/Wideframe/", "remove", "Resolve plugin"),
-    UninstallBehavior("/Applications/Wideframe Agent.app", "remove", "FCP host app"),
-    UninstallBehavior("~/Library/LaunchAgents/com.wideframe.backend.plist", "remove", "LaunchAgent"),
-    UninstallBehavior("~/Library/Application Support/Wideframe/cache/", "remove", "Ephemeral cache"),
-    UninstallBehavior("~/Library/Application Support/Wideframe/logs/", "remove", "Log files"),
-    UninstallBehavior("~/Library/Application Support/Wideframe/backend.pid", "remove", "PID file"),
-    UninstallBehavior("~/Library/Application Support/Wideframe/backups/", "remove", "Version backups"),
+    UninstallBehavior("~/Library/Application Support/Cutframe/backend/", "remove", "Application binaries"),
+    UninstallBehavior("~/Library/Application Support/Adobe/UXP/Plugins/External/com.cutframe.premiere-agent/", "remove", "Premiere plugin"),
+    UninstallBehavior("~/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Scripts/Comp/Cutframe/", "remove", "Resolve plugin"),
+    UninstallBehavior("/Applications/Cutframe Agent.app", "remove", "FCP host app"),
+    UninstallBehavior("~/Library/LaunchAgents/com.cutframe.backend.plist", "remove", "LaunchAgent"),
+    UninstallBehavior("~/Library/Application Support/Cutframe/cache/", "remove", "Ephemeral cache"),
+    UninstallBehavior("~/Library/Application Support/Cutframe/logs/", "remove", "Log files"),
+    UninstallBehavior("~/Library/Application Support/Cutframe/backend.pid", "remove", "PID file"),
+    UninstallBehavior("~/Library/Application Support/Cutframe/backups/", "remove", "Version backups"),
 
     # Always preserved
-    UninstallBehavior("~/Documents/Wideframe/", "preserve", "User workspaces — never deleted by uninstaller"),
-    UninstallBehavior("~/Library/Application Support/Wideframe/config.toml", "preserve", "User preferences"),
+    UninstallBehavior("~/Documents/Cutframe/", "preserve", "User workspaces — never deleted by uninstaller"),
+    UninstallBehavior("~/Library/Application Support/Cutframe/config.toml", "preserve", "User preferences"),
 
     # User chooses
-    UninstallBehavior("~/Library/Application Support/Wideframe/data/", "ask", "Database, analysis cache, transcripts — ask user"),
-    UninstallBehavior("~/Library/Application Support/Wideframe/sessions/", "ask", "Chat history — ask user"),
+    UninstallBehavior("~/Library/Application Support/Cutframe/data/", "ask", "Database, analysis cache, transcripts — ask user"),
+    UninstallBehavior("~/Library/Application Support/Cutframe/sessions/", "ask", "Chat history — ask user"),
 ]
 ```
 
-The uninstaller also removes Keychain entries (`com.wideframe.*`) and package receipts (`pkgutil --forget com.wideframe.*`).
+The uninstaller also removes Keychain entries (`com.cutframe.*`) and package receipts (`pkgutil --forget com.cutframe.*`).
 
 ### NLE Version Detection at Install Time
 
@@ -20780,7 +20780,7 @@ PREMIERE_VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString
 MAJOR=$(echo "${PREMIERE_VERSION}" | cut -d. -f1)
 
 if [ "${MAJOR}" -lt 25 ]; then
-  echo "WARNING: Premiere Pro ${PREMIERE_VERSION} detected. The Wideframe plugin"
+  echo "WARNING: Premiere Pro ${PREMIERE_VERSION} detected. The Cutframe plugin"
   echo "requires Premiere Pro 25.6 or later. The plugin will be installed but may"
   echo "not load correctly on this version."
 fi
@@ -20800,7 +20800,7 @@ Upgrade Detection Flow:
 ┌──────────────────────────────────┐     ┌─────────────────────────┐
 │ Check for existing installation  │────▶│ No existing install      │
 │ (pkgutil --pkg-info              │     │ → Fresh install path     │
-│  com.wideframe.backend)          │     │ → Create default config  │
+│  com.cutframe.backend)          │     │ → Create default config  │
 └──────────┬───────────────────────┘     │ → Initialize database   │
            │ Existing install found      │ → Install LaunchAgent   │
            ▼                             └─────────────────────────┘
@@ -20827,10 +20827,10 @@ Upgrade Detection Flow:
 
 ```bash
 # Silent install via command line (suitable for Jamf, Mosyle, Kandji, Munki)
-sudo installer -pkg "Wideframe-1.0.0.pkg" -target / -allowUntrusted
+sudo installer -pkg "Cutframe-1.0.0.pkg" -target / -allowUntrusted
 
 # Install only specific components (requires choice changes XML)
-sudo installer -pkg "Wideframe-1.0.0.pkg" -target / \
+sudo installer -pkg "Cutframe-1.0.0.pkg" -target / \
   -applyChoiceChangesXML "installer/choices-premiere-only.xml"
 ```
 
@@ -20841,12 +20841,12 @@ sudo installer -pkg "Wideframe-1.0.0.pkg" -target / \
 <plist version="1.0">
 <array>
   <dict>
-    <key>choiceIdentifier</key>  <string>com.wideframe.resolve-plugin</string>
+    <key>choiceIdentifier</key>  <string>com.cutframe.resolve-plugin</string>
     <key>choiceAttribute</key>   <string>selected</string>
     <key>attributeSetting</key>  <integer>0</integer>
   </dict>
   <dict>
-    <key>choiceIdentifier</key>  <string>com.wideframe.fcp-extension</string>
+    <key>choiceIdentifier</key>  <string>com.cutframe.fcp-extension</string>
     <key>choiceAttribute</key>   <string>selected</string>
     <key>attributeSetting</key>  <integer>0</integer>
   </dict>
@@ -20854,7 +20854,7 @@ sudo installer -pkg "Wideframe-1.0.0.pkg" -target / \
 </plist>
 ```
 
-MDM profiles can pre-configure the installation by deploying a `config.toml` to `~/Library/Application Support/Wideframe/` before running the installer. The postinstall script detects pre-existing config and skips default config creation.
+MDM profiles can pre-configure the installation by deploying a `config.toml` to `~/Library/Application Support/Cutframe/` before running the installer. The postinstall script detects pre-existing config and skips default config creation.
 
 ---
 
@@ -20865,7 +20865,7 @@ Complete GitHub Actions workflow for building, testing, signing, notarizing, and
 ### Repository Structure
 
 ```
-wideframe-plugins/                     # Monorepo root
+cutframe-plugins/                     # Monorepo root
 ├── .github/
 │   ├── workflows/
 │   │   ├── ci.yml                     # PR checks: lint, type-check, test
@@ -21094,7 +21094,7 @@ jobs:
         run: |
           cd packages/premiere-plugin && npm ci && npm run build
           mkdir -p ../../build/premiere-payload/
-          cp -r dist/com.wideframe.premiere-agent/ ../../build/premiere-payload/
+          cp -r dist/com.cutframe.premiere-agent/ ../../build/premiere-payload/
 
       - name: Build Resolve plugin
         run: make -C packages/resolve-plugin build VERSION=${{ env.VERSION }}
@@ -21144,12 +21144,12 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APP_SPECIFIC_PASSWORD: ${{ secrets.NOTARY_PASSWORD }}
         run: |
-          xcrun notarytool submit "dist/Wideframe-${{ env.VERSION }}.pkg" \
+          xcrun notarytool submit "dist/Cutframe-${{ env.VERSION }}.pkg" \
             --apple-id "${APPLE_ID}" \
             --team-id "${{ secrets.APPLE_TEAM_ID }}" \
             --password "${APP_SPECIFIC_PASSWORD}" \
             --wait --timeout 30m
-          xcrun stapler staple "dist/Wideframe-${{ env.VERSION }}.pkg"
+          xcrun stapler staple "dist/Cutframe-${{ env.VERSION }}.pkg"
 
       # --- Generate changelog ---
 
@@ -21163,19 +21163,19 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/Wideframe-${{ env.VERSION }}.pkg
+          files: dist/Cutframe-${{ env.VERSION }}.pkg
           body_path: /tmp/changelog.txt
           draft: false
           prerelease: ${{ contains(env.VERSION, 'beta') || contains(env.VERSION, 'rc') }}
 
       - name: Upload to update server
         run: |
-          curl -X POST "https://updates.wideframe.com/api/v1/publish" \
+          curl -X POST "https://updates.cutframe.com/api/v1/publish" \
             -H "Authorization: Bearer ${{ secrets.UPDATE_SERVER_TOKEN }}" \
-            -F "package=@dist/Wideframe-${{ env.VERSION }}.pkg" \
+            -F "package=@dist/Cutframe-${{ env.VERSION }}.pkg" \
             -F "version=${{ env.VERSION }}" \
             -F "channel=stable" \
-            -F "sha256=$(shasum -a 256 dist/Wideframe-${{ env.VERSION }}.pkg | cut -d' ' -f1)"
+            -F "sha256=$(shasum -a 256 dist/Cutframe-${{ env.VERSION }}.pkg | cut -d' ' -f1)"
 ```
 
 ### Branch Strategy
@@ -21226,9 +21226,9 @@ jobs:
       # ... (same build, sign, notarize steps as release.yml)
       - name: Publish to nightly channel
         run: |
-          curl -X POST "https://updates.wideframe.com/api/v1/publish" \
+          curl -X POST "https://updates.cutframe.com/api/v1/publish" \
             -H "Authorization: Bearer ${{ secrets.UPDATE_SERVER_TOKEN }}" \
-            -F "package=@dist/Wideframe-${{ env.VERSION }}.pkg" \
+            -F "package=@dist/Cutframe-${{ env.VERSION }}.pkg" \
             -F "version=${{ env.VERSION }}" \
             -F "channel=nightly"
 ```
@@ -21288,11 +21288,11 @@ The backend stores all structured state in SQLite and large blobs (analysis resu
 ### Storage Architecture
 
 ```
-~/.wideframe/
+~/.cutframe/
 ├── data/
-│   ├── wideframe.db                   # SQLite database (WAL mode)
-│   ├── wideframe.db-wal               # Write-ahead log (runtime)
-│   ├── wideframe.db-shm               # Shared memory (runtime)
+│   ├── cutframe.db                   # SQLite database (WAL mode)
+│   ├── cutframe.db-wal               # Write-ahead log (runtime)
+│   ├── cutframe.db-shm               # Shared memory (runtime)
 │   └── blobs/
 │       ├── analysis/
 │       │   ├── content/               # media-analyze-content results
@@ -21311,8 +21311,8 @@ The backend stores all structured state in SQLite and large blobs (analysis resu
 │   └── sess_def456.jsonl
 └── backups/
     └── db/
-        ├── wideframe-2026-06-14.db    # Daily backup
-        └── wideframe-2026-06-13.db
+        ├── cutframe-2026-06-14.db    # Daily backup
+        └── cutframe-2026-06-13.db
 ```
 
 ### SQLite Schema
@@ -21614,7 +21614,7 @@ class BackupConfig:
     enabled: bool = True
     frequency: str = "daily"              # "daily", "weekly", "on_startup"
     max_backups: int = 7                  # Keep last 7 daily backups
-    backup_dir: str = "~/.wideframe/backups/db/"
+    backup_dir: str = "~/.cutframe/backups/db/"
     backup_before_migration: bool = True  # Always backup before schema migration
     compress: bool = True                 # gzip compression
 
@@ -21622,7 +21622,7 @@ class BackupConfig:
     # 1. Use SQLite's online backup API (sqlite3_backup_init) — safe during active reads/writes
     # 2. The backup captures a consistent snapshot even if the WAL has uncommitted pages
     # 3. Compress with gzip if enabled (~70% size reduction for typical databases)
-    # 4. Name format: wideframe-YYYY-MM-DD.db.gz (or .db if uncompressed)
+    # 4. Name format: cutframe-YYYY-MM-DD.db.gz (or .db if uncompressed)
     # 5. After successful backup, prune old backups beyond max_backups
     # 6. Log backup completion: size, duration, file count
 ```
@@ -21691,7 +21691,7 @@ from contextlib import contextmanager
 
 @dataclass
 class DatabaseConfig:
-    path: str = "~/.wideframe/data/wideframe.db"
+    path: str = "~/.cutframe/data/cutframe.db"
     wal_mode: bool = True
     busy_timeout_ms: int = 5000
     max_read_connections: int = 4        # Pool of read-only connections
@@ -21791,7 +21791,7 @@ class WorkspaceArchive:
     #    for files in this workspace) as exported_db.json
     #
     # Import procedure:
-    # 1. Unzip to ~/Documents/Wideframe/{workspace_name}/
+    # 1. Unzip to ~/Documents/Cutframe/{workspace_name}/
     # 2. Restore workspace directory structure
     # 3. Import analysis/transcription cache entries into SQLite
     # 4. Prompt user to re-link source media:
@@ -21941,7 +21941,7 @@ class DeprecationPolicy:
     #           working on [sunset date]. Please update."
     # Month 6: v1 status = "sunset". Backend returns 410 Gone for all v1 requests.
     #           Plugin shows blocking error: "This plugin version is no longer
-    #           supported. Please update to continue using Wideframe."
+    #           supported. Please update to continue using Cutframe."
 
     # Exception: security-critical changes may have accelerated deprecation (30 days)
     # with a required update flag in the update check response.
@@ -22196,7 +22196,7 @@ class SessionToken:
             backend_pid=os.getpid(),
         )
 
-TOKEN_FILE_PATH = Path("~/.wideframe/session_token").expanduser()
+TOKEN_FILE_PATH = Path("~/.cutframe/session_token").expanduser()
 
 def write_token(token: SessionToken) -> None:
     """Write token to disk with restrictive permissions."""
@@ -22231,7 +22231,7 @@ def read_token() -> str | None:
 Plugin Startup:
 ┌────────────┐     ┌──────────────────┐     ┌────────────────────┐
 │ Plugin     │     │ Token File       │     │ Backend            │
-│ launches   │────▶│ ~/.wideframe/    │────▶│ (validates token)  │
+│ launches   │────▶│ ~/.cutframe/    │────▶│ (validates token)  │
 │            │read │ session_token    │     │                    │
 └────────────┘     └──────────────────┘     └────────────────────┘
       │                                            │
@@ -22269,9 +22269,9 @@ For scenarios where the token file approach is insufficient (e.g., sandboxed FCP
 ```python
 @dataclass
 class KeychainTokenConfig:
-    service_name: str = "com.wideframe.backend.session"
+    service_name: str = "com.cutframe.backend.session"
     account_name: str = "session-token"
-    access_group: str = "TEAMID.com.wideframe.shared"  # Shared access group for all plugins
+    access_group: str = "TEAMID.com.cutframe.shared"  # Shared access group for all plugins
 
     # Keychain storage provides:
     # 1. Cross-process access: all three plugins and the backend share the same Keychain item
@@ -22394,7 +22394,7 @@ class AuthAuditEntry:
     user_agent: str
     details: str
 
-    # All auth events are logged to ~/.wideframe/logs/auth.jsonl
+    # All auth events are logged to ~/.cutframe/logs/auth.jsonl
     # This log is included in debug bundles (tokens are redacted).
     #
     # Patterns that trigger alerts in the watchdog:
@@ -22519,7 +22519,7 @@ KEYBOARD_SHORTCUTS = [
 
 ```html
 <!-- Chat panel structure -->
-<div role="main" aria-label="Wideframe Agent">
+<div role="main" aria-label="Cutframe Agent">
   <div role="status" aria-live="polite" aria-label="Connection status">
     Connected to backend
   </div>
@@ -22805,7 +22805,7 @@ Four complete narratives tracing user actions through the full system stack: plu
 
 ### Walkthrough 1: Rough Cut from Footage in Premiere Pro
 
-**Scenario:** User opens Premiere Pro, launches the Wideframe plugin panel, drops a folder of 15 clips, and asks the agent to build a rough cut.
+**Scenario:** User opens Premiere Pro, launches the Cutframe plugin panel, drops a folder of 15 clips, and asks the agent to build a rough cut.
 
 ```
 Timeline of Events:
@@ -22845,7 +22845,7 @@ T+0.2s    BACKEND (FastAPI):
 
 T+0.5s    BACKEND creates workspace:
           → workspace-init --name "Shoot Day 1" --description "Rough cut from 15 clips"
-          → Creates ~/Documents/Wideframe/shoot_day_1/
+          → Creates ~/Documents/Cutframe/shoot_day_1/
           → Symlinks all 15 clips into source/video/
           → Writes BRIEF.md
 
@@ -23252,7 +23252,7 @@ class ErrorResponse:
 | Code | Severity | User Message | Technical Detail | Recovery | Retry |
 |------|----------|-------------|------------------|----------|-------|
 | WF-NET-001 | error | Lost connection to the agent. Reconnecting... | WebSocket closed unexpectedly. Code: {close_code}. Reconnect attempt {attempt}/{max}. | 1. Automatic reconnection in progress. 2. If repeated, restart the agent from Settings. | auto_retry |
-| WF-NET-002 | error | Couldn't connect to the agent backend. It may not be running. | Connection refused on localhost:{port}. Backend process not found. | 1. Agent will attempt to start the backend automatically. 2. If it fails, open the Wideframe Agent app manually. | auto_retry |
+| WF-NET-002 | error | Couldn't connect to the agent backend. It may not be running. | Connection refused on localhost:{port}. Backend process not found. | 1. Agent will attempt to start the backend automatically. 2. If it fails, open the Cutframe Agent app manually. | auto_retry |
 | WF-NET-003 | warning | Request timed out. The operation may still be processing. | HTTP request to {endpoint} timed out after {timeout_ms}ms. | 1. Wait a moment — the operation may complete in the background. 2. Check job status. 3. Try again if no result appears. | manual_retry |
 | WF-NET-004 | error | Too many requests. Please wait a moment. | Rate limit exceeded: {requests}/{limit} requests in {window}. | 1. Wait {retry_after_ms}ms. 2. Automatic retry scheduled. | auto_retry |
 
@@ -23329,15 +23329,15 @@ ERROR_CODE_REGISTRY = [
 
 ## Section 9: Configuration File Schema
 
-The user's preferences are stored in a TOML file at `~/.wideframe/config.toml`. This section specifies every configurable option, its type, default value, valid range, hot-reload behavior, environment variable override, and CLI management commands.
+The user's preferences are stored in a TOML file at `~/.cutframe/config.toml`. This section specifies every configurable option, its type, default value, valid range, hot-reload behavior, environment variable override, and CLI management commands.
 
 ### File Location and Precedence
 
 ```
 Configuration precedence (highest to lowest):
-1. Environment variables (WIDEFRAME_*)
+1. Environment variables (CUTFRAME_*)
 2. CLI flags (--port, --log-level)
-3. User config file (~/.wideframe/config.toml)
+3. User config file (~/.cutframe/config.toml)
 4. Default values (compiled into the backend binary)
 ```
 
@@ -23346,8 +23346,8 @@ The config file is created on first launch with default values and inline commen
 ### Complete TOML Schema
 
 ```toml
-# Wideframe Agent Configuration
-# Location: ~/.wideframe/config.toml
+# Cutframe Agent Configuration
+# Location: ~/.cutframe/config.toml
 # Changes take effect on next backend restart unless marked [hot-reload].
 
 # ==============================================================================
@@ -23365,13 +23365,13 @@ language = "en"
 theme = "auto"
 
 # Root directory for workspaces. Must be an absolute path.
-# Default: "~/Documents/Wideframe"
-workspace_root = "~/Documents/Wideframe"
+# Default: "~/Documents/Cutframe"
+workspace_root = "~/Documents/Cutframe"
 
 # Log level for all components.
 # Valid: "debug", "info", "warn", "error"
 # Default: "info"  [hot-reload]
-# Env override: WIDEFRAME_LOG_LEVEL
+# Env override: CUTFRAME_LOG_LEVEL
 log_level = "info"
 
 # Automatically check for updates on backend startup.
@@ -23390,13 +23390,13 @@ update_channel = "stable"
 # Port to bind the HTTP/WebSocket server.
 # Valid: 1024-65535
 # Default: 47831
-# Env override: WIDEFRAME_PORT
+# Env override: CUTFRAME_PORT
 port = 47831
 
 # Host to bind. "127.0.0.1" for local-only, "0.0.0.0" for network (collaboration).
 # WARNING: "0.0.0.0" exposes the backend to all network interfaces.
 # Default: "127.0.0.1"
-# Env override: WIDEFRAME_HOST
+# Env override: CUTFRAME_HOST
 host = "127.0.0.1"
 
 # Maximum concurrent worker threads for CPU-bound operations.
@@ -23405,8 +23405,8 @@ host = "127.0.0.1"
 max_workers = 4
 
 # Path to the SQLite database file.
-# Default: "~/.wideframe/data/wideframe.db"
-database_path = "~/.wideframe/data/wideframe.db"
+# Default: "~/.cutframe/data/cutframe.db"
+database_path = "~/.cutframe/data/cutframe.db"
 
 # Maximum memory cache size for analysis results (in MB).
 # Cached results are served from memory; evicted results are re-read from disk.
@@ -23595,7 +23595,7 @@ avatar_color = "#FF6B6B"
 auto_accept_invites = false
 
 # Collaboration relay server URL.
-# Default: "wss://collab.wf.io" (Wideframe-hosted)
+# Default: "wss://collab.wf.io" (Cutframe-hosted)
 relay_server = "wss://collab.wf.io"
 
 # ==============================================================================
@@ -23705,36 +23705,36 @@ NON_HOT_RELOADABLE = [
 
 ```bash
 # Read a single value
-wideframe config get backend.port
+cutframe config get backend.port
 # Output: 47831
 
 # Set a value (writes to config.toml)
-wideframe config set backend.port 48000
+cutframe config set backend.port 48000
 
 # List all current values (merged defaults + user overrides)
-wideframe config list
+cutframe config list
 # Output:
 # general.language = "en"
 # general.theme = "auto"
-# general.workspace_root = "~/Documents/Wideframe"
+# general.workspace_root = "~/Documents/Cutframe"
 # ...
 
 # List only user-modified values (differs from default)
-wideframe config list --modified
+cutframe config list --modified
 # Output:
 # backend.port = 48000  (default: 47831)
 # ui.font_size = 15     (default: 13)
 
 # Reset a key to default
-wideframe config reset backend.port
+cutframe config reset backend.port
 # Output: backend.port reset to default (47831)
 
 # Reset all config to defaults (preserves a backup of the current file)
-wideframe config reset --all
+cutframe config reset --all
 # Output: Config reset to defaults. Previous config saved to config.toml.bak
 
 # Validate the config file without starting the backend
-wideframe config validate
+cutframe config validate
 # Output: Config valid. 2 warnings:
 #   - backend.cache_size_mb (4096) exceeds recommended maximum (2048)
 #   - unknown key "experimental.feature_x" — will be ignored
@@ -23750,13 +23750,13 @@ class EnvVarOverride:
     type: str
 
 ENV_OVERRIDES = [
-    EnvVarOverride("WIDEFRAME_PORT",        "backend.port",       "int"),
-    EnvVarOverride("WIDEFRAME_HOST",        "backend.host",       "str"),
-    EnvVarOverride("WIDEFRAME_LOG_LEVEL",   "general.log_level",  "str"),
-    EnvVarOverride("WIDEFRAME_DB_PATH",     "backend.database_path", "str"),
-    EnvVarOverride("WIDEFRAME_WORKSPACE",   "general.workspace_root", "str"),
-    EnvVarOverride("WIDEFRAME_MAX_WORKERS", "backend.max_workers", "int"),
-    EnvVarOverride("WIDEFRAME_UPDATE_CHANNEL", "general.update_channel", "str"),
+    EnvVarOverride("CUTFRAME_PORT",        "backend.port",       "int"),
+    EnvVarOverride("CUTFRAME_HOST",        "backend.host",       "str"),
+    EnvVarOverride("CUTFRAME_LOG_LEVEL",   "general.log_level",  "str"),
+    EnvVarOverride("CUTFRAME_DB_PATH",     "backend.database_path", "str"),
+    EnvVarOverride("CUTFRAME_WORKSPACE",   "general.workspace_root", "str"),
+    EnvVarOverride("CUTFRAME_MAX_WORKERS", "backend.max_workers", "int"),
+    EnvVarOverride("CUTFRAME_UPDATE_CHANNEL", "general.update_channel", "str"),
 
     # Environment variables override config.toml values.
     # They are useful for:
@@ -23811,7 +23811,7 @@ Day 1-6: No telemetry prompt. User uses the product without any data collection.
 
 Day 7+ (after 3 active usage days):
 ┌─────────────────────────────────────────────────────────┐
-│  Help us improve Wideframe                              │
+│  Help us improve Cutframe                              │
 │                                                         │
 │  Share anonymous diagnostic data so we can fix bugs     │
 │  and improve the features you use most.                 │
@@ -23886,7 +23886,7 @@ class PIIScrubber:
                  "reason": "Content hashes that could identify files"},
                 {"pattern": r"[\w.+-]+@[\w-]+\.[\w.]+", "replacement": "[EMAIL_REDACTED]",
                  "reason": "Email addresses"},
-                {"pattern": r"~/Documents/Wideframe/[^/\s]+", "replacement": "~/Documents/Wideframe/[WORKSPACE]",
+                {"pattern": r"~/Documents/Cutframe/[^/\s]+", "replacement": "~/Documents/Cutframe/[WORKSPACE]",
                  "reason": "Workspace names (may reveal project identity)"},
             ]
 
@@ -23927,7 +23927,7 @@ Crash occurs in backend/plugin
            ▼
 ┌──────────────────────┐
 │ Write to local queue │
-│ ~/.wideframe/        │
+│ ~/.cutframe/        │
 │   crash_reports/     │
 │   pending/           │
 │   {report_id}.json   │
@@ -23937,7 +23937,7 @@ Crash occurs in backend/plugin
 ┌──────────────────────┐
 │ Batch upload:        │
 │ HTTPS POST to        │
-│ crashes.wideframe.com│
+│ crashes.cutframe.com│
 │ /api/v1/report       │
 │                      │
 │ - Timeout: 10s       │
@@ -24024,7 +24024,7 @@ TELEMETRY_EVENTS = [
 ```python
 @dataclass
 class TelemetryEndpointConfig:
-    url: str = "https://telemetry.wideframe.com/api/v1/events"
+    url: str = "https://telemetry.cutframe.com/api/v1/events"
     method: str = "POST"
     content_type: str = "application/json"
     timeout_seconds: int = 10
@@ -24077,12 +24077,12 @@ class PrivacyCompliance:
                              "No data is collected without explicit user consent."
     gdpr_right_to_access: str = "Settings > Privacy > 'View My Data' shows all local " \
                                 "telemetry data. Server-side data can be requested via " \
-                                "privacy@wideframe.com."
+                                "privacy@cutframe.com."
     gdpr_right_to_deletion: str = "Settings > Privacy > 'Delete My Data' sends a deletion " \
                                   "request. Server processes within 48 hours."
     gdpr_right_to_portability: str = "Settings > Privacy > 'Export My Data' exports all local " \
                                      "telemetry as JSON. Server-side export available on request."
-    gdpr_data_processing_agreement: str = "Available at wideframe.com/legal/dpa for enterprise customers."
+    gdpr_data_processing_agreement: str = "Available at cutframe.com/legal/dpa for enterprise customers."
 
     ccpa_compliance: str = "No personal information is sold. Opt-out is respected immediately. " \
                           "Do Not Sell button available in Settings > Privacy (for California users)."
@@ -24098,7 +24098,7 @@ class PrivacyCompliance:
 @dataclass
 class TelemetryKillSwitch:
     """Remote mechanism to disable all telemetry if a privacy issue is discovered."""
-    check_url: str = "https://telemetry.wideframe.com/api/v1/status"
+    check_url: str = "https://telemetry.cutframe.com/api/v1/status"
     check_interval_hours: int = 24
 
     # How it works:
@@ -24107,7 +24107,7 @@ class TelemetryKillSwitch:
     # 3. If active=false:
     #    - All local telemetry collection STOPS immediately
     #    - All pending uploads are deleted (not sent)
-    #    - User notification: "Telemetry has been temporarily paused by Wideframe
+    #    - User notification: "Telemetry has been temporarily paused by Cutframe
     #      while we review our data practices. No data will be collected or sent
     #      until the review is complete."
     #    - Telemetry remains paused until a subsequent check returns active=true
@@ -24130,7 +24130,7 @@ class TelemetryKillSwitch:
 
 ### Transparency Documentation
 
-The product maintains a public page at `wideframe.com/privacy/telemetry` that documents:
+The product maintains a public page at `cutframe.com/privacy/telemetry` that documents:
 
 1. **Exactly what is collected** — mirrors the `TELEMETRY_EVENTS` list above, in plain language
 2. **Exactly what is NOT collected** — the explicit exclusion list (file names, content, conversations, etc.)
@@ -24138,7 +24138,7 @@ The product maintains a public page at `wideframe.com/privacy/telemetry` that do
 4. **How data is stored** — retention periods, encryption at rest
 5. **How to opt out** — step-by-step with screenshots
 6. **How to delete your data** — step-by-step with screenshots
-7. **How to verify** — instructions for inspecting `~/.wideframe/analytics/` and using the "View My Data" feature
+7. **How to verify** — instructions for inspecting `~/.cutframe/analytics/` and using the "View My Data" feature
 8. **Changelog** — dated entries whenever the telemetry scope changes (new events added, events removed, retention changes)
 
 This page is linked from:
@@ -24163,7 +24163,7 @@ Feature 1 defines workspace-level collaboration with LWW (last-write-wins) for s
 
 ### Why CRDTs Over OT (Operational Transform)
 
-OT requires a central server to transform concurrent operations against each other — operations must pass through the server in a total order. This introduces a single point of failure and makes offline work fundamentally second-class: offline operations accumulate a transformation debt that grows combinatorially with the number of concurrent operations. Google Docs uses OT because it assumes always-online; Wideframe cannot.
+OT requires a central server to transform concurrent operations against each other — operations must pass through the server in a total order. This introduces a single point of failure and makes offline work fundamentally second-class: offline operations accumulate a transformation debt that grows combinatorially with the number of concurrent operations. Google Docs uses OT because it assumes always-online; Cutframe cannot.
 
 CRDTs converge by construction. Each replica applies operations independently, and the mathematical properties of the data structure guarantee that all replicas reach the same final state regardless of the order operations are received. This means:
 
@@ -24315,7 +24315,7 @@ class SyncMessage:
 **Local network (mDNS):** For editors on the same LAN (common in post houses), the local backend advertises itself via mDNS (Bonjour on macOS):
 
 ```
-Service: _wideframe-collab._tcp.local
+Service: _cutframe-collab._tcp.local
 TXT record: workspace_id=ws_abc123, participant_id=user_def456, port=47832
 ```
 
@@ -24475,7 +24475,7 @@ my-template.wftemplate (ZIP)
 
 ```json
 {
-  "$schema": "https://marketplace.wideframe.com/schemas/template/v1.json",
+  "$schema": "https://marketplace.cutframe.com/schemas/template/v1.json",
   "id": "tmpl_a1b2c3d4e5f6",
   "version": "2.1.0",
   "name": "Corporate Promo — 30s",
@@ -24499,7 +24499,7 @@ my-template.wftemplate (ZIP)
     }
   },
   "compatibility": {
-    "min_wideframe_version": "2.4.0",
+    "min_cutframe_version": "2.4.0",
     "nle_support": ["premiere", "resolve", "fcp"],
     "min_premiere_version": "25.0",
     "min_resolve_version": "19.0",
@@ -25542,7 +25542,7 @@ Feature 7 describes the review portal and comment data model but does not specif
 The review portal connects to the editor's backend via a WebSocket relay (the same infrastructure as the collaboration relay, but using a dedicated review channel). The connection URL:
 
 ```
-wss://review-sync.wideframe.app/ws?review_token=<token>&participant_type=<reviewer|editor>
+wss://review-sync.cutframe.app/ws?review_token=<token>&participant_type=<reviewer|editor>
 ```
 
 ### Message Schema
@@ -26339,7 +26339,7 @@ Example: A project goes Premiere -> Resolve -> FCP -> Premiere. The cumulative f
 
 ## Summary
 
-This plan transforms the Wideframe agent from a standalone video editing assistant into a native plugin platform spanning Adobe Premiere Pro, DaVinci Resolve, and Final Cut Pro. The core intelligence — media analysis, transcript processing, sequence building, editing workflows, AI generation, and cloud integrations — transfers directly. The new engineering work centers on three areas: NLE-specific adapter layers (ExtendScript bridge for Premiere, Python scripting bridge for Resolve, FCPXML interchange for FCP), an FCPXML generator that translates the track-based abstract model to FCP's spine-based data model, and a client-server architecture that lets multiple NLE plugins share one backend.
+This plan transforms the Cutframe agent from a standalone video editing assistant into a native plugin platform spanning Adobe Premiere Pro, DaVinci Resolve, and Final Cut Pro. The core intelligence — media analysis, transcript processing, sequence building, editing workflows, AI generation, and cloud integrations — transfers directly. The new engineering work centers on three areas: NLE-specific adapter layers (ExtendScript bridge for Premiere, Python scripting bridge for Resolve, FCPXML interchange for FCP), an FCPXML generator that translates the track-based abstract model to FCP's spine-based data model, and a client-server architecture that lets multiple NLE plugins share one backend.
 
 The FCPXML generator is the critical path item and the most significant new engineering effort. It requires a rational time library, a spine construction algorithm, and extensive validation — but once built, it serves both FCP and Resolve (which imports FCPXML for operations its scripting API cannot perform).
 
